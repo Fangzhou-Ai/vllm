@@ -411,8 +411,8 @@ def worker(rank):
     from tests.models.ergo.amd_spec.common import init_dist, vllm_config
     from vllm.config import set_current_vllm_config
 
-    init_dist(rank, 8, port=29733)
     with set_current_vllm_config(vllm_config()):
+        init_dist(rank, 8, port=29733)
         if WHAT in ("verify", "all"):
             test_verify(rank)
         if WHAT in ("draft", "all"):

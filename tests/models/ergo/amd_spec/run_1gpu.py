@@ -163,15 +163,20 @@ def test_attention():
         handle = akr_spec.DraftAttention(mod, ql, 64)
         reason = akr_spec.draft_attention_reason(mod, ql)
         assert reason is None, reason
+        q_rows = torch.empty(n * ql, 8, 128, dtype=BF, device="cuda")
+        served = akr_spec._draft_attention_call_reason(
+            handle, q_rows, md, mod.attn.kv_cache
+        )
+        assert served is None, served  # the route serves, no stock fallback
         with set_current_vllm_config(cfg), set_forward_context(
             {name + ".attn": md}, cfg, slot_mapping={name + ".attn": slots}
         ):
-            mod.akr_draft_attention = None
+            mod.akr_draft_attention = mod.attn.akr_draft_attention = None
             cache0 = mod.attn.kv_cache.clone()
             ref = mod(pos, hidden)
             cache_ref = mod.attn.kv_cache.clone()
             mod.attn.kv_cache.copy_(cache0)
-            mod.akr_draft_attention = handle
+            mod.akr_draft_attention = mod.attn.akr_draft_attention = handle
             out = mod(pos, hidden)
             cache_eq = torch.equal(mod.attn.kv_cache, cache_ref)
             r = cmp(out, ref)
@@ -192,9 +197,9 @@ def test_attention():
             g.replay()
             torch.cuda.synchronize()
             graph_eq = torch.equal(res["y"], mod(pos, h2))
-            mod.akr_draft_attention = None
+            mod.akr_draft_attention = mod.attn.akr_draft_attention = None
             t_s = time_graph(lambda: mod(pos, hidden))
-            mod.akr_draft_attention = handle
+            mod.akr_draft_attention = mod.attn.akr_draft_attention = handle
             t_r = time_graph(lambda: mod(pos, hidden))
         ok = r["cos"] > 0.9999 and r["rel_l2"] < 5e-3 and cache_eq and graph_eq
         log(
@@ -261,7 +266,9 @@ def test_store():
         for c in caches:
             c.zero_()
         inner.akr_context_store = store
+        served = store.num_served
         inner.precompute_and_store_context_kv(x, pos, slots)
+        assert store.num_served == served + 1  # the route served, no fallback
         bit = sum((c == r).sum().item() for c, r in zip(caches, ref)) / sum(
             c.numel() for c in caches
         )
@@ -305,10 +312,10 @@ def test_store():
 
 
 if __name__ == "__main__":
-    init_dist()
     from vllm.config import set_current_vllm_config
 
     with set_current_vllm_config(vllm_config()):
+        init_dist()
         if WHAT in ("lm_head", "all"):
             test_lm_head()
         if WHAT in ("attention", "all"):

@@ -905,7 +905,10 @@ def _bind_attention(spec, model) -> None:
         logger.info("amd_kernels ergo_draft_attention: stock attention (%s)", reasons)
         return
     for a in layers:
-        a.akr_draft_attention = DraftAttention(a, ql, spec.max_num_reqs)
+        # the module's forward branches on it, the op reads it off the layer
+        a.akr_draft_attention = a.attn.akr_draft_attention = DraftAttention(
+            a, ql, spec.max_num_reqs
+        )
     logger.info("amd_kernels ergo_draft_attention: on (%d layers, ql %d)", len(layers), ql)
 
 
@@ -933,7 +936,7 @@ def warm_up_drafter(spec) -> None:
             logger.exception("amd_kernels ergo_draft_attention: warm-up failed")
             ROUTES.fail("ergo_draft_attention", f"{type(e).__name__}: {e}")
             for a in bound:
-                a.akr_draft_attention = None
+                a.attn.akr_draft_attention = None
     inner = model.model
     if getattr(inner, "akr_context_store", None) is not None:
         try:
@@ -1027,6 +1030,7 @@ class ContextStore:
         self.inner = inner
         self.cos_sin = inner._rope_cos_sin_cache.to(torch.bfloat16).contiguous()
         self.ready: set[tuple[int, ...]] = set()
+        self.num_served = 0
 
     def caches(self) -> list[torch.Tensor]:
         return [a.kv_cache for a in self.inner._attn_layers]
@@ -1074,6 +1078,7 @@ class ContextStore:
             return False
         kv_norm_rope_insert_multilayer(*args)
         self.ready.add(key)
+        self.num_served += 1
         return True
 
 
