@@ -46,7 +46,9 @@ def _kv_target(attn, kvh: int, block_size: int):
         slots is None
         or cache.dim() != 4
         or cache.shape[1] != kvh
-        or cache.shape[2] != block_size
+        # One KV head per rank (TP8): the launch addresses `slot * 2 D`, which is right
+        # for any kernel block size; only kvh > 1 depends on it.
+        or (kvh > 1 and cache.shape[2] != block_size)
         or cache.shape[-1] != 2 * layer.head_size
         or not cache.is_contiguous()
     ):

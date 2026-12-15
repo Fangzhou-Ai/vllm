@@ -79,7 +79,9 @@ SHARDED_MARKOV_CHUNK = 32
 
 
 def decode_rows_ok(rows: int) -> bool:
-    return rows > akr_mono_rows()
+    # The mono launch covers the target layers only, not the sampler or the drafter,
+    # so the spec routes serve every decode size whether or not --monokernel is on.
+    return rows > 0
 
 
 def is_ergo(vllm_config) -> bool:
