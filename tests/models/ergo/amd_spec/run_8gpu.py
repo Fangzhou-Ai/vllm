@@ -20,7 +20,7 @@ import torch.multiprocessing as mp
 WHAT = sys.argv[1] if len(sys.argv) > 1 else "all"
 LOG = sys.argv[2] if len(sys.argv) > 2 else ""
 BF = torch.bfloat16
-V, VS, H, R = 262144, 32768, 8192, 64
+V, VS, H, R = 262144, 32768, 8192, 40
 SHAPES = ((4, 6), (8, 8), (16, 8), (32, 8))  # requests x k: M = 28, 72, 144, 288
 
 
@@ -28,9 +28,19 @@ def gen(seed):
     return torch.Generator(device="cuda").manual_seed(seed)
 
 
+def _cpu_group():
+    from vllm.distributed import get_tp_group
+
+    return get_tp_group().cpu_group
+
+
+def barrier():
+    dist.barrier(group=_cpu_group())
+
+
 def maxr(t: float) -> float:
-    x = torch.tensor([t], device="cuda")
-    dist.all_reduce(x, op=dist.ReduceOp.MAX)
+    x = torch.tensor([t])
+    dist.all_reduce(x, op=dist.ReduceOp.MAX, group=_cpu_group())
     return x.item()
 
 
@@ -126,7 +136,9 @@ def test_verify(rank):
     verify.model = types.SimpleNamespace(
         compute_logits_local=lambda h: lp(route_head, h, skip_gather=True)
     )
-    verify.comm = make_comm(tp.rank_in_group, tp.cpu_group, torch.device("cuda"))
+    verify.comm = make_comm(
+        tp.rank_in_group, tp.cpu_group, torch.device("cuda", torch.cuda.current_device())
+    )
     warmup_rejection_sample_sharded(verify.comm, True)
     warmup_rejection_sample_sharded(verify.comm, False)
     verify.masked, verify.served = False, None
@@ -182,7 +194,15 @@ def test_verify(rank):
                 assert verify.ineligible(batch, m) is None
                 assert verify.serve(x, batch)
                 got = verify.take(batch)
-                same = (got.sampled == ref[0]).all(1) & (got.num_sampled == ref[1])
+                # tokens past num_sampled are unspecified
+                valid = torch.arange(k + 1, device="cuda") < ref[1].unsqueeze(1)
+                same = ((got.sampled == ref[0]) | ~valid).all(1) & (
+                    got.num_sampled == ref[1]
+                )
+                if rank == 0 and not same.all() and step == 0:
+                    i = int((~same).nonzero()[0])
+                    print("MISMATCH", got.sampled[i].tolist(), ref[0][i].tolist(),
+                          int(got.num_sampled[i]), int(ref[1][i]), flush=True)
                 mism += int((~same).sum())
                 tot += n
                 assert torch.equal(got.num_rejected, ref[2])
@@ -211,7 +231,7 @@ def test_verify(rank):
 
         chain()
         torch.cuda.synchronize()
-        dist.barrier()
+        barrier()
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
             chain()
@@ -222,12 +242,12 @@ def test_verify(rank):
         graph_s = out["s"].clone()
         chain()
         graph_eq = torch.equal(graph_s, out["s"])
-        dist.barrier()
+        barrier()
         t_s = maxr(time_eager(stock))
-        dist.barrier()
+        barrier()
         t_r = maxr(time_eager(lambda: verify.serve(x, batch)))
         verify.served = None
-        dist.barrier()
+        barrier()
         t_g = maxr(time_graph(chain))
         if rank == 0:
             log(
@@ -356,8 +376,8 @@ def test_draft(rank):
         graphs, outs = {}, {}
         for name, s in (("stock", stock), ("sharded", sharded), ("replicated", repl)):
             torch.cuda.synchronize()
-            dist.barrier()
-            with graph_capture(torch.device("cuda")) as ctx:
+            barrier()
+            with graph_capture(torch.device("cuda", rank)) as ctx:
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, stream=ctx.stream):
                     s._sample_sequential(n, hs)
@@ -373,7 +393,7 @@ def test_draft(rank):
             assert torch.equal(outs[name], s.draft_tokens[:n]), name
         times = {}
         for name in graphs:
-            dist.barrier()
+            barrier()
             times[name] = maxr(time_graph_replay(graphs[name]))
         if rank == 0:
             log(
@@ -417,7 +437,7 @@ def worker(rank):
             test_verify(rank)
         if WHAT in ("draft", "all"):
             test_draft(rank)
-    dist.barrier()
+    barrier()
     if rank == 0:
         from tests.models.ergo.amd_spec.common import log
 

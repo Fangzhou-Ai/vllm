@@ -166,7 +166,7 @@ def lm_head_blocker(layer: torch.nn.Module) -> str | None:
     from vllm.config import get_current_vllm_config_or_none
 
     cfg = get_current_vllm_config_or_none()
-    head_dtype = None if cfg is None else cfg.model_config.head_dtype
+    head_dtype = getattr(getattr(cfg, "model_config", None), "head_dtype", None)
     if head_dtype not in (None, torch.bfloat16):
         # LogitsProcessor._apply_head reads the weight itself for another dtype
         return f"head_dtype {head_dtype}"
@@ -268,6 +268,9 @@ class ErgoVerifySampler:
         from vllm.distributed import get_tp_group
 
         tp = get_tp_group()
+        device = torch.device(device)
+        if device.index is None:
+            device = torch.device(device.type, torch.cuda.current_device())
         self.model = model
         self.sampler = sampler
         self.rejection = rejection

@@ -32,7 +32,7 @@ def vllm_config(**kw):
 
 
 def cmp(a: torch.Tensor, b: torch.Tensor) -> dict:
-    a, b = a.double().flatten(), b.double().flatten()
+    a, b = a.cpu().double().flatten(), b.cpu().double().flatten()
     fin = torch.isfinite(a) & torch.isfinite(b)
     a, b = a[fin], b[fin]
     rel = ((a - b).norm() / b.norm().clamp_min(1e-30)).item()
