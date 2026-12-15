@@ -350,6 +350,11 @@ class AmdKernelsConfig:
     compress ratio; a layer whose bound exceeds the kernel's limit stays on the
     stock indexer."""
 
+    ergo_replicated_vocab_table: bool = False
+    """Ergo `ergo_vocab_embed` route: keep the whole fp32 vocabulary table on
+    every rank (+7.5 GiB per GPU at TP8) so that the embedding lookup and the
+    first input norm run in one launch, without the all-reduce."""
+
     prefill_warmup: bool = True
     """DeepSeek-V4.1: before CUDA graph capture, run every linear layer at each
     AITER tuned-GEMM token bucket above the captured sizes plus a few
