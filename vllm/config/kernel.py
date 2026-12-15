@@ -366,6 +366,14 @@ class AmdKernelsConfig:
     into a shared scratch before the stock GEMM, and decode rows <= 16 run the
     kernels too (they are faster there and the row-major weight is gone)."""
 
+    ergo_ffn_packed_weights: Literal["off", "bf16", "mxfp8"] = "off"
+    """Ergo routes `shared_ffn` / `dense_ffn`: a copy of the shared-expert and
+    layer-0 dense FFN weights in the decode ReLU² MLP kernel's layout (the
+    stock row-major weights stay for prefill and steps of up to 16 rows).
+    "bf16": +2.1 GiB per GPU at TP8; "mxfp8": the shared expert in MXFP8
+    (+1.1 GiB per GPU; changes its output by about 5% rel L2), layer 0 stays
+    bf16. "off": no copy, both routes stay on the stock linears."""
+
     @field_validator("disabled_routes", mode="before")
     @classmethod
     def _split_disabled_routes(cls, value: Any) -> Any:
