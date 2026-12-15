@@ -357,6 +357,15 @@ class AmdKernelsConfig:
     select are built at startup instead of stalling every DP rank while
     serving."""
 
+    ergo_attn_proj_dual_weights: bool = False
+    """Ergo `attn_qkv_fused` / `attn_wo_skinny` routes: keep the row-major
+    wqkv / wo weights next to the packed copies the `amd_kernels` kernels read
+    (+38 MiB per layer, ~2.4 GiB per GPU at TP8), so the rows those routes do
+    not serve run the stock GEMM directly. Off: the weights are packed in place
+    (no extra memory); rows above the kernels' range unpack the layer's weight
+    into a shared scratch before the stock GEMM, and decode rows <= 16 run the
+    kernels too (they are faster there and the row-major weight is gone)."""
+
     @field_validator("disabled_routes", mode="before")
     @classmethod
     def _split_disabled_routes(cls, value: Any) -> Any:
