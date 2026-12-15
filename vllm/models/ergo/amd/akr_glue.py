@@ -18,19 +18,19 @@
   DBO, so merging the micro-batches (and concatenating the aux states) needs
   no copy.
 
-Every route serves steps of more than `MIN_ROWS` rows (smaller decode steps
+Every route serves steps of more than `akr_mono_rows()` rows (smaller decode steps
 belong to the mono decode kernel) and the rows its entry's blocker accepts;
 anything else runs the stock path. With a boundary route on, the layer's
 row-parallel projections return their partials and the stock fallback
 all-reduces them itself.
 """
 
-import os
-
 from typing import Any
 
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes
+
+from .mono.rows import akr_mono_rows
 
 logger = init_logger(__name__)
 
@@ -44,9 +44,6 @@ ROUTES = AmdKernelsRoutes(
     ),
 )
 
-# Decode steps of at most this many rows are left to the mono decode kernel (VLLM_ERGO_AKR_MONO_ROWS, default 0:
-# mono is not on main yet, so these routes serve every decode size).
-MIN_ROWS = int(os.environ.get("VLLM_ERGO_AKR_MONO_ROWS", "0"))
 # The largest step the boundary routes serve: the fused kernel takes up to
 # 32768 rows; its measured row tables (the entry's blockers) end at 16384.
 MAX_ROWS = 16384
@@ -57,13 +54,15 @@ MAX_ROWS = 16384
 # vLLM on 8 x MI355X (graph replay, max over ranks): 1.03-1.18x up to 112
 # rows, 0.91-0.97x from 144 to 2048 rows, 1.02-1.15x from 4096 rows. Narrower
 # than `allreduce_residual_norm_blocker`'s table (4-144, 2048-16384 rows).
-BRANCH_ONLY_ROWS = ((max(MIN_ROWS + 1, 4), 112), (4096, MAX_ROWS))
+BRANCH_ONLY_ROWS = ((4, 112), (4096, MAX_ROWS))
 
 
 def step_rows(m: int, shared: bool = True) -> bool:
+    if m <= akr_mono_rows():
+        return False
     if not shared:
         return any(lo <= m <= hi for lo, hi in BRANCH_ONLY_ROWS)
-    return MIN_ROWS < m <= MAX_ROWS
+    return m <= MAX_ROWS
 
 
 def prepared(route: str, handle: Any) -> Any:

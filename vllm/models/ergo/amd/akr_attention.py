@@ -14,15 +14,14 @@
   (`attention.fp8kv_prefill`) of steps with at most 4096 new tokens per
   sequence.
 
-Decode rows <= 16 belong to the mono decode kernel: the decode routes start
-above. The two projection routes share one weight layout (`pack_weight`); see
-`AmdKernelsConfig.ergo_attn_proj_dual_weights`.
+Decode rows <= `mono.rows.akr_mono_rows()` belong to the mono decode kernel
+(`--monokernel`): the decode routes start above. The two projection routes
+share one weight layout (`pack_weight`); see
+`AmdKernelsConfig.ergo_attn_proj_dual_weights` (on under `--monokernel`).
 """
 
 import inspect
 from typing import TYPE_CHECKING
-
-import os
 
 import torch
 
@@ -31,6 +30,8 @@ from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, covered
 from vllm.model_executor.layers.attention.attention import get_attention_context
+
+from .mono.rows import akr_mono_rows, monokernel
 
 if TYPE_CHECKING:
     from .attention import ErgoAttention
@@ -48,9 +49,6 @@ ROUTES = AmdKernelsRoutes(
     ),
 )
 
-# Decode steps of at most this many rows are left to the mono decode kernel (VLLM_ERGO_AKR_MONO_ROWS, default 0:
-# mono is not on main yet, so these routes serve every decode size).
-MONO_MAX_ROWS = int(os.environ.get("VLLM_ERGO_AKR_MONO_ROWS", "0"))
 QKV_MAX_ROWS = 512
 # Largest row count the skinny wo table was measured at.
 WO_MAX_ROWS = 288
@@ -80,7 +78,10 @@ class ErgoAttentionKernels:
     def __init__(self, layer: "ErgoAttention", is_local: bool) -> None:
         cfg = get_current_vllm_config_or_none()
         akr = None if cfg is None else cfg.kernel_config.amd_kernels
-        self.dual = akr is not None and akr.ergo_attn_proj_dual_weights
+        # `--monokernel` reads the row-major wqkv / wo itself.
+        self.dual = monokernel() or (
+            akr is not None and akr.ergo_attn_proj_dual_weights
+        )
         self.is_local = is_local
         self.qkv = ROUTES.on("attn_qkv_fused")
         self.wo = ROUTES.on("attn_wo_skinny")
@@ -161,7 +162,7 @@ class ErgoAttentionKernels:
         if (
             wp is not None
             and m <= QKV_MAX_ROWS
-            and (m > MONO_MAX_ROWS or not self.dual)
+            and (m > akr_mono_rows() or not self.dual)
         ):
             from amd_kernels.attention import (
                 bf16_qkv_norm_rope_insert,
@@ -210,7 +211,7 @@ class ErgoAttentionKernels:
         if self.dual:
             from amd_kernels.gemm.bf16_skinny_common import prefers_stock
 
-            skinny = MONO_MAX_ROWS < m <= WO_MAX_ROWS and not prefers_stock(
+            skinny = akr_mono_rows() < m <= WO_MAX_ROWS and not prefers_stock(
                 *wp.shape, m
             )
         else:
@@ -235,7 +236,7 @@ class ErgoAttentionKernels:
         rows = attn_metadata.num_decode_tokens
         n = attn_metadata.num_decodes
         ql = attn_metadata.decode_metadata.max_query_len
-        if rows <= MONO_MAX_ROWS or not attn_metadata.causal:
+        if rows <= akr_mono_rows() or not attn_metadata.causal:
             return False
         q, out = query[:rows], output[:rows]
         block_table = attn_metadata.block_table[:n]

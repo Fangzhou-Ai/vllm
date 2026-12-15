@@ -20,20 +20,20 @@ so one all-reduce yields whole rows for the per-expert norm; and the
 - `shared_overlap`: under `moe_experts`, the shared expert's GEMMs on the aux
   stream beside the routing and the experts.
 
-Every route serves steps of at least `MIN_ROWS` rows (smaller decode steps are
+Every route serves steps of more than `akr_mono_rows()` rows (smaller decode steps are
 the mono decode kernel's) and the rows its entry accepts; anything else runs
 the stock path. `amd_kernels` imports are lazy.
 """
 
 from typing import Any
 
-import os
-
 import torch
 
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, covered
 from vllm.triton_utils import tl, triton
+
+from ..mono.rows import akr_mono_rows
 
 logger = init_logger(__name__)
 
@@ -43,9 +43,6 @@ ROUTES = AmdKernelsRoutes(
     needs={"moe_router": ("moe_experts",), "shared_overlap": ("moe_experts",)},
 )
 
-# Decode steps of fewer than this many rows are left to the mono decode kernel (VLLM_ERGO_AKR_MONO_ROWS, default 0:
-# mono is not on main yet, so these routes serve every decode size).
-MIN_ROWS = int(os.environ.get("VLLM_ERGO_AKR_MONO_ROWS", "0")) + 1
 # Largest step of `moe_router`: above it the experts re-sort the routing launch's
 # rows, and at 2048 rows the stock gate + router are faster.
 ROUTER_MAX_ROWS = 288
@@ -280,12 +277,13 @@ class AkrRelu2Mlp:
             RELU2_MLP_MAX_ROWS[inter],
         )
         # the first call compiles every row tier, before graph capture
-        mlp(torch.zeros(MIN_ROWS, hidden, dtype=torch.bfloat16, device=w1.device))
+        rows = akr_mono_rows() + 1
+        mlp(torch.zeros(rows, hidden, dtype=torch.bfloat16, device=w1.device))
         return mlp
 
     def serves(self, x: torch.Tensor) -> bool:
         return (
-            MIN_ROWS <= x.shape[0] <= self.max_rows
+            akr_mono_rows() < x.shape[0] <= self.max_rows
             and x.dtype == torch.bfloat16
             and x.dim() == 2
             and x.is_contiguous()
@@ -386,7 +384,7 @@ class AkrExperts:
             return
         AkrExperts._warmed = True
         dev = self.norm_scale.device
-        for n in (MIN_ROWS, 2048):
+        for n in (akr_mono_rows() + 1, 2048):
             x = torch.zeros(
                 n, self.norm_scale.shape[1], dtype=torch.bfloat16, device=dev
             )
@@ -409,7 +407,7 @@ class AkrExperts:
             k = self.top_k
             reason = (
                 f"{n} rows: the mono decode kernel's"
-                if n < MIN_ROWS
+                if n <= akr_mono_rows()
                 else relu2_norm_experts_blocker(
                     x.to(**meta),
                     None,

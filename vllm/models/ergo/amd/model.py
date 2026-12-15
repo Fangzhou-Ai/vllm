@@ -35,15 +35,11 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset, dbo_enabled
 
 from ..configs import ErgoConfig
-from .akr_glue import (
-    MIN_ROWS,
-    ROUTES,
-    prepared,
-    replicated_vocab_table_enabled,
-)
+from .akr_glue import ROUTES, prepared, replicated_vocab_table_enabled
 from .akr_spec import install_lm_head_method, model_state_cls
 from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
+from .mono import rows as mono_rows
 from .norm import ErgoResidual
 from .ops.norm import AllReduceBoundary, residual_norm
 
@@ -205,6 +201,8 @@ class ErgoModel(nn.Module, EagleModelMixin):
         # forward outside graph capture.
         self.aux_staging: torch.Tensor | None = None
         self.final_staging: torch.Tensor | None = None
+        # `--monokernel`: built after loading (`mono.runtime.ErgoMono`)
+        self.mono = None
 
     def process_weights_after_loading(self) -> None:
         self._prepare_boundaries()
@@ -263,8 +261,8 @@ class ErgoModel(nn.Module, EagleModelMixin):
             for comm in boundary.comms:
                 # Below and from the combined variant's first row count.
                 for rows, with_shared in (
-                    (MIN_ROWS + 1, False),
-                    (MIN_ROWS + 1, True),
+                    (mono_rows.akr_mono_rows() + 1, False),
+                    (mono_rows.akr_mono_rows() + 1, True),
                     (32, True),
                 ):
                     x = torch.zeros(
@@ -350,7 +348,7 @@ class ErgoModel(nn.Module, EagleModelMixin):
         if (
             inputs_embeds is None
             and self.vocab_table is not None
-            and num_tokens > MIN_ROWS
+            and num_tokens > mono_rows.akr_mono_rows()
         ):
             from amd_kernels.embedding.vocab_embed_rmsnorm_f32_h8192 import (
                 vocab_embed_rmsnorm,
@@ -428,6 +426,13 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         super().__init__()
         config: ErgoConfig = vllm_config.model_config.hf_config
         self.config = config
+        mono_rows.configure(vllm_config)
+        self.use_mono = vllm_config.kernel_config.monokernel
+        if self.use_mono:
+            from .mono.runtime import config_refusals
+
+            if reasons := config_refusals(vllm_config):
+                raise ValueError("Ergo --monokernel: " + "; ".join(reasons))
         self.model = ErgoModel(vllm_config=vllm_config, prefix=f"{prefix}model")
         self.lm_head = ParallelLMHead(
             config.vocab_size,
@@ -450,9 +455,12 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         self.num_shared_experts = 0
         self.num_redundant_experts = example.n_redundant_experts
 
-    @staticmethod
-    def get_model_state_cls():
+    def get_model_state_cls(self):
         # amd_kernels route `ergo_verify_sampler` (see akr_spec)
+        if self.use_mono:
+            from .mono.runtime import mono_model_state_cls
+
+            return mono_model_state_cls(model_state_cls())
         return model_state_cls()
 
     def update_physical_experts_metadata(
@@ -472,6 +480,9 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+        mono = self.model.mono
+        if mono is not None and mono.serves(positions.shape[0]):
+            return mono.forward(input_ids, positions, inputs_embeds)
         return self.model(input_ids, positions, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:

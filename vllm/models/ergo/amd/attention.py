@@ -91,11 +91,15 @@ class ErgoAttention(nn.Module):
         self.akr.load(self)
 
     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        return self.akr.wo_proj(self, self.core(positions, x))
+
+    def core(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """The attention output before `wo` (its input)."""
         qkv, kv_inserted = self.akr.qkv_proj(self, positions, x)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         if kv_inserted and decode_only(self.attn.layer_name):
             k = v = None
-        return self.akr.wo_proj(self, self.attn(q, k, v))
+        return self.attn(q, k, v)
 
     def qk_norm_rope(self, qkv: torch.Tensor, positions: torch.Tensor) -> None:
         rope = self.rotary_emb

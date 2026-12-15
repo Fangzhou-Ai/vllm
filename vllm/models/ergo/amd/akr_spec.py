@@ -30,7 +30,7 @@ and the DSpark drafter (`kernel_config.amd_kernels`).
 - `ergo_draft_context_store`: K norm + RoPE + the 5 layers' context K/V cache
   inserts in one launch (`attention.kv_norm_rope_insert_multilayer`).
 
-Decode-time routes serve steps of more than `MIN_ROWS` target rows (smaller
+Decode-time routes serve steps of more than `akr_mono_rows()` target rows (smaller
 steps belong to the mono decode kernel); prefill context stores serve any
 size. Each call checks its entry's blocker and logs once when it runs stock.
 """
@@ -39,8 +39,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-import os
-
 import torch
 
 from vllm.logger import init_logger
@@ -48,6 +46,8 @@ from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, covered
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
+
+from .mono.rows import akr_mono_rows
 
 logger = init_logger(__name__)
 
@@ -68,9 +68,6 @@ ROUTES = AmdKernelsRoutes(
     },
 )
 
-# Decode steps of at most this many rows are left to the mono decode kernel (VLLM_ERGO_AKR_MONO_ROWS, default 0:
-# mono is not on main yet, so these routes serve every decode size).
-MIN_ROWS = int(os.environ.get("VLLM_ERGO_AKR_MONO_ROWS", "0"))
 VOCAB = 262144
 TP = 8
 VOCAB_SHARD = VOCAB // TP
@@ -82,7 +79,7 @@ SHARDED_MARKOV_CHUNK = 32
 
 
 def decode_rows_ok(rows: int) -> bool:
-    return rows > MIN_ROWS
+    return rows > akr_mono_rows()
 
 
 def is_ergo(vllm_config) -> bool:
@@ -301,7 +298,7 @@ class ErgoVerifySampler:
         if batch.num_reqs == 0 or batch.num_draft_tokens == 0:
             return "no draft tokens"
         if not decode_rows_ok(rows):
-            return f"{rows} rows (<= {MIN_ROWS}: mono decode)"
+            return f"{rows} rows (<= {akr_mono_rows()}: mono decode)"
         if batch.num_reqs > VERIFY_MAX_REQS:
             return f"{batch.num_reqs} requests (> {VERIFY_MAX_REQS})"
         if self.masked:
@@ -728,7 +725,7 @@ class ShardedMarkov:
         )
 
     def __call__(self, num_reqs: int, head_hidden: torch.Tensor) -> bool:
-        # Serves every draft step, also of at most MIN_ROWS rows: the stock
+        # Serves every draft step, also of at most akr_mono_rows() rows: the stock
         # loop cannot write the vocab-sharded cache.
         spec = self.spec
         k = spec.num_speculative_steps
@@ -1002,7 +999,7 @@ def _draft_attention_call_reason(handle, query, md, kv_cache) -> str | None:
     if n > handle.max_reqs or n > 256:
         return f"{n} requests"
     if not decode_rows_ok(n * (handle.ql + 1)):
-        return f"{n} requests (<= {MIN_ROWS} target rows: mono decode)"
+        return f"{n} requests (<= {akr_mono_rows()} target rows: mono decode)"
     if (
         kv_cache.dtype != torch.bfloat16
         or kv_cache.dim() != 4

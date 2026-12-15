@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """`--monokernel` for Ergo on ROCm: a decode or verify step of at most
-`MAX_TOKENS` rows, captured in a FULL CUDA graph, runs each MoE layer's
-attention with vLLM's modules up to wo's input and the rest of the layer as
-one `ergo_layer` launch. Every other step runs the stock (compiled) model.
+`rows.mono_max_rows()` rows, captured in a FULL CUDA graph, runs each MoE
+layer's attention with vLLM's modules up to wo's input and the rest of the
+layer as one `ergo_layer` launch. Every other step runs the layer-by-layer
+model, whose `amd_kernels` routes leave exactly those steps to this one
+(`rows.akr_mono_rows()`).
 
-Built after the weights load (`ErgoMonoModelState`), collectively over the TP
+Built after the weights load (`mono_model_state_cls`), collectively over the TP
 group: every rank agrees on the verdict before anything collective runs, and
 the launches for every width compile before graph capture."""
 
@@ -20,20 +22,17 @@ from vllm.config import CUDAGraphMode
 from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
-from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+from .rows import mono_max_rows
 
 logger = init_logger(__name__)
 
 DEADLINE_S = 20.0
-# Every width the launch is built for: with the attention front and the KV
-# insert it beats the stock path at 9-16 rows too (AgentX c8: 16 rows +2.6 %
-# throughput / +7.9 % P90 interactivity, 8 rows +1.1 % / +2.1 %).
-MAX_ROWS = 16
 FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
              "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
 
 
-def _kv_target(attn, kvh: int):
+def _kv_target(attn, kvh: int, block_size: int):
     """(kv mode, cache, slot mapping, k scale, v scale) for the launch to
     insert the next layer's k / v itself: `[blocks, kvh, block_size, 2 D]`
     contiguous (bf16: 1, fp8: 2); (0, ...) otherwise (`VLLM_ERGO_MONO_KV=0`),
@@ -47,9 +46,17 @@ def _kv_target(attn, kvh: int):
         slots is None
         or cache.dim() != 4
         or cache.shape[1] != kvh
+        or cache.shape[2] != block_size
         or cache.shape[-1] != 2 * layer.head_size
         or not cache.is_contiguous()
     ):
+        logger.info_once(
+            "Ergo monokernel: the attention inserts k / v of %s (cache %s, "
+            "built for %d-token blocks)",
+            attn.layer_name,
+            tuple(cache.shape),
+            block_size,
+        )
         return (0,)
     return (1 if cache.element_size() == 2 else 2, cache, slots, layer._k_scale,
             layer._v_scale)  # fmt: skip
@@ -130,9 +137,12 @@ def _front_tensors(attention, cos_sin) -> dict:
 
 
 def _weight_refusals(model, tp_size: int) -> list[str]:
-    from vllm.models.ergo.nvidia.moe import ErgoMoE
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        AiterMxfp4Experts,
+    )
 
-    from ..akr_experts import contiguous_expert_offset
+    from ..moe import ErgoMoE
+    from ..ops.moe import contiguous_expert_offset
     from . import layout as L
 
     reasons = []
@@ -142,17 +152,28 @@ def _weight_refusals(model, tp_size: int) -> list[str]:
         moe = layer.feed_forward
         if not isinstance(moe, ErgoMoE):
             continue
-        if contiguous_expert_offset(moe) != rank * local:
+        routed = moe.experts.routed_experts
+        offset = contiguous_expert_offset(
+            routed._expert_map, moe.n_local_physical_experts
+        )
+        if offset != rank * local:
             reasons.append(f"layer {i}: experts not contiguous by rank")
         try:
             t = _layer_tensors(layer, model.norm)
         except AttributeError as err:
             reasons.append(f"layer {i}: {err}")
             break
-        if t["w13"].numel() != local * L.w1_expert_bytes():
+        experts = routed.quant_method.moe_kernel.fused_experts
+        if not isinstance(experts, AiterMxfp4Experts) or (
+            t["w13"].numel() != local * L.w1_expert_bytes()
+        ):
             reasons.append(f"layer {i}: routed experts are not MXFP4 (AITER)")
         if t["w_o"].dtype != torch.bfloat16 or t["w_su"].dtype != torch.bfloat16:
             reasons.append(f"layer {i}: wo and the shared expert must be bf16")
+        akr = layer.attention.akr
+        if not akr.dual and (akr.wqkv_packed is not None or akr.wo_packed is not None):
+            # `attn_qkv_fused` / `attn_wo_skinny` packed them in place
+            reasons.append(f"layer {i}: wqkv / wo are not row-major")
         if reasons:
             break
     return reasons
@@ -177,7 +198,7 @@ class ErgoMono:
         from .layer import peer_buffer_bytes
         from .layer import scratch_bytes, scratch_layout
         from . import layout as L
-        from vllm.models.ergo.nvidia.moe import ErgoMoE
+        from ..moe import ErgoMoE
 
         tp = get_tp_group()
         self.tp_size = tp.world_size
@@ -203,10 +224,10 @@ class ErgoMono:
         self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
         self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
         # the widths the launch beats the stock layer at (VLLM_ERGO_MONO_MAX_ROWS)
-        max_rows = int(os.environ.get("VLLM_ERGO_MONO_MAX_ROWS", MAX_ROWS))
-        self.widths = tuple(range(1, min(max_rows, L.MAX_TOKENS) + 1))
+        self.widths = tuple(range(1, mono_max_rows() + 1))
         eps = model.layers[0].post_attention_norm.variance_epsilon
         kv_bs = vllm_config.cache_config.block_size
+        self.kv_bs = kv_bs
         self.keys = {
             s: LayerBuild(tokens=s, tp=self.tp_size, kv_block_size=kv_bs, eps=eps)
             for s in self.widths
@@ -301,7 +322,9 @@ class ErgoMono:
                 )
                 ft = {**front, "positions": positions, "q_out": qkv[0], "k_out": qkv[1],
                       "v_out": qkv[2]}  # fmt: skip
-                kvt = _kv_target(model.layers[i + 1].attention.attn, self.kvh)
+                kvt = _kv_target(
+                    model.layers[i + 1].attention.attn, self.kvh, self.kv_bs
+                )
                 kv = kvt[0]
                 ft |= dict(zip(("kv_cache", "slot_mapping", "k_scale", "v_scale"),
                                kvt[1:] if kv else (out,) * 4))  # fmt: skip
@@ -322,13 +345,19 @@ class ErgoMono:
         self.peer.close()
 
 
-class ErgoMonoModelState(DefaultModelState):
-    def __init__(self, vllm_config, model, encoder_cache, device):
-        super().__init__(vllm_config, model, encoder_cache, device)
-        backbone = model.model
-        backbone.mono = ErgoMono(backbone, vllm_config)
-        self._finalizer = weakref.finalize(self, backbone.mono.close)
-        self._finalizer.atexit = False
+def mono_model_state_cls(base: type) -> type:
+    """`base` (the model's ROCm model state) plus the mono launches, built
+    once the weights are loaded and before graph capture."""
 
-    def close(self) -> None:
-        self._finalizer()
+    class ErgoMonoModelState(base):
+        def __init__(self, vllm_config, model, encoder_cache, device):
+            super().__init__(vllm_config, model, encoder_cache, device)
+            backbone = model.model
+            backbone.mono = ErgoMono(backbone, vllm_config)
+            self._finalizer = weakref.finalize(self, backbone.mono.close)
+            self._finalizer.atexit = False
+
+        def close(self) -> None:
+            self._finalizer()
+
+    return ErgoMonoModelState
