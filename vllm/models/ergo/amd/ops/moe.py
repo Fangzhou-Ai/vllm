@@ -10,8 +10,9 @@ so one all-reduce yields whole rows for the per-expert norm; and the
   place of AITER's BF16-activation ReLU² stages and the Triton finalize.
 - `moe_router`: the gate GEMM, sigmoid + bias top-8, renormalize and routed
   scaling, the rank's expert sort and the MXFP8 rows in one launch at decode
-  sizes, two at prefill sizes (`moe.expert_routing`), in place of the gate
-  linear and vLLM's router. Needs `moe_experts`, which reads its MXFP8 rows.
+  sizes (`moe.expert_routing`, up to `ROUTER_MAX_ROWS`), in place of the gate
+  linear and vLLM's router, on its own copy of the gate (+4 MiB per layer).
+  Needs `moe_experts`, which reads its MXFP8 rows.
 - `shared_ffn` / `dense_ffn`: the shared expert's and the layer-0 dense FFN's
   ReLU² MLP shard at decode sizes (`decoder/bf16_relu2_mlp_h8192`), on a copy
   of their weights in the kernel layout: only with
@@ -41,9 +42,13 @@ ROUTES = AmdKernelsRoutes(
 )
 
 MIN_ROWS = 17
+# Largest step of `moe_router`: above it the experts re-sort the routing launch's
+# rows, and at 2048 rows the stock gate + router are faster.
+ROUTER_MAX_ROWS = 288
 # Largest step of the decode ReLU² MLP routes, by intermediate size: where the
-# kernel beats the stock linears (graph replay, cold weights, MI355X).
-RELU2_MLP_MAX_ROWS = {1024: 288, 4096: 144}
+# layer beats the stock linears (the shared expert beside the experts on the
+# aux stream), measured on TP8 + EP8 MI355X with CUDA graphs.
+RELU2_MLP_MAX_ROWS = {1024: 72, 4096: 72}
 
 
 @triton.jit
@@ -254,10 +259,10 @@ class AkrRelu2Mlp:
             reason = None
         if not covered(f"decoder relu2_mlp ({route})", reason):
             return None
-        if fp8:
-            pack = lambda w: pack_mxfp8_weight(*quantize_mxfp8(w))  # noqa: E731
-        else:
-            pack = pack_weight
+
+        def pack(w: torch.Tensor) -> Any:
+            return pack_mxfp8_weight(*quantize_mxfp8(w)) if fp8 else pack_weight(w)
+
         key = (inter, fp8, w1.device)
         ws = _relu2_mlp_workspaces.get(key)
         if ws is None:
@@ -365,9 +370,7 @@ class AkrExperts:
                     expert_offset=offset,
                 ),
             )
-        akr = cls(
-            weights, routed.expert_output_norm_scale, moe.top_k, offset, routing
-        )
+        akr = cls(weights, routed.expert_output_norm_scale, moe.top_k, offset, routing)
         akr._warm_up(moe)
         return akr
 
@@ -424,7 +427,12 @@ class AkrExperts:
         n = x.shape[0]
         ok = self._routes.get(n)
         if ok is None:
-            ok = self._routes[n] = covered(h.op, h.blocker(x))
+            reason = (
+                f"{n} rows: above {ROUTER_MAX_ROWS}, the stock router is faster"
+                if n > ROUTER_MAX_ROWS
+                else h.blocker(x)
+            )
+            ok = self._routes[n] = covered(h.op, reason)
         return h(x) if ok else None
 
     def __call__(

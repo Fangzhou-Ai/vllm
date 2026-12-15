@@ -109,9 +109,7 @@ class ErgoMLP(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         if self.akr_weights != "off" and self.down.reduce_results:
-            self.akr = AkrRelu2Mlp.prepare(
-                "dense_ffn", self.up, self.down, fp8=False
-            )
+            self.akr = AkrRelu2Mlp.prepare("dense_ffn", self.up, self.down, fp8=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.akr is not None and self.akr.serves(x):
@@ -447,8 +445,8 @@ class ErgoMoE(nn.Module):
         else:
             reason = None
         self.akr_experts = AkrExperts.prepare(self, experts, reason)
-        self.overlap_shared = (
-            self.akr_experts is not None and ROUTES.on("shared_overlap")
+        self.overlap_shared = self.akr_experts is not None and ROUTES.on(
+            "shared_overlap"
         )
 
     @property
