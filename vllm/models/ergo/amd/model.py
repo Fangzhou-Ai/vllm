@@ -27,6 +27,7 @@ from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.sequence import IntermediateTensors
 
 from ..configs import ErgoConfig
+from .akr_spec import install_lm_head_method, model_state_cls
 from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
@@ -198,6 +199,7 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
             config.hidden_size,
             prefix=f"{prefix}lm_head",
         )
+        install_lm_head_method(self.lm_head)
         self.logits_processor = LogitsProcessor(config.vocab_size)
 
         moe_ffns = [m for m in self.modules() if isinstance(m, ErgoMoE)]
@@ -212,6 +214,11 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         # The shared expert is never a routed (EPLB) expert slot.
         self.num_shared_experts = 0
         self.num_redundant_experts = example.n_redundant_experts
+
+    @staticmethod
+    def get_model_state_cls():
+        # amd_kernels route `ergo_verify_sampler` (see akr_spec)
+        return model_state_cls()
 
     def update_physical_experts_metadata(
         self,
