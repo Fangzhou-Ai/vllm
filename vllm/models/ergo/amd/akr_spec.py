@@ -483,7 +483,7 @@ def _make_model_state_cls():
             spec = self.vllm_config.speculative_config
             if base is not None or spec is None or not ROUTES.on("ergo_verify_sampler"):
                 return base
-            from vllm.v1.watermarking.config import (
+            from vllm.v1.watermarking.spec_decode import (
                 speculative_target_watermark_key,
             )
             from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
