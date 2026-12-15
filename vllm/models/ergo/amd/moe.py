@@ -108,13 +108,17 @@ class ErgoMLP(nn.Module):
         self.akr_weights = ffn_packed_weights() if ROUTES.on("dense_ffn") else "off"
 
     def process_weights_after_loading(self) -> None:
-        if self.akr_weights != "off" and self.down.reduce_results:
+        if self.akr_weights != "off":
             self.akr = AkrRelu2Mlp.prepare("dense_ffn", self.up, self.down, fp8=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.akr is not None and self.akr.serves(x):
-            # amd_kernels route `dense_ffn` (decoder relu2_mlp)
-            return tensor_model_parallel_all_reduce(self.akr(x))
+            # amd_kernels route `dense_ffn` (decoder relu2_mlp). The partial is
+            # left unreduced when the `ergo_boundary_ffn` route reduces it.
+            out = self.akr(x)
+            if self.down.reduce_results:
+                out = tensor_model_parallel_all_reduce(out)
+            return out
         up, _ = self.up(x)
         output, _ = self.down(self.act_fn(up))
         return output
@@ -484,7 +488,10 @@ class ErgoMoE(nn.Module):
     def _shared_expert(self, x: torch.Tensor) -> torch.Tensor:
         """The TP-sharded shared expert before its norm, on the rows of `x`."""
         if self.akr_shared is not None and self.akr_shared.serves(x):
-            return tensor_model_parallel_all_reduce(self._shared_partial(x))
+            shared = self._shared_partial(x)
+            if self.shared_down_proj.reduce_results:
+                shared = tensor_model_parallel_all_reduce(shared)
+            return shared
         up, _ = self.shared_up_proj(x)
         shared, _ = self.shared_down_proj(self.shared_act_fn(up))
         return shared
@@ -544,10 +551,13 @@ class ErgoMoE(nn.Module):
         routed = akr(rows, scales, topk_weights, topk_ids, self.eps)
         if stream is not None:
             torch.cuda.current_stream().wait_stream(stream)
-        return (
-            tensor_model_parallel_all_reduce(routed),
-            tensor_model_parallel_all_reduce(shared),
-        )
+        # The `ergo_boundary_ffn` route (model.py `defer_reductions`) reduces
+        # both partials itself in its fused boundary.
+        if not self.experts.routed_experts.moe_config.skip_final_all_reduce:
+            routed = tensor_model_parallel_all_reduce(routed)
+        if self.shared_down_proj.reduce_results:
+            shared = tensor_model_parallel_all_reduce(shared)
+        return routed, shared
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The routed output and the shared expert's output before its norm,
