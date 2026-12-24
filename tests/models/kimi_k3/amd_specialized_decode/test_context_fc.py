@@ -207,3 +207,40 @@ def test_context_cat_replay(monkeypatch):
             (actual, want),
         ):
             assert torch.equal(left.view(torch.int16), right.view(torch.int16))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="C1 graph replay")
+@torch.inference_mode()
+def test_context_middle_snapshot_replay():
+    """Pack four finished snapshots plus the ordinary rounded fifth add."""
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import context_middle
+
+    rng = torch.Generator(device="cuda").manual_seed(852)
+    inputs = torch.randn(6, 8, 7168, device="cuda", dtype=torch.bfloat16, generator=rng)
+    aux = list(inputs[:4].unbind())
+    prefix, delta = inputs[4], inputs[5]
+    fifth = torch.empty_like(prefix)
+    packed = torch.empty((8, 35840), device="cuda", dtype=inputs.dtype)
+
+    def pack():
+        context_middle._snapshot_pack[(80,)](
+            *aux, prefix, delta, fifth, packed, num_warps=8, num_stages=2
+        )
+
+    pack()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        pack()
+    for _ in range(5):
+        inputs.normal_(generator=rng)
+        unchanged = inputs.clone()
+        want = prefix + delta
+        fifth.fill_(float("nan"))
+        packed.fill_(float("nan"))
+        graph.replay()
+        for x, y in (
+            (inputs, unchanged),
+            (fifth, want),
+            (packed, torch.cat([*aux, want], dim=-1)),
+        ):
+            assert torch.equal(x.view(torch.int16), y.view(torch.int16))

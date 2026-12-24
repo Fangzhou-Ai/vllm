@@ -547,3 +547,16 @@ concatenation. The option defaults off.
 `K31_SHARED_PREP_STREAM=1` permits context work on the idle target
 preparation stream on eligible `K31_DRAFT_REJOIN=1` steps. Both
 options default off.
+
+### Optional DSpark local projection overlap
+
+Set `K31_CONTEXT_MIDDLE=1` alongside `K31_CONTEXT_FC=1`,
+`K31_CONTEXT_CAT=1` and fused Pair4 on every rank. This option is off
+by default. Only the single eight-token FULL target graph with five
+persistent snapshots and the ordinary unquantized TP8 draft FC is eligible.
+Snapshot 92 also packs the five rows. After scoring, the graph overlaps
+the local BF16 projection with the final standalone Pair4 publication
+and rejoins before K2. The draft still gathers these columns in its
+original side-stream order. Check for `K31_CONTEXT_MIDDLE captured`
+during graph capture. Unsupported layouts or missing publication keep
+the existing context path. Restart after changing weights or settings.

@@ -3,7 +3,7 @@
 """Pack five DSpark auxiliary rows in the final C1 AttnRes launch."""
 
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
@@ -18,6 +18,7 @@ from vllm.triton_utils import tl, triton
 @dataclass
 class _Capture:
     fc: Any
+    middle: Any = None
     pending: tuple[torch.Tensor, tuple[torch.Tensor, ...], torch.Tensor] | None = None
 
 
@@ -38,11 +39,46 @@ def capture(fc, model, linear):
             for m in (model, linear, getattr(linear, "model", None))
         )
     )
-    token = _active.set(_Capture(fc) if enabled else None)
+    ctx = _Capture(fc) if enabled else None
+    if (
+        ctx is not None
+        and os.getenv("K31_CONTEXT_MIDDLE") == "1"
+        and not any(
+            getattr(m, "_forward_pre_hooks", None)
+            for m in (model, linear, getattr(linear, "model", None))
+        )
+    ):
+        from vllm.models.kimi_k3.amd.specialized_decode.levers import context_middle
+
+        ctx.middle = context_middle.prepare(fc, linear)
+    token = _active.set(ctx)
     try:
         yield
     finally:
         _active.reset(token)
+
+
+def pack_snapshot(model, step, outputs, prefix, delta, bank, prior):
+    ctx = _active.get()
+    return (
+        ctx is not None
+        and ctx.middle is not None
+        and ctx.middle.arm(model, step, outputs, prefix, delta, bank, prior)
+    )
+
+
+def overlap(call):
+    ctx = _active.get()
+    if ctx is None or ctx.middle is None:
+        return nullcontext()
+    return ctx.middle.publish(call)
+
+
+def take_local(fc, hidden, aux):
+    ctx = _active.get()
+    if ctx is None or ctx.middle is None:
+        return None
+    return ctx.middle.take(fc, hidden, aux)
 
 
 def _layout(prefix, delta, bank, norm, qk, out, aux):
@@ -76,6 +112,10 @@ def finish(prefix, delta, bank, norm, qk, out, aux, blocks, eps):
     if ctx is None:
         return None
     ctx.pending = None
+    if ctx.middle is not None and ctx.middle.matches(out, aux):
+        # The private FC already consumed all snapshots. Use the usual
+        # final AttnRes, without packing the same data a second time.
+        return None
     if blocks != 8 or not prefix.is_cuda or prefix.device != ctx.fc.weight.device:
         return None
     if out is None:

@@ -1298,9 +1298,25 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                     aux = hidden_states + delta
                 else:
                     # This prefix is a snapshot, never a residual input.
-                    aux = torch.add(
-                        hidden_states, delta, out=outputs[1][len(aux_hidden_states)]
+                    from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+                        context_cat,
                     )
+
+                    aux = outputs[1][len(aux_hidden_states)]
+                    if (
+                        layer_idx != 91
+                        or kernel is None
+                        or not context_cat.pack_snapshot(
+                            self,
+                            step,
+                            outputs,
+                            hidden_states,
+                            delta,
+                            residual,
+                            aux_hidden_states,
+                        )
+                    ):
+                        torch.add(hidden_states, delta, out=aux)
                 self._maybe_add_hidden_state(
                     aux_hidden_states, layer_idx + 1, aux, residual
                 )

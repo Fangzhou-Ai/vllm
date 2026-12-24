@@ -155,6 +155,12 @@ def try_publish(group, logits, ends, selected, max_model_len) -> bool:
         raise RuntimeError("K2 pull requires a single producer on the capture stream")
     if call.defer and state.fused:
         call.pending = (logits, ends)
+    elif state.fused:
+        from vllm.models.kimi_k3.amd.specialized_decode.levers import context_cat
+
+        # Enter the branch only after admission and always rejoin before K2.
+        with context_cat.overlap(call):
+            _publish(call, logits, ends)
     else:
         _publish(call, logits, ends)
     return True

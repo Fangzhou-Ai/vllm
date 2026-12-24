@@ -72,14 +72,20 @@ def project(fc, output):
         )
     ):
         return None
-    # The private concatenation belongs to this graph. The speculator's
-    # persistent staging buffer remains available to all fallback paths.
-    packed = context_cat.take(fc, output[0], aux)
-    if packed is None:
-        packed = torch.cat(aux, dim=-1)
-    elif torch.cuda.is_current_stream_capturing():
-        logger.info_once("K31_CONTEXT_CAT captured the final AttnRes and DSpark pack")
-    local = fc.quant_method.apply(fc, packed)
+    local = context_cat.take_local(fc, output[0], aux)
+    if local is not None:
+        logger.info_once("K31_CONTEXT_MIDDLE captured local FC alongside final Pair4")
+    else:
+        # The private concatenation belongs to this graph. The speculator's
+        # persistent staging buffer remains available to all fallback paths.
+        packed = context_cat.take(fc, output[0], aux)
+        if packed is None:
+            packed = torch.cat(aux, dim=-1)
+        elif torch.cuda.is_current_stream_capturing():
+            logger.info_once(
+                "K31_CONTEXT_CAT captured the final AttnRes and DSpark pack"
+            )
+        local = fc.quant_method.apply(fc, packed)
     if (
         local.shape != (8, 896)
         or local.dtype != torch.bfloat16
