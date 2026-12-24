@@ -369,6 +369,9 @@ class RunBuild:
     kfast: int = 0  # 1=compact gates, 2=wave-parallel convolution
     # C1 DMA only. Convolve Q/K/V on their paired projection workers.
     reorder: int = 0
+    # Keep panels of a head near each other and reduce all eight KDA
+    # output dots together. Only for the short, non-writing C1 schedule.
+    group_heads: int = 0
     # Positive index-head multiplier appends a paired D1a and score row.
     exit_pre: float = 0.0
     # K2's tail on chip (1): every shared-down task (448, 11 MB) runs on the
@@ -502,6 +505,16 @@ class RunBuild:
             raise ValueError("KDA reorder must be 0 or 1")
         if not self.dma_in or self.kfast != 3 or self.kda0:
             object.__setattr__(self, "reorder", 0)
+        if self.group_heads not in (0, 1):
+            raise ValueError("KDA group_heads must be 0 or 1")
+        if (
+            not self.reorder
+            or not self.std
+            or self.cflag
+            or self.bw
+            or self.nblocks > 6
+        ):
+            object.__setattr__(self, "group_heads", 0)
         wide = self.tokens > XB_ALL
         if self.xbn < 0:
             object.__setattr__(self, "xbn", 7 if wide else 0)
@@ -707,6 +720,18 @@ def kda_norm_run(c, c2, req, h, ch, task):
     gpu.barrier()
 
 
+def grouped_task(task):
+    """Map 96 CTA indices to the 12 heads and their eight state panels.
+
+    Spread the first eight heads over the eight low CTA residues, then
+    use two residues per remaining head. This only changes ownership.
+    State, norm and core addresses are indexed by the logical task.
+    """
+    first = task % 8 * 8 + task // 8
+    tail = 64 + task % 4 * 8 + (task - 64) // 4
+    return (task < 64).select(first, tail)
+
+
 @traced
 def kda_tasks_run(c, c2, on, tls):
     """``kda.kda_tasks`` with ``kda_norm_run``."""
@@ -714,6 +739,8 @@ def kda_tasks_run(c, c2, on, tls):
     if const_expr(c["pre"] >= 1):
         c["args"].pin(PIN_KDA)
     for task in range(first_task(bid, c["kda0"]), (s // L) * NH * NVCH, BLOCKS):
+        if const_expr(c["group_heads"]):
+            task = grouped_task(task)
         req = task // (NH * NVCH)
         h = (task // NVCH) % NH
         ch = task % NVCH
@@ -1726,6 +1753,9 @@ def build(key: RunBuild):
         assert (PROJ, kda.QKV, kda.FA_0, kda.BETA_0) == (1536, 4608, 6144, 6272)
         assert (kda.HD, VCH, kda.CONV_W) == (128, 16, 4)
         assert BLOCKS - NA == 200 and THREADS == 512
+    if key.group_heads:
+        assert key.reorder and key.std and not key.cflag
+        assert (NH, NVCH, s, L) == (12, 8, 8, 8)
     assert not key.handoff or (
         s == L == 8
         and key.handoff == 1
@@ -1889,6 +1919,7 @@ def build(key: RunBuild):
         + (f"_kf{key.kfast}" if key.kfast else "")
         + ("_dma" if key.dma_in else "")
         + ("_reorder1" if key.reorder else "")
+        + ("_gh1" if key.group_heads else "")
         + ("_xpre1" if key.exit_pre else "")
         + (f"_join{key.join}" if key.join else "")
         + ("_aux" if key.snapshot else "")
@@ -1997,6 +2028,7 @@ def build(key: RunBuild):
             "nwp": key.nwp,
             "native_x": bool(key.dma_in),
             "reorder": key.reorder,
+            "group_heads": key.group_heads,
             "dma": env["xl"] + DMA_BASE // 4 if key.dma_in else None,
             "st_defer": bool(key.std),
             "kfast": key.kfast if L == 8 and key.state_len == 10 else 0,

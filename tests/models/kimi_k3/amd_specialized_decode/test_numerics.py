@@ -1378,6 +1378,7 @@ def _kda_run_opt_worker(
         join=False,
         snapshot=False,
         reorder=0,
+        group_heads=0,
         windows=False,
     ):
         # Regenerate the same seeded, strided states for each in-place update.
@@ -1434,9 +1435,11 @@ def _kda_run_opt_worker(
             handoff=int(nlayers > 1),
             dma_in=dma_in,
             reorder=reorder,
+            group_heads=group_heads,
             bw=int(entry is not None),
         )
         assert key.reorder == reorder
+        assert key.group_heads == group_heads
         if entry is not None:
             from vllm.models.kimi_k3.amd.specialized_decode.runtime import runs
 
@@ -1528,11 +1531,12 @@ def _kda_run_opt_worker(
     # path for both state strides and both ends of the accepted window.
     args = dict(kfast=3, ugp=6, nlayers=3, dma_in=1, windows=True)
     want = launch(opt, **args)
-    got = launch(opt, reorder=1, **args)
-    for i, (a, b) in enumerate(zip(got, want)):
-        assert torch.equal(
-            a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
-        ), i
+    for group_heads in (0, 1):
+        got = launch(opt, reorder=1, group_heads=group_heads, **args)
+        for i, (a, b) in enumerate(zip(got, want)):
+            assert torch.equal(
+                a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+            ), (group_heads, i)
 
     # Folded DSA at layer 35 precedes a block write. The entry producer
     # reads three blocks, the KDA consumer writes and then uses a fourth.

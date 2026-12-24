@@ -510,6 +510,37 @@ def test_dsa_final_handoff_requires_matching_consumer(monkeypatch, capturing):
     assert not seen[-1]  # The join is inactive. Materialize the delta.
 
 
+def test_c1_group_heads_guards():
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    active = run.RunBuild(
+        tokens=8,
+        qlen=8,
+        nblocks=4,
+        state_len=10,
+        dma_in=1,
+        kfast=3,
+        reorder=1,
+        group_heads=1,
+    )
+    assert active.group_heads == 1
+    for change in (
+        {"dma_in": 0},
+        {"kfast": 1},
+        {"reorder": 0},
+        {"std": 0},
+        {"cflag": 1},
+        {"bw": 1},
+        {"nblocks": 7},
+        {"tokens": 16},
+    ):
+        assert replace(active, **change).group_heads == 0
+    with pytest.raises(ValueError, match="group_heads"):
+        replace(active, group_heads=2)
+
+
 def test_join_snapshot_layout():
     prefix = torch.zeros(8, 7168, dtype=torch.bfloat16)
     out = torch.empty_like(prefix)
