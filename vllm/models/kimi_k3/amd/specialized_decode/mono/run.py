@@ -78,6 +78,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     bf16_pair,
     bf16_round,
     hw_rsq,
+    lane_gather,
     ld_i32,
     lds_bytes,
     memrealtime,
@@ -509,6 +510,9 @@ class RunBuild:
     route_wave: int = 0
     # A rank-local column within each 128-wide tile. -1 keeps plain packing.
     pack_column: int = -1
+    # With reordered eight-row KDA, fetch the output gate with Q/K/V and
+    # share the eight tagged norm sums within each 16-lane row.
+    gate_norm: int = 0
 
     def __post_init__(self):
         if self.pack_column != -1 and not (
@@ -521,6 +525,10 @@ class RunBuild:
             raise ValueError("KDA reorder must be 0 or 1")
         if not self.dma_in or self.kfast != 3 or self.kda0:
             object.__setattr__(self, "reorder", 0)
+        if self.gate_norm not in (0, 1):
+            raise ValueError("KDA gate_norm must be 0 or 1")
+        if not self.reorder:
+            object.__setattr__(self, "gate_norm", 0)
         if self.group_heads not in (0, 1):
             raise ValueError("KDA group_heads must be 0 or 1")
         if (
@@ -724,7 +732,7 @@ def rearm_final(c, j):
 
 
 @traced
-def kda_norm_run(c, c2, req, h, ch, task):
+def kda_norm_run(c, c2, req, h, ch, task, k):
     """``kda.kda_norm`` with the core rows handed to this launch's o_proj: the
     same gated RMSNorm, bf16, as tagged pairs (K2's tag) -> CT, then the task's
     flag CF, put without a drain (the rows carry their own tags)."""
@@ -737,18 +745,41 @@ def kda_norm_run(c, c2, req, h, ch, task):
         # (``nwp`` 1) the norm weight's load in flight under the poll, not
         # one more round trip behind it
         wn = kda.ld_bf(a["on_w"], vr) if c["nwp"] else None
-        got = c["poll"](
-            [(c["onrm"], ((req * NH + h) * L + j) * NVCH + q, 1) for q in range(NVCH)]
-            + [(c["proj"], (req * L + j) * kda.NPROJ + kda.G2_0 + h * kda.HD + vr, 1)]
-        )
-        stamp(c["on"], c["rtl"], tid, 8)
-        ss = kda.sum_polled(got[:NVCH])
+        if const_expr(c["gate_norm"]):
+            # Sixteen consecutive lanes own a token. Poll one panel per
+            # lane and broadcast the first eight lanes' payloads in panel
+            # order. Keep the same FP32 additions as sum_polled.
+            idx = ((req * NH + h) * L + j) * NVCH
+            own = c["poll"]([(c["onrm"], idx + e % NVCH, 1)])[0][0]
+            row = c["lane"] // VCH * VCH
+            ss = kda.f32_of(lane_gather(own, row))
+            for q in range_constexpr(1, NVCH):
+                ss = ss + kda.f32_of(lane_gather(own, row + q))
+            act = k["out_gate"]
+            stamp(c["on"], c["rtl"], tid, 8)
+        else:
+            got = c["poll"](
+                [
+                    (c["onrm"], ((req * NH + h) * L + j) * NVCH + q, 1)
+                    for q in range(NVCH)
+                ]
+                + [
+                    (
+                        c["proj"],
+                        (req * L + j) * kda.NPROJ + kda.G2_0 + h * kda.HD + vr,
+                        1,
+                    )
+                ]
+            )
+            stamp(c["on"], c["rtl"], tid, 8)
+            ss = kda.sum_polled(got[:NVCH])
+            act = kda.sigmoid(kda.f32_of(got[NVCH][0]))
         r = hw_rsq(ss * fx.Float32(1.0 / kda.HD) + fx.Float32(c["onorm_eps"]))
         y = (
             fx.ptr_load(c["ol"] + (j * VCH + e))
             * r
             * (wn if c["nwp"] else kda.ld_bf(a["on_w"], vr))
-            * kda.sigmoid(kda.f32_of(got[NVCH][0]))
+            * act
         )
         at = (req * L + j) * PROJ + h * kda.HD + vr
         # lane e ^ 1 holds the pair's other half (VCH even: the same branch)
@@ -801,7 +832,7 @@ def kda_tasks_run(c, c2, on, tls):
         stamp(on, tls, tid, 9)
         kda.kda_recur(c, k, req, h, ch)
         stamp(on, tls, tid, 10)
-        kda_norm_run(c, c2, req, h, ch, task)
+        kda_norm_run(c, c2, req, h, ch, task, k)
         stamp(on, tls, tid, 11)
         if const_expr(c["st_defer"]):
             kda.kda_state_flush(c, k)
@@ -2244,6 +2275,9 @@ def build(key: RunBuild):
         size = WAVES * 2 * 4 * 64 * 16
         assert size <= lds_bytes(K1GemvLds)
         assert size <= lds_bytes(RouteLds) + DMA_BASE
+    if key.gate_norm:
+        assert s == L == 8 and key.reorder and THREADS == 512
+        assert VCH == 16 and NVCH == WAVES == 8
     total_lds = lds_bytes(Smem) + lds_bytes(RedLds) + lds_bytes(MainLds)
     assert total_lds <= LDS_BYTES, total_lds
     if key.inline_top:
@@ -2274,6 +2308,7 @@ def build(key: RunBuild):
         + (f"_xp{key.xpad}" if key.xpad else "")
         + (f"_wt{waits_of(key)}" if waits_of(key) else "")
         + ("_rw1" if key.route_wave else "")
+        + ("_gn1" if key.gate_norm else "")
         + ("_ns" if key.stream_states else "")
         + ("_tile" if key.tiled else "_ln" if key.lines else "")
         + ("_t" if key.timeline else "")
@@ -2375,6 +2410,7 @@ def build(key: RunBuild):
             "reorder": key.reorder,
             "group_heads": key.group_heads,
             "packed_input": key.packed_input,
+            "gate_norm": key.gate_norm,
             "pack_column": key.pack_column,
             "predecode": predecode,
             "dma": env["xl"] + DMA_BASE // 4 if key.dma_in else None,

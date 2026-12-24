@@ -1588,7 +1588,16 @@ def projected_gates(c, k, h, ch):
         (at, base + BETA_0 + h, 1),
         (at, base + 2 * PROJ + h * HD + ch * VCH + lane % VCH, 1),
     ]
+    early_gate = c.get("gate_norm", False)
+    if const_expr(early_gate):
+        # This extra read follows the *output* lane assignment. Only
+        # the first two waves consume it. Keep other waves in bounds.
+        j = c["tid"] // VCH % 8
+        vr = ch * VCH + lane % VCH
+        specs = specs + [(at, j * NPROJ + G2_0 + h * HD + vr, 1)]
     got = c["poll"](specs)
+    if const_expr(early_gate):
+        k["out_gate"] = sigmoid(f32_of(got[7][0]))
     # Each wave owns one token. Pack two BF16 values per LDS word and pad
     # the 64-word row for the subsequent cross-token MFMA reads.
     fa = fx.Vector.from_elements([f32_of(w) for w in got[0]], fx.Float32)

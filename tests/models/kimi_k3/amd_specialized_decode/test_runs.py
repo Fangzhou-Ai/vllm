@@ -601,6 +601,36 @@ def test_c1_route_wave_guards(monkeypatch):
         replace(base, route_wave=2)
 
 
+def test_c1_gate_norm_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    base = run.RunBuild(
+        tokens=8, qlen=8, nblocks=4, state_len=10, kfast=3, dma_in=1, reorder=1
+    )
+    assert base.gate_norm == 0
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "gate_norm=1")
+    key = replace(base, **build_overrides(f.name for f in fields(base)))
+    assert key.gate_norm == 1
+    for args in ({"tokens": 16}, {"qlen": 4}, {"reorder": 0}, {"kfast": 1}):
+        assert replace(key, **args).gate_norm == 0
+    with pytest.raises(ValueError, match="gate_norm"):
+        replace(key, gate_norm=2)
+
+    # The prefetch phase runs on all 512 threads. The output phase uses
+    # two waves of four tokens each, with 16 values per token.
+    for tid in range(512):
+        token = tid // 16 % 8
+        assert 0 <= token < 8
+        if tid >= 128:
+            continue
+        assert (token, tid % 64 % 16) == divmod(tid, 16)
+        first = tid % 64 // 16 * 16
+        panels = [(tid // 64 * 64 + first + q) for q in range(8)]
+        assert [divmod(t, 16) for t in panels] == [(token, q) for q in range(8)]
+
+
 def test_c1_packed_input_guards():
     from dataclasses import replace
 
