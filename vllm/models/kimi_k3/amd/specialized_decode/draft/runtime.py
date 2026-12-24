@@ -175,6 +175,21 @@ def unsupported_reason(spec, model) -> str | None:
     return None
 
 
+def _markov_exchange_words(*, chain: bool, cache_read: bool, fan: bool) -> int:
+    """Size of the agreed Markov protocol within the existing peer buffer."""
+    if (cache_read and not chain) or (fan and not cache_read):
+        raise ValueError("Invalid Markov exchange protocol")
+    if cache_read:
+        from vllm.models.kimi_k3.amd.specialized_decode.draft.cache_read import (
+            FAN_WORDS,
+            WORDS,
+        )
+
+        return FAN_WORDS if fan else WORDS
+    # The chain reserves a separate pitch for each intermediate step.
+    return 6 * 256 if chain else 64
+
+
 class DraftRunner:
     """The launches' per-rank state: scratch, the draft's step epoch, the health
     words and the TP group's peer buffer (its first ``PEER_HEAD`` bytes the
@@ -223,7 +238,7 @@ class DraftRunner:
         return own.view(torch.uint64), self.peers.addresses + self.markov_off
 
     def make_key_exchange(
-        self, *, chain: bool = False, cache_read: bool = False
+        self, *, chain: bool = False, cache_read: bool = False, fan: bool = False
     ) -> tuple[torch.Tensor, ...]:
         """Call once before capture, with the persistent Markov option off.
 
@@ -232,16 +247,7 @@ class DraftRunner:
         Allocate this state once per runner so every captured graph uses
         the same counter. Its final collective orders successive calls.
         """
-        # Reserve a separate pitch per intermediate step. Each row has
-        # 160 program maxima and eight TP maxima at the start of its 256 words.
-        words = 6 * 256 if chain else 64
-        if cache_read:
-            from vllm.models.kimi_k3.amd.specialized_decode.draft.cache_read import (
-                WORDS,
-            )
-
-            assert chain
-            words = WORDS
+        words = _markov_exchange_words(chain=chain, cache_read=cache_read, fan=fan)
         inbox, peers = self.markov_mbox(words * 8)
         assert inbox.numel() == words and inbox.data_ptr() % 8 == 0
         assert peers.numel() == 8 and peers.dtype == torch.int64
@@ -863,7 +869,7 @@ def _markov_exchange_level(spec, device: torch.device) -> int:
         weight = getattr(getattr(head, name, None), "weight", None)
         if not cache_read.supports_weight(weight, device):
             return 1
-    return 2
+    return 3 if os_flag("K31_MARKOV_FAN", "0") == "1" else 2
 
 
 def setup(spec) -> None:
@@ -922,7 +928,7 @@ def setup(spec) -> None:
 
         level = tp_min(_markov_exchange_level(spec, mono.runner.epoch.device), group)
         mono.key_exchange = mono.runner.make_key_exchange(
-            chain=level >= 1, cache_read=level == 2
+            chain=level >= 1, cache_read=level >= 2, fan=level == 3
         )
         logger.info("DSpark compact TP8 Markov graph exchange initialized")
     spec._draft_mono = mono

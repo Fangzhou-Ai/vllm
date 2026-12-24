@@ -282,6 +282,11 @@ and TP8 on gfx950, the following switches are opt-in.
   cache. The ranks select a common supported protocol before capture.
   Replay the graphs in the same order on every rank, with no concurrent
   users of the draft runner. After a peer timeout restart all eight ranks.
+- Add `K31_MARKOV_FAN=1` to `K31_MARKOV_CACHE_READ=1` to send the first
+  six draws' block maxima directly to every rank. This uses 60 KiB more
+  of the existing per-rank workspace. The last draw waits for all cache
+  readers before reusing any peer data. The same serial replay and timeout
+  rules apply. All ranks must support the new setting to use direct votes.
 - `K31_FUSED_TOPP=1` enables the AMD top-p mask on up to eight rows for
   vocabulary size 163,840, independently of the other AKR switches.
 - Add `K31_TOPP_WAVE=1` to `K31_FUSED_TOPP=1` for four-wave reduction

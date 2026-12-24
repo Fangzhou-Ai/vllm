@@ -1129,9 +1129,8 @@ def test_draft_post_tp8_bench(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_markov_cache_read_layout() -> None:
-    from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
-
     from vllm.models.kimi_k3.amd.specialized_decode.draft import cache_read
+    from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
     rows = DraftLogitsCache(1, NSPEC, VOCAB, dtype=bf, fill=0.0, device="cpu")
     cache = rows.values
@@ -1151,6 +1150,29 @@ def test_markov_cache_read_layout() -> None:
     assert not valid(padded, None)
     assert not valid(cache.as_strided(cache.size(), (1, VOCAB, 1)), None)
     assert cache_read.WORDS * 8 == 589824
+    assert cache_read.FAN_WORDS == cache_read.WORDS + (NSPEC - 1) * 8 * 160
+
+
+def test_markov_cache_read_levels() -> None:
+    from vllm.models.kimi_k3.amd.specialized_decode.draft import cache_read, runtime
+
+    words = runtime._markov_exchange_words
+    for level, size in enumerate((64, 1536, 73728, 81408)):
+        count = words(chain=level >= 1, cache_read=level >= 2, fan=level == 3)
+        assert count == size and count * 8 <= runtime.MARKOV_BYTES
+    with pytest.raises(ValueError, match="Invalid Markov"):
+        words(chain=True, cache_read=False, fan=True)
+    with pytest.raises(ValueError, match="Invalid Markov"):
+        words(chain=False, cache_read=True, fan=True)
+    # Each direct-vote row has 80 reader segments of 16 producers.
+    offset = cache_read.WORDS
+    for step in range(NSPEC - 1):
+        for reader in range(80):
+            rank, stripe = divmod(reader, 10)
+            first = cache_read.WORDS + 1280 * step + 160 * rank + 16 * stripe
+            assert first == offset
+            offset += 16
+    assert offset == cache_read.FAN_WORDS
 
 
 def test_markov_cache_read_weights() -> None:
@@ -1182,11 +1204,14 @@ def _compact_exchange_checks(
     *,
     chain=False,
     cache_read=False,
+    fan=False,
 ):
     """Alternate two graphs sharing only the runner's exchange state."""
-    exchange = runner.make_key_exchange(chain=chain, cache_read=cache_read)
+    exchange = runner.make_key_exchange(chain=chain, cache_read=cache_read, fan=fan)
     inbox, peers, owner, epoch = exchange
     size = 73728 if cache_read else 6 * 256 if chain else 64
+    if fan:
+        size += 6 * 8 * 160
     assert inbox.shape == (size,) and peers.shape == (8,)
     assert not (inbox.view(torch.int64) != -1).any()
     assert not (owner != -1).any() and epoch.item() == 0
@@ -1225,8 +1250,16 @@ def _compact_exchange_checks(
                 assert ((final[:248] >> 50) & 0x3FFF == tag).all()
                 assert (final[160:240] & ((1 << 50) - 1) == 0).all()
                 assert (raw[6 * 256 + 248 : 2048] == -1).all()
-                assert ((raw[2048:] >> 32) == tag).all()
+                assert ((raw[2048:73728] >> 32) == tag).all()
                 assert (owner == -1).all()
+                if fan:
+                    assert (words == -1).all() and (guard == -1).all()
+                    packets = raw[73728:].reshape(6, 8, 160)
+                    assert (((packets >> 50) & 0x3FFF) == tag).all()
+                    tokens = 0x3FFFF - (packets & 0x3FFFF)
+                    producers = torch.arange(8 * 160, device=device).reshape(8, 160)
+                    assert (tokens // 128 == producers).all()
+                    return
             used = (expected - 1) % 0x3FFF
             assert (((words[:, :168] >> 50) & 0x3FFF) == used).all()
             assert (words[:, 168:] == -1).all() and (guard == -1).all()
@@ -1275,6 +1308,9 @@ def _compact_exchange_checks(
         got.draft_tokens.fill_(-1)
         if got.draft_logits is not None:
             got.draft_logits.values.fill_(float("nan"))
+        if fan and iteration % 4 == 1:
+            # A gap defeats the fast consecutive-position check.
+            ref.sample_pos[3].add_(5)
         sample(ref, local, False)
         torch.accelerator.synchronize()
         dist.barrier(group=cpu_group)
@@ -1340,6 +1376,22 @@ def _compact_exchange_worker(
             cpu_group,
             chain=True,
             cache_read=True,
+        )
+        torch.accelerator.synchronize()
+        dist.barrier(group=cpu_group)
+        runner.markov_mbox(651264)[0].view(torch.int64).fill_(-1)
+        torch.accelerator.synchronize()
+        dist.barrier(group=cpu_group)
+        _compact_exchange_checks(
+            runner,
+            comm,
+            markov_sample,
+            device,
+            rank,
+            cpu_group,
+            chain=True,
+            cache_read=True,
+            fan=True,
         )
     finally:
         comm.close()

@@ -27,6 +27,9 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import draft_logits_row
 
 # Seven 256-word control rows, one reserved row, then seven local logit rows.
 WORDS = 2048 + 7 * 10240
+# Direct first-six votes append one tagged maximum per producer per rank.
+FAN_WORDS = WORDS + 6 * 1280
+_FAN_BASE = tl.constexpr(WORDS)
 
 
 def supports_weight(weight: torch.Tensor | None, device: torch.device) -> bool:
@@ -102,8 +105,43 @@ def _consume(src, cache, row, step, pid, tag, stride0, stride1):
         tl.store(dst + j + 512, hi.to(tl.uint32))
 
 
+# One unsigned reduction simultaneously detects stale words and takes the
+# exact maximum among valid payloads. A mismatch sets at least one bit
+# above the payload of every valid key. Masked lanes contribute zero.
 @triton.jit
-def _cache_worker(local, peers, k, tag, idx_map, cache, stride0, stride1, mapping):
+def _fan_vote(words, tag, N: tl.constexpr):
+    lane = tl.arange(0, 2048 if N == 1280 else 512)
+    expected = tag << 50
+    addr = words + lane
+    if N == 1280:
+        # Keep the aligned 64-bit signaling convention even on the first
+        # read. Opaque lane offsets disable merging adjacent words.
+        addr = addr + tl.inline_asm_elementwise(
+            "v_mov_b32 $0, 0", "=v", [], dtype=tl.int32, is_pure=False, pack=1
+        )
+    value = tl.load(addr, mask=lane < N, other=expected, cache_modifier=".cv")
+    best = tl.max(value ^ expected, 0)
+    spin = 0
+    while ((best >> 50) != 0) & (spin < 1048576):
+        zero = tl.inline_asm_elementwise(
+            "v_mov_b32 $0, 0", "=v", [], dtype=tl.int32, is_pure=False, pack=1
+        )
+        value = tl.load(
+            words + lane + zero, mask=lane < N, other=expected, cache_modifier=".cv"
+        )
+        best = tl.max(value ^ expected, 0)
+        spin += 1
+    if (best >> 50) != 0:
+        tl.inline_asm_elementwise(
+            "s_trap 2", "=v", [], dtype=tl.int32, is_pure=False, pack=1
+        )
+    return best | expected
+
+
+@triton.jit
+def _cache_worker(
+    local, peers, k, tag, idx_map, cache, stride0, stride1, mapping, FAN: tl.constexpr
+):
     rank = k // 10
     data = tl.load(peers + rank).to(tl.pointer_type(tl.uint64))
     data += 2048 + (k % 10) * 1024
@@ -113,7 +151,11 @@ def _cache_worker(local, peers, k, tag, idx_map, cache, stride0, stride1, mappin
         # local rank-key vote is only a hint. Each payload is independently
         # tagged even if the producer's key arrived earlier than its data.
         if step < 6:
-            _rank_keys(local + step * 256 + 160, tag, 8)
+            if FAN:
+                # Each 2048-token segment belongs to 16 consecutive producers.
+                _rank_keys(local + _FAN_BASE + step * 1280 + k * 16, tag, 16)
+            else:
+                _rank_keys(local + step * 256 + 160, tag, 8)
         else:
             _rank_keys(local + step * 256, tag, 160)
         req = tl.load(idx_map + step).to(tl.int64)
@@ -124,6 +166,15 @@ def _cache_worker(local, peers, k, tag, idx_map, cache, stride0, stride1, mappin
     # words until every rank's final vote includes all 80 acknowledgements.
     tl.debug_barrier()
     tl.store(local + 6 * 256 + 160 + k, tag << 50, cache_modifier=".wt")
+
+
+@triton.jit
+def _step_inputs(idx_map, pos_ptr, temp_ptr, seeds_ptr, step):
+    req = tl.load(idx_map + step).to(tl.int64)
+    temp = tl.load(temp_ptr + req, mask=req >= 0, other=0.0).to(tl.float32)
+    seed = spec_step_seed(tl.load(seeds_ptr + req, mask=req >= 0, other=0), step)
+    pos = tl.load(pos_ptr + step) - 1
+    return temp, seed, pos
 
 
 @triton.jit
@@ -147,12 +198,13 @@ def _k31_markov_cache_read(
     stride0,
     stride1,
     mapping,
+    FAN: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     tag = tl.load(ep).to(tl.uint64)
     if pid >= 160:
         _cache_worker(
-            local, peers, pid - 160, tag, idx_map, cache, stride0, stride1, mapping
+            local, peers, pid - 160, tag, idx_map, cache, stride0, stride1, mapping, FAN
         )
     else:
         off = me * 20480
@@ -161,17 +213,36 @@ def _k31_markov_cache_read(
         vl = first + tl.arange(0, 128)
         v = vl + off
         mask = vl < 20480
+        if FAN:
+            # Check the loaded data on every replay. One active request can
+            # occupy any nonnegative state slot. Fallback accepts padding and
+            # arbitrary per-position state mappings, just like the baseline.
+            r0 = tl.load(idx_map).to(tl.int64)
+            p0 = tl.load(pos_ptr)
+            simple = r0 >= 0
+            for i in tl.static_range(1, 7):
+                simple = simple & (tl.load(idx_map + i).to(tl.int64) == r0)
+                simple = simple & (tl.load(pos_ptr + i) == p0 + i)
+            t0 = tl.load(temp_ptr + r0, mask=r0 >= 0, other=0.0).to(tl.float32)
+            s0 = tl.load(seeds_ptr + r0, mask=r0 >= 0, other=0)
         wa = _w_chunk(w2, v, mask, 0, 512, 128)
         wb = _w_chunk(w2, v, mask, 1, 512, 128)
         wc = _w_chunk(w2, v, mask, 2, 512, 128)
         wd = _w_chunk(w2, v, mask, 3, 512, 128)
         for step in tl.range(7, num_stages=1, loop_unroll_factor=1):
-            req = tl.load(idx_map + step).to(tl.int64)
-            temp = tl.load(temp_ptr + req, mask=req >= 0, other=0.0).to(tl.float32)
-            seed = spec_step_seed(
-                tl.load(seeds_ptr + req, mask=req >= 0, other=0), step
-            )
-            pos = tl.load(pos_ptr + step) - 1
+            if FAN:
+                if simple:
+                    temp = t0
+                    seed = spec_step_seed(s0, step)
+                    pos = p0 + step - 1
+                else:
+                    temp, seed, pos = _step_inputs(
+                        idx_map, pos_ptr, temp_ptr, seeds_ptr, step
+                    )
+            else:
+                temp, seed, pos = _step_inputs(
+                    idx_map, pos_ptr, temp_ptr, seeds_ptr, step
+                )
             best, logits = _block_key(
                 wa,
                 wb,
@@ -194,16 +265,35 @@ def _k31_markov_cache_read(
             )
             payload = (tag << 50) | ((best >> 32) << 18) | (best & 0x3FFFF)
             words = local + step * 256
-            tl.store(words + pid, payload, cache_modifier=".wt")
-            _publish_logits(local, logits, step, first, tag)
-            if step < 6:
-                if pid == 0:
-                    part = _rank_keys(words, tag, 160)
+            if FAN:
+                if step < 6:
+                    # One hop from each producer to every TP rank. The rank
+                    # leadership path is still needed for the final reader ACKs.
                     dest = tl.load(peers + tl.arange(0, 8)).to(
                         tl.pointer_type(tl.uint64)
                     )
-                    tl.store(dest + step * 256 + 160 + me, part, cache_modifier=".wt")
-                win = _rank_keys(words + 160, tag, 8)
+                    offset = _FAN_BASE + step * 1280
+                    tl.store(
+                        dest + offset + 160 * me + pid, payload, cache_modifier=".wt"
+                    )
+                else:
+                    tl.store(words + pid, payload, cache_modifier=".wt")
+            else:
+                tl.store(words + pid, payload, cache_modifier=".wt")
+            _publish_logits(local, logits, step, first, tag)
+            if step < 6:
+                if FAN:
+                    win = _fan_vote(local + _FAN_BASE + step * 1280, tag, 1280)
+                else:
+                    if pid == 0:
+                        part = _rank_keys(words, tag, 160)
+                        dest = tl.load(peers + tl.arange(0, 8)).to(
+                            tl.pointer_type(tl.uint64)
+                        )
+                        tl.store(
+                            dest + step * 256 + 160 + me, part, cache_modifier=".wt"
+                        )
+                    win = _rank_keys(words + 160, tag, 8)
                 prev = (0x3FFFF - (win & 0x3FFFF)).to(tl.int64)
                 if pid == 0:
                     tl.store(tokens + step, prev)
@@ -211,12 +301,18 @@ def _k31_markov_cache_read(
                 if pid == 0:
                     # Low 50 bits of an acknowledgement are zero. Even
                     # the lowest inverted valid token ID is positive.
-                    part = _rank_keys(words, tag, 240)
+                    if FAN:
+                        part = _fan_vote(words, tag, 240)
+                    else:
+                        part = _rank_keys(words, tag, 240)
                     dest = tl.load(peers + tl.arange(0, 8)).to(
                         tl.pointer_type(tl.uint64)
                     )
                     tl.store(dest + step * 256 + 240 + me, part, cache_modifier=".wt")
-                    win = _rank_keys(words + 240, tag, 8)
+                    if FAN:
+                        win = _fan_vote(words + 240, tag, 8)
+                    else:
+                        win = _rank_keys(words + 240, tag, 8)
                     token = (0x3FFFF - (win & 0x3FFFF)).to(tl.int64)
                     tl.store(tokens + step, token)
                     tl.store(ep, tl.where(tag >= 16382, 0, tag + 1).to(tl.int32))
