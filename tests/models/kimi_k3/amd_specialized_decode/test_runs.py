@@ -720,6 +720,7 @@ def test_ar_ahead_guards(monkeypatch):
     assert k.ar_ahead == 0 and run.can_ar_ahead(k)
     lat = replace(k, lat_pair=1, ar_ahead=1, lines=True)
     assert run.use_lat_pair(lat)
+    assert run.use_lat_pair(replace(lat, lat_pair=2))
     assert run.use_lat_pair(replace(lat, bw=1))
     for changes in (
         dict(lat_pair=0),
@@ -730,7 +731,7 @@ def test_ar_ahead_guards(monkeypatch):
     ):
         assert not run.use_lat_pair(replace(lat, **changes))
     with pytest.raises(ValueError, match="lat_pair"):
-        replace(k, lat_pair=2)
+        replace(k, lat_pair=3)
     for nb in range(2, 9):
         w = replace(k, bw=1, nblocks=nb, snapshot=int(nb == 8))
         assert not run.can_ar_ahead(w)
@@ -781,6 +782,25 @@ def test_ar_ahead_guards(monkeypatch):
         start, size = run.k1s_layout(new)["part"]
         assert start == 0 and run.AR_START >= 8 * 56 * 8 * 2
         assert size >= run.AR_START + 8 * run.AR_STRIDE
+
+
+def test_ordered_sum_dpp():
+    # Distinct symbols represent the reduction leaves. Keep the tree
+    # intact while identifying a+b with b+a at each node.
+    lanes = range(64)
+    for offsets in ((8, 4, 2, 1), (16, 8, 4, 2, 1), (32, 16, 8, 4, 2, 1)):
+        ref = rot = list(map(chr, lanes))
+        for off in offsets:
+            ref = ["".join(sorted((ref[i], ref[i ^ off]))) for i in lanes]
+            if off in (8, 4):
+                src = [i // 16 * 16 + (i - off) % 16 for i in lanes]
+            elif off in (2, 1):
+                ctrl = 0x4E if off == 2 else 0xB1
+                src = [i // 4 * 4 + ((ctrl >> (2 * (i % 4))) & 3) for i in lanes]
+            else:
+                src = [i ^ off for i in lanes]
+            rot = ["".join(sorted((rot[i], rot[src[i]]))) for i in lanes]
+            assert ref == rot
 
 
 def test_lat_pair_layout():

@@ -576,8 +576,8 @@ class RunBuild:
             raise ValueError("KDA route_vote must be 0 or 1")
         if self.ar_ahead not in (0, 1):
             raise ValueError("KDA ar_ahead must be 0 or 1")
-        if self.lat_pair not in (0, 1):
-            raise ValueError("KDA lat_pair must be 0 or 1")
+        if self.lat_pair not in (0, 1, 2):
+            raise ValueError("KDA lat_pair must be 0, 1 or 2")
         if self.k2tile not in (0, 2):
             raise ValueError("KDA k2tile must be 0 or 2")
         if self.exit_regs not in (0, 1):
@@ -2655,7 +2655,7 @@ def build(key: RunBuild):
         + (
             "_tile"
             if key.tiled
-            else "_lp"
+            else ("_lr" if key.lat_pair == 2 else "_lp")
             if use_lat_pair(key)
             else "_ln"
             if key.lines
@@ -2771,6 +2771,7 @@ def build(key: RunBuild):
         for region in kda.REGIONS + ("hrdy",):
             c1[region] = sreg(k1s, lay1[region][0], region)
         if key.ar_ahead:
+            c1["rotate"] = use_lat_pair(key) and key.lat_pair == 2
             c1["ar_write"] = key.bw
             c1["ahead"] = sreg(
                 k1s, AR_START + fx.max(2 * li - 1, 0) * AR_STRIDE, "part"
@@ -2918,6 +2919,7 @@ def build(key: RunBuild):
             c["sent_latr"] = bool(key.opt & k2.OPT_SENT_LATR)
             c["latr4"] = k2.latr4_enabled(s, key.opt)
             c["lat_pair"] = use_lat_pair(key)
+            c["rotate"] = use_lat_pair(key) and key.lat_pair == 2
             c["sent_final"] = bool(key.opt & k2.OPT_SENT_FINAL)
             c["mb"] = mb
             for region in ("ars", "latrs", "finals"):

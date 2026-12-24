@@ -62,6 +62,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     lane_gather,
     ld_i32,
     mfma_bf16,
+    ordered_sum,
     row_sum,
     rsrc,
     traced,
@@ -556,7 +557,7 @@ def stage_mix(c, task, hold=None):
             + mixed[2] * mixed[2]
             + mixed[3] * mixed[3]
         )
-        sq = butterfly(sq, (16, 8, 4, 2, 1))
+        sq = ordered_sum(c, sq, (16, 8, 4, 2, 1))
         if mine & (lane % 32 == 0):
             c["put"](c["msq"], task * s + t, sq)
         rounds.append((mine, t, mixed))
@@ -1336,7 +1337,7 @@ def ahead_local(c):
         # compare with -3e38 or add zero, so these four offsets suffice.
         peak = butterfly(logit, (8, 4, 2, 1), fx.max)
         ex = (src < live_ns).select(hw_exp2(logit - peak), fx.Float32(0.0))
-        den = butterfly(ex, (8, 4, 2, 1))
+        den = ordered_sum(c, ex, (8, 4, 2, 1))
         if src < ns:
             fx.ptr_store(ex, red + (t * (ns + 1) + src))
         if src == 0:
@@ -1384,8 +1385,8 @@ def ahead_finish(c, task, ld):
             + v[2] * (w[2] * q[2])
             + v[3] * (w[3] * q[3])
         )
-        ss = butterfly(ss, (16, 8, 4, 2, 1))
-        dt = butterfly(dt, (16, 8, 4, 2, 1))
+        ss = ordered_sum(c, ss, (16, 8, 4, 2, 1))
+        dt = ordered_sum(c, dt, (16, 8, 4, 2, 1))
         if cc == 0:
             at = (task * 8 + t) * 2
             c["put"](c["part"], at, ss)
@@ -1860,7 +1861,7 @@ def projected_gates(c, k, h, ch):
         row = wave * 2 + i
         x0 = f32_of(got[1 + 2 * i][0])
         x1 = f32_of(got[2 + 2 * i][0])
-        ss = butterfly(x0 * x0 + x1 * x1, (32, 16, 8, 4, 2, 1))
+        ss = ordered_sum(c, x0 * x0 + x1 * x1, (32, 16, 8, 4, 2, 1))
         sc = hw_rsq(ss + fx.Float32(1e-6))
         if const_expr(i == 0):
             sc = sc * fx.Float32(HD**-0.5)
@@ -2021,14 +2022,14 @@ def kda_recur(c, k, req, h, ch):
         dk = [fx.ptr_load(c["decay"] + (j * HD + k0 + e)) for e in range(4)]
         stv = [stv[e] * dk[e] for e in range(4)]
         p = stv[0] * kv[0] + stv[1] * kv[1] + stv[2] * kv[2] + stv[3] * kv[3]
-        p = butterfly(p, (16, 8, 4, 2, 1))
+        p = ordered_sum(c, p, (16, 8, 4, 2, 1))
         vn = (fx.ptr_load(c["vloc"] + (j * VCH + v)) - p) * fx.ptr_load(c["beta"] + j)
         stv = [stv[e] + vn * kv[e] for e in range(4)]
         o = stv[0] * qv[0] + stv[1] * qv[1] + stv[2] * qv[2] + stv[3] * qv[3]
         if const_expr(batch_out):
             dots.append(o)
         else:
-            o = bf16r(butterfly(o, (16, 8, 4, 2, 1)))
+            o = bf16r(ordered_sum(c, o, (16, 8, 4, 2, 1)))
             o = live0.select(o, fx.Float32(0.0))
         if const_expr(not c["ring"]):
             if const_expr(c.get("st_defer", False)):

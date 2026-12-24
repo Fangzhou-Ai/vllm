@@ -75,6 +75,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     hw_rcp,
     hw_rsq,
     lanes_below,
+    ordered_sum,
     popcount,
     readlane,
     row_sum,
@@ -2253,7 +2254,7 @@ def _latr4_values(c, starts):
         lo, hi = bf16_round(lo), bf16_round(hi)
         vals.extend([lo, hi])
         # Removing the two low pair-index bits maps 32,16,8,4 to 8,4,2,1.
-        sq.append(butterfly(lo * lo + hi * hi, (8, 4, 2, 1)))
+        sq.append(ordered_sum(c, lo * lo + hi * hi, (8, 4, 2, 1)))
     # Original XORs 2 and 1 within each lane.
     total = (sq[0] + sq[2]) + (sq[1] + sq[3])
     return fx.Vector.from_elements(vals, fx.Float32), total
