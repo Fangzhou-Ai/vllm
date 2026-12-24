@@ -279,6 +279,29 @@ ABI = KernelAbi(
 )
 
 
+# One descriptor at the end of a KDA table. All other entries are pointers
+# or 64-bit strides, the same width as a table word.
+EXIT_FIELDS = tuple(
+    name
+    for name in ABI.names
+    if name not in {"delta", "epoch", "health", "alarm", "tl"}
+)
+EXIT_INTS = frozenset(
+    {
+        "blk_sm",
+        "blk_sr",
+        "uk_sh",
+        "uk_sk",
+        "kv_ss",
+        "kv_bs",
+        "layer",
+        "score_last",
+        "score_row",
+        "score_pitch",
+    }
+)
+
+
 def scratch_layout(key: DsaPreBuild) -> dict:
     s, ns = key.tokens, key.nblocks + 1
     pairs = {
@@ -1180,6 +1203,101 @@ def stage_uk(c, task, ws=None):
 _BUILDS: dict = {}
 
 
+@traced
+def projections(
+    c, key, score_logits, score_table, score_end, score_last, score_row, score_pitch
+):
+    tid, bid = c["tid"], c["bid"]
+    s, on, tls = c["S"], c["on"], c["tls"]
+    iq_task = first_task(bid, IQ0)  # one a CTA
+    if bid < NA:
+        if (bid >= XA0) & (bid < XA0 + X_TASKS):
+            extra_task(c, bid - XA0, proj_loads(c, GEMV_CTAS + bid - XA0))
+        else:
+            for t in range(first_task(bid, 0), s, BLOCKS):
+                stage_norm(c, t)
+            stamp(on, tls, tid, 6)
+        if const_expr(key.opt & OPT_IQ):
+            if const_expr(key.pair_iq):
+                paired_iq(
+                    c,
+                    iq_task,
+                    iq_loads(c, iq_task * 2),
+                    iq_loads(c, iq_task * 2 + 1),
+                )
+            else:
+                stage_iq(c, iq_task, iq_loads(c, iq_task))
+            stamp(on, tls, tid, 8)
+    if bid >= NA:
+        gemv_tasks(c, bid - NA)
+        if const_expr(key.pair_iq):
+            # CTAs 208..255 and 0..79 own pairs 0..127. The first
+            # 16 q_b CTAs also produce a pair on their resident QC.
+            if (bid >= QB0) & (bid < QB0 + 16):
+                qbo = qb_loads(c, bid - QB0)
+                left = iq_loads(c, iq_task * 2)
+                right = iq_loads(c, iq_task * 2 + 1)
+                stage_qb(c, bid - QB0, qbo)
+                paired_iq(c, iq_task, left, right, lds_qc=True)
+            if (bid >= QB0 + 16) & (bid < UK0):
+                # The head weights are produced by CTAs 196 and 197.
+                # Their publication must still precede all page scoring.
+                publish(c["put"], c["idr"], bid, fx.Int32(1), tid == 0)
+                stage_qb(c, bid - QB0, qb_loads(c, bid - QB0))
+            if bid < QB0:
+                paired_iq(
+                    c,
+                    iq_task,
+                    iq_loads(c, iq_task * 2),
+                    iq_loads(c, iq_task * 2 + 1),
+                )
+            if bid >= UK0:
+                left = iq_loads(c, iq_task * 2)
+                right = iq_loads(c, iq_task * 2 + 1)
+                ws = uk_loads(c, bid - UK0)
+                paired_iq(c, iq_task, left, right)
+                stage_uk(c, bid - UK0, ws)
+        else:
+            if const_expr(key.opt & OPT_IQ):
+                if (bid >= QB0) & (bid < UK0):
+                    qbo = qb_loads(c, bid - QB0)
+                    iqo = iq_loads(c, iq_task)
+                    stage_qb(c, bid - QB0, qbo)
+                    stamp(on, tls, tid, 7)
+                    stage_iq(c, iq_task, iqo, lds_qc=True)
+                    stamp(on, tls, tid, 8)
+                if bid < QB0:
+                    stage_iq(c, iq_task, iq_loads(c, iq_task))
+                    stamp(on, tls, tid, 8)
+                if bid >= UK0:
+                    iqo = iq_loads(c, iq_task)
+                    ws = uk_loads(c, bid - UK0)
+                    stage_iq(c, iq_task, iqo)
+                    stamp(on, tls, tid, 8)
+                    stage_uk(c, bid - UK0, ws)
+            else:
+                if (bid >= QB0) & (bid < UK0):
+                    stage_qb(c, bid - QB0, qb_loads(c, bid - QB0))
+                    stamp(on, tls, tid, 7)
+    if const_expr(not key.opt & OPT_IQ):
+        stage_iq(c, iq_task, iq_loads(c, iq_task))
+        stamp(on, tls, tid, 8)
+        if bid >= UK0:
+            stage_uk(c, bid - UK0)
+    if const_expr(key.score_ctas):  # noqa: SIM102
+        if bid < key.score_ctas:
+            score_stage(
+                c,
+                score_logits,
+                score_table,
+                score_end,
+                score_last,
+                score_row,
+                score_pitch,
+            )
+    stamp(on, tls, tid, 9)
+
+
 def build(key: DsaPreBuild):
     if key in _BUILDS:
         return _BUILDS[key]
@@ -1382,7 +1500,6 @@ def build(key: DsaPreBuild):
         on, tls = key.timeline, lds.tls.ptr
         c["on"], c["tls"] = on, tls
         stamp_begin(on, tls, tid, TL_POINTS)
-        iq_task = first_task(bid, IQ0)  # one a CTA
         if bid < NA:
             if const_expr(token):
                 kda.tok_stages(c, bid)
@@ -1396,91 +1513,16 @@ def build(key: DsaPreBuild):
                 stamp(on, tls, tid, 2)
                 stage_mix(c, bid)
                 stamp(on, tls, tid, 3)
-            if (bid >= XA0) & (bid < XA0 + X_TASKS):
-                extra_task(c, bid - XA0, proj_loads(c, GEMV_CTAS + bid - XA0))
-            else:
-                for t in range(first_task(bid, 0), s, BLOCKS):
-                    stage_norm(c, t)
-                stamp(on, tls, tid, 6)
-            if const_expr(key.opt & OPT_IQ):
-                if const_expr(key.pair_iq):
-                    paired_iq(
-                        c,
-                        iq_task,
-                        iq_loads(c, iq_task * 2),
-                        iq_loads(c, iq_task * 2 + 1),
-                    )
-                else:
-                    stage_iq(c, iq_task, iq_loads(c, iq_task))
-                stamp(on, tls, tid, 8)
-        if bid >= NA:
-            gemv_tasks(c, bid - NA)
-            if const_expr(key.pair_iq):
-                # CTAs 208..255 and 0..79 own pairs 0..127. The first
-                # 16 q_b CTAs also produce a pair on their resident QC.
-                if (bid >= QB0) & (bid < QB0 + 16):
-                    qbo = qb_loads(c, bid - QB0)
-                    left = iq_loads(c, iq_task * 2)
-                    right = iq_loads(c, iq_task * 2 + 1)
-                    stage_qb(c, bid - QB0, qbo)
-                    paired_iq(c, iq_task, left, right, lds_qc=True)
-                if (bid >= QB0 + 16) & (bid < UK0):
-                    # The head weights are produced by CTAs 196 and 197.
-                    # Their publication must still precede all page scoring.
-                    publish(c["put"], c["idr"], bid, fx.Int32(1), tid == 0)
-                    stage_qb(c, bid - QB0, qb_loads(c, bid - QB0))
-                if bid < QB0:
-                    paired_iq(
-                        c,
-                        iq_task,
-                        iq_loads(c, iq_task * 2),
-                        iq_loads(c, iq_task * 2 + 1),
-                    )
-                if bid >= UK0:
-                    left = iq_loads(c, iq_task * 2)
-                    right = iq_loads(c, iq_task * 2 + 1)
-                    ws = uk_loads(c, bid - UK0)
-                    paired_iq(c, iq_task, left, right)
-                    stage_uk(c, bid - UK0, ws)
-            else:
-                if const_expr(key.opt & OPT_IQ):
-                    if (bid >= QB0) & (bid < UK0):
-                        qbo = qb_loads(c, bid - QB0)
-                        iqo = iq_loads(c, iq_task)
-                        stage_qb(c, bid - QB0, qbo)
-                        stamp(on, tls, tid, 7)
-                        stage_iq(c, iq_task, iqo, lds_qc=True)
-                        stamp(on, tls, tid, 8)
-                    if bid < QB0:
-                        stage_iq(c, iq_task, iq_loads(c, iq_task))
-                        stamp(on, tls, tid, 8)
-                    if bid >= UK0:
-                        iqo = iq_loads(c, iq_task)
-                        ws = uk_loads(c, bid - UK0)
-                        stage_iq(c, iq_task, iqo)
-                        stamp(on, tls, tid, 8)
-                        stage_uk(c, bid - UK0, ws)
-                else:
-                    if (bid >= QB0) & (bid < UK0):
-                        stage_qb(c, bid - QB0, qb_loads(c, bid - QB0))
-                        stamp(on, tls, tid, 7)
-        if const_expr(not key.opt & OPT_IQ):
-            stage_iq(c, iq_task, iq_loads(c, iq_task))
-            stamp(on, tls, tid, 8)
-            if bid >= UK0:
-                stage_uk(c, bid - UK0)
-        if const_expr(key.score_ctas):  # noqa: SIM102
-            if bid < key.score_ctas:
-                score_stage(
-                    c,
-                    score_logits,
-                    score_table,
-                    score_end,
-                    score_last,
-                    score_row,
-                    score_pitch,
-                )
-        stamp(on, tls, tid, 9)
+        projections(
+            c,
+            key,
+            score_logits,
+            score_table,
+            score_end,
+            score_last,
+            score_row,
+            score_pitch,
+        )
         stamp_flush(on, tls, tl, tid, bid, TL_POINTS)
 
     @flyc.jit
@@ -1712,6 +1754,7 @@ def dsa_pre(
     score_table=None,
     score_end=None,
     score_row=0,
+    emit=None,
 ):
     """Host launcher. ``w_uk`` vLLM's ``W_UK_T`` [12, 128, 512] bf16 (latent
     contiguous); ``kv_cache`` [blocks, block_size, 656] one-byte records;
@@ -1761,8 +1804,7 @@ def dsa_pre(
         assert score_end.dtype == torch.int32 and score_end.numel() == 1
         assert score_logits.numel() == score_table.numel() * 64
         assert 0 <= score_row < 8
-    run_launch(
-        build(key),
+    fields = (
         prefix.data_ptr(),
         ptr(delta),
         blocks.data_ptr(),
@@ -1813,5 +1855,10 @@ def dsa_pre(
         0 if ik_cache is None else ik_cache.size(0) - 1,
         score_row,
         0 if score_logits is None else score_logits.numel(),
-        torch.cuda.current_stream(),
     )
+    if emit is not None:
+        # A captured run supplies its own epoch, health and alarm.
+        # Its FINAL feeds the slice through LDS instead of delta.
+        values = dict(zip(ABI.names, fields, strict=True))
+        return emit(key, [values[k] for k in EXIT_FIELDS])
+    run_launch(build(key), *fields, torch.cuda.current_stream())

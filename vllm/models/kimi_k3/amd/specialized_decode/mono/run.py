@@ -55,7 +55,7 @@ from flydsl.expr.typing import Int32, Int64, T, as_ir_value
 
 from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
 from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import back as k2a
-from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import kda
+from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre, kda
 from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.kda import (
     COLS,
     HIDDEN,
@@ -369,6 +369,8 @@ class RunBuild:
     kfast: int = 0  # 1=compact gates, 2=wave-parallel convolution
     # C1 DMA only. Convolve Q/K/V on their paired projection workers.
     reorder: int = 0
+    # Positive index-head multiplier appends a paired D1a and score row.
+    exit_pre: float = 0.0
     # K2's tail on chip (1): every shared-down task (448, 11 MB) runs on the
     # stream CTAs (56 ..) behind their early work, in the window the route is
     # made in (h at once: no ``OPT_H_LATE``), not behind the routed experts.
@@ -1501,6 +1503,109 @@ def dsa_row(
     return [v[name] for name in ROW_FIELDS] + [0] * (ROW_WORDS - len(ROW_FIELDS))
 
 
+def exit_build(key):
+    return dsa_pre.DsaPreBuild(
+        tokens=8,
+        nblocks=key.nblocks,
+        delta=True,
+        idx=True,
+        iw_scale=key.exit_pre,
+        tiled=True,
+        opt=253,
+        score_ctas=BLOCKS,
+        pair_iq=True,
+    )
+
+
+def exit_fields(env, row):
+    return {
+        name: ent32(env, row + i) if name in dsa_pre.EXIT_INTS else ent64(env, row + i)
+        for i, name in enumerate(dsa_pre.EXIT_FIELDS)
+    }
+
+
+@traced
+def dsa_exit(env, key, cp, row):
+    """Finish the last K2 in the following DSA projection.
+
+    Keep the KDA prefix ownership (same CTA, thread, source count and
+    word) through the last prefix update. Non-AttnRes workers can issue
+    the next projection immediately. Its scratch is disjoint from K2.
+    """
+    s, ns = key.tokens, key.nblocks + 1
+    tid, bid = env["tid_end"], env["bid"]
+    lay = dsa_pre.scratch_layout(key)
+    fields = exit_fields(env, row)
+    scratch = fields["scratch"]
+    layer = fields["layer"]
+    mb = Mailbox(
+        env["tagbase"] + layer, env["health"], env["alarm"], region_ids(dsa_pre.REGIONS)
+    )
+    c = {
+        "S": s,
+        "NS": ns,
+        "NB": key.nblocks,
+        "tid": tid,
+        "bid": bid,
+        "lane": tid % 64,
+        "wave": tid // 64,
+        "delta": key.delta,
+        "delta_lds": env["hand"],
+        "eps": key.eps,
+        "out_eps": key.out_eps,
+        "q_eps": key.q_eps,
+        "kv_eps": key.kv_eps,
+        "k_eps": key.k_eps,
+        "dump": key.dump,
+        "idx": key.idx,
+        "iw_scale": key.iw_scale,
+        "score_ctas": key.score_ctas,
+        "pair_iq": key.pair_iq,
+        # Same-grid consumers can run on a different XCD. The writer
+        # must use device scope as well as draining before publication.
+        "score_cm": dsa_pre.CM_DEV if key.score_ctas else 0,
+        "tiled": key.tiled,
+        "opt": key.opt,
+        "ar_tok": 0,
+        "ar_pre": bool(key.opt & dsa_pre.OPT_SLICE),
+        "tk_own": True,
+        "vals_all": dsa_pre.vals_all(s, ns),
+        "put": mb.put,
+        "put_bf": mb.put_bf,
+        "put_words": mb.put_words,
+        "poll": mb.poll,
+        "red": env["red"],
+        "vals": env["vals"],
+        "xl": env["xl"],
+        "ukq": env["ukq"],
+        "ukp": env["ukp"],
+        "xbuf": scratch + fx.Int64(lay["x"][0]),
+        "qc": scratch + fx.Int64(lay["qc"][0]),
+        "kvn": scratch + fx.Int64(lay["kvn"][0]),
+        "args": fields,
+    }
+    for region in dsa_pre.REGIONS:
+        c[region] = dsa_pre.sreg(scratch, lay[region][0], region)
+    c["on"], c["tls"] = False, env["tls"]
+    if bid < NA:
+        sld = k2a.slice_loads(c, bid)
+        reduce_keep(cp, bid, env["hand"], None)
+        k2a.stage_slice_pre(c, bid, sld)
+        kda.stage_gates(c, bid)
+        kda.stage_mix(c, bid)
+        rearm_final(cp, bid)
+    dsa_pre.projections(
+        c,
+        key,
+        fields["score_logits"],
+        fields["score_table"],
+        fields["score_end"],
+        fields["score_last"],
+        fields["score_row"],
+        fields["score_pitch"],
+    )
+
+
 @traced
 def dsa_entry(env, key):
     """The top 128 CTAs produce split partials; 48 tasks merge into tagged CT."""
@@ -1597,6 +1702,11 @@ def build(key: RunBuild):
     assert s <= 8 or (key.opt & k2.OPT_FIN_ONE)
     assert key.late in (0, 1, 2)
     assert key.snapshot == 0 or (key.join and key.snapshot == 1)
+    if key.exit_pre:
+        assert key.exit_pre > 0 and key.join == 2
+        assert key.reorder and key.nblocks <= 8 and not key.dbg
+        assert len(dsa_pre.EXIT_FIELDS) <= ROW_WORDS
+        assert dsa_pre.uk_tpad(s) <= 16 and kda.vals_all(s, ns, s * COLS * 4)
     if key.join:
         assert key.join in (1, 2) and s == L == 8
         assert key.handoff and key.dma_in and key.tab and key.omap
@@ -1737,8 +1847,14 @@ def build(key: RunBuild):
         cw: fx.Array[fx.Float32, k2.m1b.TT * (k2.m1b.WMAX + k2.m1b.KVL), 16]
 
     # a CTA is in one layer's K1 role or in its K2 at a time
+    @fx.struct
+    class UkLds:
+        q: fx.Array[fx.Float32, 16 * dsa_pre.NOPE, 16]
+        p: fx.Array[fx.Float32, WAVES * 8 * 128, 16]
+
     @fx.union
     class MainLds:
+        uk: UkLds
         k2: K2Lds
         attn: K1AttnLds
         gemv: K1GemvLds
@@ -1773,6 +1889,7 @@ def build(key: RunBuild):
         + (f"_kf{key.kfast}" if key.kfast else "")
         + ("_dma" if key.dma_in else "")
         + ("_reorder1" if key.reorder else "")
+        + ("_xpre1" if key.exit_pre else "")
         + (f"_join{key.join}" if key.join else "")
         + ("_aux" if key.snapshot else "")
         + (f"_en{key.ent}" if key.ent else "")
@@ -2104,8 +2221,11 @@ def build(key: RunBuild):
             "tl_on": key.timeline,
             "tls": env["tls"] + (n - 1) * TL_POINTS + TL_K2,
         }
-        if (bid >= k2b.RED0) & (bid < k2b.RED0 + k2b.RED_TASKS):
-            k2b.stage_reduce(c, bid - k2b.RED0)
+        if const_expr(key.exit_pre):
+            dsa_exit(env, exit_build(key), c, n * ROW_WORDS)
+        else:
+            if (bid >= k2b.RED0) & (bid < k2b.RED0 + k2b.RED_TASKS):
+                k2b.stage_reduce(c, bid - k2b.RED0)
         stamp(key.timeline, c["tls"], tid, 7)
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -2232,6 +2352,9 @@ def build(key: RunBuild):
         tid_e = (env["w64"] + lane_iota(z_end)) & (THREADS - 1)
         env["tid_end"] = tid_e
         env["z_end"] = z_end
+        if const_expr(key.exit_pre):
+            env["ukq"] = main.uk.peek().q.ptr
+            env["ukp"] = main.uk.peek().p.ptr
         last_reduce(env, nlayers)
         if const_expr(key.timeline):
             gpu.barrier()
@@ -2409,6 +2532,7 @@ def run_launch(
     [BLOCKS, MAX_LAYERS * TL_POINTS] int64 record."""
     assert 1 <= nlayers <= MAX_LAYERS
     assert not key.join or nlayers in (3, 4)
+    assert not key.exit_pre or nlayers < MAX_LAYERS
     assert k2.SENT_READY and k2.TAG_READY, "the runner's peer / tag regions"
     assert k1s.numel() * k1s.element_size() >= k1s_bytes(key)
     f = build(key)

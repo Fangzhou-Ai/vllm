@@ -49,7 +49,10 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import (
     _k2_key,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.runtime.runner import MonoRunner
-from vllm.models.kimi_k3.amd.specialized_decode.runtime.runs import PendingFinal
+from vllm.models.kimi_k3.amd.specialized_decode.runtime.runs import (
+    PendingExit,
+    PendingFinal,
+)
 
 if TYPE_CHECKING:
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.decode import Step
@@ -1240,9 +1243,13 @@ class DsaM1Layer(MlaOpsLayer):
             or md.num_actual_tokens != s
         ):
             # not a pure step of whole requests the kernels serve
+            if isinstance(prefix_delta, PendingExit):
+                prefix_delta = prefix_delta.materialize()
             return self.unserved(
                 step, positions, prefix_sum, block_residual, prefix_delta
             )
+        if isinstance(prefix_delta, PendingExit) and prefix_delta.consumer is not self:
+            raise RuntimeError("Kimi DSA projection consumed out of order")
         if self.first:
             runner.step_begin()
         sd_q = prefix_sum.new_empty(s, dsa_attn.NH, dsa_attn.ENTRY)
@@ -1418,6 +1425,13 @@ class DsaM1Layer(MlaOpsLayer):
                 iq_sc=prep[1],
                 iw_out=prep[2],
             )
+        extra = runner.launch_args()
+        if isinstance(delta, PendingExit):
+            if scored is None:
+                delta = delta.materialize()
+            else:
+                extra.update(emit=delta.emit, scratch=delta.head.exit_scratch)
+                delta = delta.out
         pw = pre_weights(w)
         if self.tiled_pre is not None:
             pw.update(self.tiled_pre)
@@ -1444,7 +1458,7 @@ class DsaM1Layer(MlaOpsLayer):
                 ik_out=ik[rs],
                 iv_out=iv[rs],
                 layer=slot,
-                **runner.launch_args(),
+                **extra,
                 **{k: v if k == "ik_cache" else v[rs] for k, v in idx.items()},
                 **(scored[2] if scored is not None else {}),
             )

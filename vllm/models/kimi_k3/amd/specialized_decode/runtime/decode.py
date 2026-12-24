@@ -321,7 +321,12 @@ class SpecializedDecode:
             from .runs import configure_joins
 
             configure(runner, self.kernels[8], tp.cpu_group)
-            configure_joins(runner, self.kernels[8], tp.cpu_group)
+            configure_joins(
+                runner,
+                self.kernels[8],
+                tp.cpu_group,
+                getattr(backbone, "aux_hidden_state_layers", ()),
+            )
         self.failstop = FailStop(
             runner.health[FAILED : FAILED + 1], runner.rank, tp.world_size, tp.cpu_group
         )

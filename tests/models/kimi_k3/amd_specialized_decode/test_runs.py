@@ -552,3 +552,66 @@ def _check_dsa_join():
             assert runs_mod.joined_key(base, other, 2) is None
             with pytest.raises(RuntimeError, match="build changed"):
                 runs_mod.DsaEntry.prepare(key, other, {})
+
+
+def test_join_exit_descriptor(monkeypatch):
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre
+
+    key = run.RunBuild(
+        tokens=8,
+        qlen=8,
+        nblocks=7,
+        state_len=10,
+        join=2,
+        handoff=1,
+        dma_in=1,
+        kfast=3,
+        reorder=1,
+        exit_pre=0.0125,
+    )
+    pre = run.exit_build(key)
+    assert pre.pair_iq and pre.score_ctas == 256 and pre.delta
+    assert pre.nblocks == 7 and pre.iw_scale == 0.0125
+    assert "exit_pre" in runs_mod._NOT_OVERRIDABLE
+    row = [0] * run.ROW_WORDS
+    row[run.ROW_FIELDS.index("slot")] = 78
+    scratch = torch.empty(1)
+    head = SimpleNamespace(exit_key=key, exit_scratch=scratch)
+    delta = torch.empty(1)
+    pending = runs_mod.PendingExit(
+        head,
+        None,
+        replace(key, exit_pre=0.0),
+        [row] * 4,
+        delta,
+        runs_mod.PendingFinal(75, head),
+    )
+    calls = []
+    monkeypatch.setattr(
+        runs_mod.PendingExit, "issue", lambda self, k, rows: calls.append((k, rows))
+    )
+    fields = {name: 0 for name in dsa_pre.EXIT_FIELDS}
+    fields.update(layer=79, scratch=scratch.data_ptr())
+    pending.emit(pre, list(fields.values()))
+    emitted, rows = calls.pop()
+    assert emitted == key and len(rows) == 5 and len(rows[-1]) == run.ROW_WORDS
+    assert len(pending.rows) == 4
+    assert pending.materialize() is delta
+    assert calls.pop() == (pending.key, pending.rows)
+    for name in ("layer", "prefix", "blocks", "blk_sm", "blk_sr", "scratch"):
+        other = dict(fields)
+        other[name] += 1
+        with pytest.raises(RuntimeError, match="changed"):
+            pending.emit(pre, list(other.values()))
+    for kwargs in (
+        {"pair_iq": False},
+        {"nblocks": 8},
+        {"eps": 1e-6},
+        {"iw_scale": 1.0},
+    ):
+        with pytest.raises(RuntimeError, match="changed"):
+            pending.emit(replace(pre, **kwargs), list(fields.values()))
+    assert not calls

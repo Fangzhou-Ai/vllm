@@ -65,6 +65,7 @@ _NOT_OVERRIDABLE = frozenset(
         "tiled",
         "join",
         "snapshot",
+        "exit_pre",
     )
 )
 
@@ -274,6 +275,65 @@ class PendingFinal(NamedTuple):
             raise RuntimeError("Kimi FINAL consumer changed after the producer ran")
 
 
+class PendingExit(NamedTuple):
+    """Delay a captured KDA run until the following DSA allocates its outputs.
+
+    Keep both the incoming DSA buffers and snapshot alive across the
+    allocation. A step with no sharded score row launches the original
+    KDA build and materializes its delta before the DSA starts.
+    """
+
+    head: Any
+    consumer: Any
+    key: Any
+    rows: list[list[int]]
+    out: torch.Tensor
+    incoming: PendingFinal
+
+    def issue(self, key, rows):
+        from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+        owner = self.head.owner
+        runner = self.head.runner
+        table = owner.tables.take()
+        owner.tables.defer(table, rows)
+        run.run_launch(
+            key,
+            table=table,
+            nlayers=len(self.rows),
+            k1s=owner.k1s,
+            **runner.launch_args(),
+            **runner.peer_args(),
+        )
+
+    def materialize(self):
+        self.issue(self.key, self.rows)
+        return self.out
+
+    def emit(self, pre, fields):
+        from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+        from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre
+
+        key = self.head.exit_key
+        params = dict(zip(dsa_pre.EXIT_FIELDS, fields, strict=True))
+        last = dict(
+            zip(run.ROW_FIELDS, self.rows[-1][: len(run.ROW_FIELDS)], strict=True)
+        )
+        if (
+            key is None
+            or run.exit_build(key) != pre
+            or params["layer"] != last["slot"] + 1
+            or params["scratch"] != self.head.exit_scratch.data_ptr()
+            or any(
+                params[name] != last[name]
+                for name in ("prefix", "blocks", "blk_sm", "blk_sr")
+            )
+        ):
+            raise RuntimeError("Kimi DSA projection changed during capture")
+        row = fields + [0] * (run.ROW_WORDS - len(fields))
+        self.issue(key, [*self.rows, row])
+
+
 class KdaRun:
     """A run's first layer: the launch of all its layers. ``key`` its
     ``RunBuild``; ``layers`` the layers' own kernels (the separate launches: a
@@ -287,6 +347,9 @@ class KdaRun:
         # this step's launch covered the run's other layers
         self.issued = False
         self.join_key = None
+        self.exit_key = None
+        self.exit_layer = None
+        self.exit_scratch = None
         self.table = owner.tables.take()
         self.table_rows: list[list[int]] | None = None
 
@@ -424,6 +487,16 @@ class KdaRun:
                 )
             rows = entry.prepend(rows)
             key = entry.key
+            if self.exit_key is not None and torch.cuda.is_current_stream_capturing():
+                following = self.layers[-1].layer.layer_idx + 1
+                if step.kernels.get(following) is self.exit_layer:
+                    return (
+                        prefix_sum,
+                        block_residual,
+                        PendingExit(
+                            self, self.exit_layer, key, rows, out, prefix_delta
+                        ),
+                    )
         if torch.cuda.is_current_stream_capturing():
             table = owner.tables.take()
             owner.tables.defer(table, rows)
@@ -733,7 +806,67 @@ def joined_key(base, entry, count: int):
     return candidate
 
 
-def configure_joins(runner, by, cpu):
+def configure_exits(runner, by, cpu, aux):
+    """Append one scored DSA projection to each compatible joined group."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.dsa import DsaM1Layer
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_agree
+
+    if not tp_agree(os.getenv("K31_JOIN_EXIT") == "1" and runner.pull is not None, cpu):
+        return
+    scratch = torch.zeros(
+        dsa_pre.scratch_bytes(
+            dsa_pre.DsaPreBuild(
+                tokens=8, nblocks=8, delta=True, idx=True, score_ctas=256
+            )
+        ),
+        dtype=torch.uint8,
+        device=runner.scratch.device,
+    )
+    compiled = {}
+    linked: list[int] = []
+    for i in sorted(by):
+        head = by[i]
+        if not isinstance(head, KdaRun) or head.join_key is None:
+            continue
+        j = head.layers[-1].layer.layer_idx + 1
+        dsa = by.get(j)
+        candidate = None
+        if (
+            j not in aux
+            and type(dsa) is DsaM1Layer
+            and dsa.pre
+            and dsa.front is None
+            and dsa.pair_iq
+            and dsa.width == dsa.q == 8
+            and len(dsa.chunks) == 1
+            and not dsa.layer.is_block_write_layer
+            and head.join_key.join == 2
+            and head.join_key.reorder == 1
+        ):
+            pre = dsa._pre_key(True, score=True)
+            key = replace(head.join_key, exit_pre=pre.iw_scale)
+            if pre.iw_scale > 0 and run.exit_build(key) == pre:
+                candidate = key
+        if not tp_agree(candidate is not None, cpu):
+            continue
+        if candidate not in compiled:
+            try:
+                compile_run(run, candidate)
+                compiled[candidate] = True
+            except Exception as err:
+                logger.warning("Kimi projection join failed at layer %d (%s)", j, err)
+                compiled[candidate] = False
+        if tp_agree(compiled[candidate], cpu):
+            head.exit_key = candidate
+            head.exit_layer = dsa
+            head.exit_scratch = scratch
+            linked.append(j)
+    logger.info("K31_JOIN_EXIT compiled DSA projection layers %s", linked)
+
+
+def configure_joins(runner, by, cpu, aux=()):
     """After pull setup, compile one variant for each eligible FINAL edge."""
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.dsa import (
         DsaM1Layer,
@@ -782,6 +915,7 @@ def configure_joins(runner, by, cpu):
     logger.info(
         "K31_JOIN compiled DSA layers %s (pull=%s)", linked, runner.pull is not None
     )
+    configure_exits(runner, by, cpu, aux)
 
 
 def install(decode, kinds: dict[int, str]) -> Runs | None:
