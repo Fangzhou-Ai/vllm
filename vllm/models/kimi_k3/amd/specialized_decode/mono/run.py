@@ -648,7 +648,7 @@ AR_START = NA * 8 * 2 * 8
 AR_STRIDE = 8 * 8 * 8
 
 
-def can_ar_ahead(key: RunBuild) -> bool:
+def can_ar_ahead(key: RunBuild, *, write: bool = False) -> bool:
     """A scored DSA, three KDA layers and the following DSA pre descriptor."""
     return bool(
         key.k2tile == 2
@@ -660,7 +660,8 @@ def can_ar_ahead(key: RunBuild) -> bool:
         and key.handoff
         and key.tab
         and key.omap == 1
-        and not (key.bw or key.dense_first)
+        and (key.bw == 0 or (write and key.bw == 1 and key.nblocks >= 2))
+        and not (key.dense_first or key.final_join)
         and key.eps == key.m_eps == exit_build(key).eps == 1.0e-5
         and key.opt & k2.OPT_SENT
         and key.opt & k2.OPT_TAG_X
@@ -2026,7 +2027,7 @@ def exit_fields(env, row):
 
 
 @traced
-def dsa_exit(env, key, cp, row, share_off, native_x, ahead, final_join):
+def dsa_exit(env, key, cp, row, share_off, native_x, ahead, final_join, write):
     """Finish the last K2 in the following DSA projection.
 
     Keep the KDA prefix ownership (same CTA, thread, source count and
@@ -2089,6 +2090,7 @@ def dsa_exit(env, key, cp, row, share_off, native_x, ahead, final_join):
     for region in dsa_pre.REGIONS:
         c[region] = dsa_pre.sreg(scratch, lay[region][0], region)
     if const_expr(ahead):
+        c["ar_write"] = write
         c["ahead"] = sreg(
             env["k1s"], AR_START + (2 * env["nlayers"] - 1) * AR_STRIDE, "part"
         )
@@ -2156,9 +2158,11 @@ def ahead_field(env, seam, name):
 
 
 @traced
-def ahead_entry(env, key, bid, tid):
+def ahead_entry(env, key, bid, tid, appended=False):
     # One CTA per seam and token. K2 uses slot + 128, the exit its
     # actual DSA layer. Publish using the precise tag of the later poll.
+    # Entry covers seams 0..7, sources 0..NB-bw-1. On a writing join,
+    # the later helper covers seams 2..7, only for the appended block.
     seam = (bid - 56) // 8
     a = {
         name: ahead_field(env, seam, name)
@@ -2171,8 +2175,10 @@ def ahead_entry(env, key, bid, tid):
         env["tagbase"] + slot, env["health"], env["alarm"], region_ids(REGIONS)
     )
     ahead = sreg(env["k1s"], AR_START + seam * AR_STRIDE, "part")
+    n = 1 if appended else key.nblocks - key.bw
+    origin = key.nblocks - 1 if appended else 0
     kda.ahead_static(
-        a, env["red"], ahead, mb.put, bid % 8, tid % 64, tid // 64, key.nblocks
+        a, env["red"], ahead, mb.put, bid % 8, tid % 64, tid // 64, n, origin
     )
 
 
@@ -2442,9 +2448,10 @@ def build(key: RunBuild):
         i: RedI
 
     if key.ar_ahead:
-        assert can_ar_ahead(key)
+        assert can_ar_ahead(key, write=bool(key.bw))
         assert (kda.GSL, kda.COLS, kda.HIDDEN, NA) == (7, 128, 7168, 56)
         assert (WAVES, THREADS, BLOCKS) == (8, 512, 256)
+        assert not key.bw or (key.kda0 == 0 and NH * NVCH == 96 and key.dma_in)
         assert k1s_layout(key)["part"][0] == 0
         assert k1s_layout(key)["part"][1] >= AR_START + 8 * AR_STRIDE
     if use_sd_pair(key):
@@ -2722,6 +2729,7 @@ def build(key: RunBuild):
         for region in kda.REGIONS + ("hrdy",):
             c1[region] = sreg(k1s, lay1[region][0], region)
         if key.ar_ahead:
+            c1["ar_write"] = key.bw
             c1["ahead"] = sreg(
                 k1s, AR_START + fx.max(2 * li - 1, 0) * AR_STRIDE, "part"
             )
@@ -2889,6 +2897,7 @@ def build(key: RunBuild):
             ):
                 c[region] = sreg(scratch, lay2[region][0], region)
             if key.ar_ahead:
+                c["ar_write"] = key.bw
                 c["ahead"] = sreg(k1s, AR_START + 2 * li * AR_STRIDE, "part")
             if key.xpad & 2:
                 c["xrdy"] = sreg(k1s, lay1["xr2"][0], "xr2")
@@ -2921,6 +2930,14 @@ def build(key: RunBuild):
             k1_body(c1, ch, cp, key, li + pending.select(fx.Int32(1), fx.Int32(0)))
         else:
             k1_body(c1, ch, cp, key, li)
+
+        if const_expr(key.ar_ahead and key.bw):  # noqa: SIM102
+            # CTAs 96..143 have polled all 56 XRDY flags in native_input
+            # and synchronized all waves. stage_mix publishes XRDY after a
+            # vmcnt(0) and CTA barrier, covering the CM_DEV block stores.
+            # The 96 recurrence CTAs are independent of this scratch.
+            if (li == 1) & (bid >= 96) & (bid < 144):
+                ahead_entry(env, key, bid - 24, tid, True)
 
         def body():
             return k2_ctx(mb2, 128 + slot, RowArgs(env, r0, _K2_NAMES), tl0 + TL_K2)
@@ -2971,6 +2988,7 @@ def build(key: RunBuild):
                 use_exit_regs(key),
                 key.ar_ahead,
                 key.final_join,
+                key.bw,
             )
         else:
             if (bid >= k2b.RED0) & (bid < k2b.RED0 + k2b.RED_TASKS):

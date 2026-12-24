@@ -1164,15 +1164,17 @@ def stage_smix(c, t, mm):
     gpu.barrier()
 
 
-# Shared nonwriting TP8 joins. One helper per token per seam.
+# Shared TP8 joins. One helper per token per seam for immutable blocks.
 # A lane handles two adjacent four-column quads. The two butterflies
 # cover the original offsets 16,8,4,2. Add the two results for offset 1.
 def ar8_col(wave, lane, it):
     return (wave * 8 + it * 4 + lane // 16) * COLS + (lane % 16) * 8
 
 
-def ar8_raw(p, col):
-    return fx.Vector(bo.buffer_load(rsrc(p), col // 2, vec_width=4, dtype=T.i32))
+def ar8_raw(p, col, cm=0):
+    return fx.Vector(
+        bo.buffer_load(rsrc(p), col // 2, vec_width=4, dtype=T.i32, cache_modifier=cm)
+    )
 
 
 def ar8_val(x, k):
@@ -1214,14 +1216,18 @@ def ahead_logit(ss, dt, eps):
 
 
 @traced
-def ahead_static(a, red, ahead, put, t, lane, wave, nb):
+def ahead_static(a, red, ahead, put, t, lane, wave, nb, origin=0):
     if wave < 7:
         cols = [ar8_col(wave, lane, it) for it in range(2)]
         norm = [ar8_raw(a["ares_nw"], col) for col in cols]
         query = [ar8_raw(a["ares_qk"], col) for col in cols]
         vals = [
             [
-                ar8_raw(a["blocks"], t * a["blk_sm"] + s * a["blk_sr"] + col)
+                ar8_raw(
+                    a["blocks"],
+                    t * a["blk_sm"] + (s + origin) * a["blk_sr"] + col,
+                    CM_DEV if origin else 0,
+                )
                 for col in cols
             ]
             for s in range(nb)
@@ -1245,7 +1251,7 @@ def ahead_static(a, red, ahead, put, t, lane, wave, nb):
             d0 = d0 + fx.ptr_load(red + base + k * nb * 2 + 1)
         z = ahead_logit(ahead_all(s0, lane), ahead_all(d0, lane), 1.0e-5)
         if lane < nb:
-            put(ahead, t * 8 + lane, z)
+            put(ahead, t * 8 + lane + origin, z)
     gpu.barrier()
 
 
@@ -1254,12 +1260,30 @@ def ahead_loads(c, task):
     a, nb, tid = c["args"], c["NB"], c["tid"]
     t = tid // 32
     col = task * 128 + tid % 32 * 4
+    write = c.get("ar_write", 0)
+    bw = c.get("bw", fx.Int32(0))
     carry = fx.Vector.filled(2 * (nb + 3), 0, fx.Int32)
     if tid < 256:
+        # The entry K2 and first K1 never read the future block. Take
+        # a harmless duplicate for the final, masked slot on those seams.
+        nold = nb - write
         blocks = [
             raw4(a["blocks"], t * a["blk_sm"] + src * a["blk_sr"] + col)
-            for src in range(nb)
+            for src in range(nold)
         ]
+        if const_expr(write):
+            src = fx.Int32(nb - 1) - bw
+            blocks = blocks + [
+                fx.Vector(
+                    bo.buffer_load(
+                        rsrc(a["blocks"]),
+                        (t * a["blk_sm"] + src * a["blk_sr"] + col) // 2,
+                        vec_width=2,
+                        dtype=T.i32,
+                        cache_modifier=CM_DEV,
+                    )
+                )
+            ]
         pre = raw4(a["prefix"], t * HIDDEN + col)
         nw = raw4(a["ares_nw"], col)
         qk = raw4(a["ares_qk"], col)
@@ -1289,23 +1313,29 @@ def ahead_local(c):
     # The 8 x 16 logit rows fit in the 2048-word reduction buffer.
     wave, lane, ns, nb = c["wave"], c["lane"], c["NS"], c["NB"]
     red, tid = c["red"], c["tid"]
-    if (wave == 4) & (lane % 8 < nb):
+    write = c.get("ar_write", 0)
+    bw = c.get("bw", fx.Int32(0)) if write else 0
+    live_ns = fx.Int32(nb + 1) - bw if write else ns
+    # The entry MLP and first attention see NB-1 old blocks plus
+    # the prefix. Their last slot is inactive. Subsequent consumers
+    # also poll the appended block, published after the first K1.
+    if (wave == 4) & (lane % 8 < live_ns - 1):
         early = f32_of(c["poll"]([(c["ahead"], lane, 1)])[0][0])
         fx.ptr_store(early, red + (1536 + lane // 8 * 16 + lane % 8))
     if wave == 5:
         ss, dt = ahead_part(c, lane // 8, lane % 8)
         last = ahead_logit(ahead_all(ss, lane), ahead_all(dt, lane), c["eps"])
         if lane < 8:
-            fx.ptr_store(last, red + (1536 + lane * 16 + nb))
+            fx.ptr_store(last, red + (1536 + lane * 16 + (live_ns - 1)))
     gpu.barrier()
     if tid < 128:
         t, src = tid // 16, lane % 16
-        z = fx.ptr_load(red + (1536 + t * 16 + fx.min(src, nb)))
-        logit = (src < ns).select(z, fx.Float32(-3.0e38))
+        z = fx.ptr_load(red + (1536 + t * 16 + fx.min(src, live_ns - 1)))
+        logit = (src < live_ns).select(z, fx.Float32(-3.0e38))
         # At most nine sources. The original 32 and 16 exchanges
         # compare with -3e38 or add zero, so these four offsets suffice.
         peak = butterfly(logit, (8, 4, 2, 1), fx.max)
-        ex = (src < ns).select(hw_exp2(logit - peak), fx.Float32(0.0))
+        ex = (src < live_ns).select(hw_exp2(logit - peak), fx.Float32(0.0))
         den = butterfly(ex, (8, 4, 2, 1))
         if src < ns:
             fx.ptr_store(ex, red + (t * (ns + 1) + src))
@@ -1318,6 +1348,10 @@ def ahead_finish(c, task, ld):
     """The same thread loads and stores its prefix word at every seam."""
     tid, nb, a = c["tid"], c["NB"], c["args"]
     snap = c.get("snapshot")
+    rs = c.get("reset_rt")
+    block_store = bool(
+        c.get("ar_write", 0) and "bw" in c and not c.get("skip_block", False)
+    )
     packed = fx.Vector.filled(2, 0, fx.Int32)
     if tid < 256:
         t, cc = tid // 32, (tid % 32) * 4
@@ -1325,12 +1359,21 @@ def ahead_finish(c, task, ld):
         pre = f4(ahead_pair(ld, nb))
         w = f4(ahead_pair(ld, nb + 1))
         q = f4(ahead_pair(ld, nb + 2))
-        v = [
-            bf16r(pre[j] + fx.ptr_load(c["delta_lds"] + (t * 128 + cc + j)))
-            for j in range(4)
-        ]
+        delta = [fx.ptr_load(c["delta_lds"] + (t * 128 + cc + j)) for j in range(4)]
+        v = [bf16r(pre[j] + delta[j]) for j in range(4)]
+        if const_expr(rs is not None):
+            # K2 after the write resets to its already BF16-rounded delta.
+            v = [(rs != 0).select(delta[j], v[j]) for j in range(4)]
         packed = bf4_words(v)
         bo.buffer_store(packed, rsrc(a["prefix"]), (t * HIDDEN + col) // 2)
+        if const_expr(block_store):  # noqa: SIM102
+            if c["bw"] != 0:
+                bo.buffer_store(
+                    packed,
+                    rsrc(a["blocks"]),
+                    (t * a["blk_sm"] + (nb - 1) * a["blk_sr"] + col) // 2,
+                    cache_modifier=CM_DEV,
+                )
         if const_expr(snap is not None):  # noqa: SIM102 - compile-time guard
             if snap:
                 bo.buffer_store(packed, rsrc(a["delta"]), (t * HIDDEN + col) // 2)
@@ -1349,6 +1392,11 @@ def ahead_finish(c, task, ld):
             c["put"](c["part"], at + 1, dt)
     ahead_local(c)
     hold = [ahead_pair(ld, src) for src in range(nb)] + [packed]
+    if const_expr(c.get("ar_write", 0) and "bw" in c):
+        # During the two early seams the updated prefix is source nb-1.
+        # Its inactive source nb is skipped by stage_mix to retain signed zero.
+        last = [(c["bw"] != 0).select(packed[k], hold[nb - 1][k]) for k in range(2)]
+        hold = hold[: nb - 1] + [last, packed]
     stage_mix(c, task, hold)
 
 

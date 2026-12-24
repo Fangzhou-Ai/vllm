@@ -644,6 +644,21 @@ def test_ar_ahead_guards(monkeypatch):
         exit_pre=0.125, share_off=(layer.extra_peer_end()+255)//256*256+16384,
     )  # fmt: skip
     assert k.ar_ahead == 0 and run.can_ar_ahead(k)
+    for nb in range(2, 9):
+        w = replace(k, bw=1, nblocks=nb, snapshot=int(nb == 8))
+        assert not run.can_ar_ahead(w)
+        assert run.can_ar_ahead(w, write=True)
+        assert not run.can_ar_ahead(replace(w, kda0=1), write=True)
+        assert not run.can_ar_ahead(replace(w, dense_first=True), write=True)
+        assert not run.can_ar_ahead(replace(w, final_join=True), write=True)
+        assert not run.can_ar_ahead(replace(w, k2tile=0), write=True)
+        assert run.k1s_layout(w) == run.k1s_layout(replace(w, ar_ahead=1))
+        assert run.exit_build(w) == run.exit_build(replace(w, ar_ahead=1))
+        assert run.entry_key(w).nblocks == nb - 1
+        assert run.exit_build(w).nblocks == nb
+    assert not run.can_ar_ahead(replace(k, bw=1, nblocks=1), write=True)
+    assert not run.can_ar_ahead(replace(k, bw=2), write=True)
+    assert not run.can_ar_ahead(replace(k, final_join=True), write=True)
     with pytest.raises(ValueError, match="ar_ahead"):
         replace(k, ar_ahead=2)
     monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "ar_ahead=1")
@@ -713,6 +728,21 @@ def test_ar_ahead_layout():
             runs_mod._check_ar_rows(wrong, at)
     with pytest.raises(RuntimeError, match="nonwriting"):
         runs_mod._check_ar_rows(rows[:3], at)
+    with pytest.raises(RuntimeError, match="single first KDA write"):
+        runs_mod._check_ar_rows(rows, at, 1)
+    # The second set of helpers has exactly one CTA per remaining
+    # seam and token. No occurrence can target the two early seams.
+    assert [((b - 24 - 56) // 8, b % 8) for b in range(96, 144)] == [
+        (seam, token) for seam in range(2, 8) for token in range(8)
+    ]
+    rows[1][at("bw")] = 1
+    runs_mod._check_ar_rows(rows, at, 1)
+    for i in range(4):
+        for name in ("prefix", "blocks", "blk_sm", "blk_sr", "slot", "bw"):
+            wrong = [r.copy() for r in rows]
+            wrong[i][at(name)] ^= 1
+            with pytest.raises(RuntimeError, match="single first KDA write"):
+                runs_mod._check_ar_rows(wrong, at, 1)
 
 
 def test_k2_tile_guards(monkeypatch):

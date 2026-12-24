@@ -371,11 +371,16 @@ class DenseEntry(NamedTuple):
         return [first, *kda, reader(exit_row, dsa_pre.EXIT_FIELDS)]
 
 
-def _check_ar_rows(rows, at):
+def _check_ar_rows(rows, at, write=0):
     common = [at(name) for name in ("prefix", "blocks", "blk_sm", "blk_sr")]
     if len(rows) != 4 or any(
-        row[at("bw")] or any(row[i] != rows[0][i] for i in common) for row in rows
+        row[at("bw")] != int(write and i == 1)
+        or any(row[j] != rows[0][j] for j in common)
+        or (write and row[at("slot")] != rows[0][at("slot")] + i)
+        for i, row in enumerate(rows)
     ):
+        if write:
+            raise RuntimeError("Kimi early AttnRes requires a single first KDA write")
         raise RuntimeError(
             "Kimi early AttnRes requires one fixed nonwriting block bank"
         )
@@ -462,8 +467,8 @@ class PendingExit(NamedTuple):
                 rows = self.head.k2_tiles.rows(rows)
                 if key.ar_ahead:
                     # The helper may read the last row at kernel entry.
-                    # Recheck immutability before capturing any descriptor.
-                    _check_ar_rows(rows, run.ROW_FIELDS.index)
+                    # Recheck the write schedule before capturing any descriptor.
+                    _check_ar_rows(rows, run.ROW_FIELDS.index, key.bw)
             self.issue(key, [*rows, row])
 
 
@@ -1137,6 +1142,7 @@ def configure_exits(runner, by, cpu, aux):
     # All ranks choose the same layout before any descriptor can reference it.
     tile = tp_agree(os.getenv("K31_K2_TILE") == "2", cpu)
     ahead = tile and tp_agree(os.getenv("K31_AR_AHEAD") == "1", cpu)
+    write = ahead and tp_agree(os.getenv("K31_AR_WRITE") == "1", cpu)
     early: list[int] = []
     retained = 0
     first_ready = tp_agree(_first_exit_ready(runner, by, aux, run), cpu)
@@ -1209,7 +1215,7 @@ def configure_exits(runner, by, cpu, aux):
                 if tp_agree(tiles is not None, cpu):
                     tiled = replace(shared_key, k2tile=2)
                     options.insert(0, tiled)
-                    if ahead and tp_agree(run.can_ar_ahead(tiled), cpu):
+                    if ahead and tp_agree(run.can_ar_ahead(tiled, write=write), cpu):
                         options.insert(0, replace(tiled, ar_ahead=1))
         for option in options:
             if option not in compiled:
