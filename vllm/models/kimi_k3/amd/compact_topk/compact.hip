@@ -52,6 +52,10 @@ __device__ __forceinline__ unsigned bound(unsigned bin) {
   return 0x80000000u - ((bias + bin - half + 1u) << 16);
 }
 
+#ifdef K31_INLINE_PAIR4
+}  // namespace
+#include "inline.hip.hpp"
+#else
 // Map two aligned float4 reads per lane to the same 512 stratified runs as
 // the staged 6.5-margin pilot. One histogram covers both admission bytes.
 // Scores outside the represented exponent range saturate the edge bins.
@@ -659,3 +663,4 @@ extern "C" int k31_pair4_fused_publish(const float* in, const int* ends,
   pair4_fused<<<kWidth / kTile, 1024, dyn, stream>>>(in, ends, ws, rows, seq);
   return static_cast<int>(hipPeekAtLastError());
 }
+#endif  // K31_INLINE_PAIR4

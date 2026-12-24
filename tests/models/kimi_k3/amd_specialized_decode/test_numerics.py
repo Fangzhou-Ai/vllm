@@ -1464,6 +1464,8 @@ def _kda_run_opt_worker(
                 if snapshot:
                     key = replace(key, snapshot=1)
                     rows[0][run.ROW_FIELDS.index("delta")] = aux.data_ptr()
+                if "inline_pair4" in dsa_in:
+                    key = replace(key, inline_top=run.inline_digest())
                 desc = runs.DsaEntry.prepare(key, producer, params)
                 rows = desc.prepend(rows)
         if snapshot and not join:
@@ -1507,8 +1509,9 @@ def _kda_run_opt_worker(
                 graph.replay()
                 torch.accelerator.synchronize()
                 assert not runner.health.any() and not runner.flags.any()
-                for i, (a, b) in enumerate(zip(result, eager)):
-                    assert torch.equal(a, b), i
+                if not key.inline_top:
+                    for i, (a, b) in enumerate(zip(result, eager)):
+                        assert torch.equal(a, b), i
         return result
 
     base = layer.K2_OPT | layer.K2_OPT_MORE
@@ -1608,6 +1611,39 @@ def _kda_run_opt_worker(
     got = launch(opt, entry=entry, join=True, **args)
     for i, (a, b) in enumerate(zip(got, want)):
         assert torch.equal(a, b), i
+
+    import os
+
+    if os.getenv("K31_INLINE_PAIR4") == "1":
+        from vllm.models.kimi_k3.amd.specialized_decode.runtime.pull import PullRows
+
+        # Cross wrap with one eager call and two graph replays. Candidate
+        # order can vary, so compare against K2 reading that exact last row.
+        state = PullRows(runner, pair4=True, fused=True)
+        assert runner.pull_offset is not None
+        state.words[16] = 2045
+        kv, bt, _, _ = _paged(256, 80, [TOPK] * 8, g)
+        feed = dict(dsa_in, kv=kv, bt=bt, pull_metadata=state.words)
+        producer = replace(producer, dsa_pull=True)
+        x = torch.randn((1, 1049600), generator=g, dtype=torch.float32).to(device)
+        n = 12000 + rank
+        x[:, n:] = float("inf")
+        end = torch.tensor([n], device=device, dtype=torch.int32)
+        inline = dict(feed, inline_pair4=(x, end, state.workspace, state.local))
+        got = launch(opt, entry=(producer, m1b, inline), join=True, reorder=1, **args)
+        assert state.words[16].item() == 2
+        assert not state.workspace[20:28].any()
+        for tag in (1, 2):
+            off = runner.pull_offset + (tag & 1) * TOPK * 4
+            words = runner.peers.bytes[off : off + TOPK * 4].view(torch.int32)
+            assert ((words >> 21) == tag).all()
+            row = (words << 11) >> 11
+            assert row.unique().numel() == TOPK and row.min() >= 0 and row.max() < n
+            values = x[0, row.long()].sort(descending=True).values
+            assert torch.equal(values, x[0, :n].topk(TOPK).values)
+        want = launch(opt, entry=(producer, m1b, feed), join=True, reorder=1, **args)
+        for i, (a, b) in enumerate(zip(got, want)):
+            assert torch.equal(a, b), i
 
 
 @needs_gfx950

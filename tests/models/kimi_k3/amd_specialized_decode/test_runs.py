@@ -122,12 +122,22 @@ def test_build_overrides(monkeypatch):
         "bw=1",
         "join=2",
         "snapshot=1",
+        "inline_top=1",
     ):
         monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", shape)
         with pytest.raises(ValueError, match="VLLM_KIMI_SD_RUN_BUILD"):
             build_overrides(
                 names
-                | {"tokens", "nblocks", "dbg", "timeline", "bw", "join", "snapshot"}
+                | {
+                    "tokens",
+                    "nblocks",
+                    "dbg",
+                    "timeline",
+                    "bw",
+                    "join",
+                    "snapshot",
+                    "inline_top",
+                }
             )
 
 

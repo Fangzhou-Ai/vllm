@@ -1285,9 +1285,9 @@ class DsaM1Layer(MlaOpsLayer):
 
             with capture(runner.pull, a.impl.topk_indices_buffer) as call:
                 self.launch_pre(prefix_sum, block_residual, prefix_delta, sd_q, gate,
-                                md, kv_cache, slots)  # fmt: skip
-            if call.published:
-                pull = call.state.words
+                                md, kv_cache, slots, call)  # fmt: skip
+            if call.published or call.pending is not None:
+                pull = call
                 logger.info_once("TP8 folded K2 reads tagged top-k rows from peers")
         elif self.pre:
             self.launch_pre(prefix_sum, block_residual, prefix_delta, sd_q, gate,
@@ -1314,7 +1314,9 @@ class DsaM1Layer(MlaOpsLayer):
                 idx = None if self.key.fold else convert_indices(a, md, kv_cache, s)
                 dsa_in, po, pl = dsa_inputs(w, self.key, sd_q, kv_cache, md, idx)
                 if pull is not None:
-                    dsa_in["pull_metadata"] = pull
+                    dsa_in["pull_metadata"] = pull.state.words
+                    if pull.pending is not None:
+                        dsa_in["pending_pull"] = pull
                 if self.key.standalone:
                     dsa_attn.dsa_attn_launch(self.key, part_o=po, part_lse=pl, **dsa_in)
                     dsa_in = None
@@ -1354,14 +1356,20 @@ class DsaM1Layer(MlaOpsLayer):
             if self.next_run.step_reason(prefix_sum, edge) is None:
                 pending = edge
         key = pending.consumer.join_key if pending is not None else None
+        # An ordinary publisher (e.g. split scoring) has already advanced
+        # the generation. Never run an inline selector on that row.
+        call = dsa_in.pop("pending_pull", None) if dsa_in is not None else None
         # Pull may be active only for captured steps. Preserve the separate
         # handoff for a different interface and for core verification.
         if key is not None and (
             dsa_in is None
             or ("pull_metadata" in dsa_in) != (key.join == 2)
+            or bool(key.inline_top) != (call is not None)
             or verify_on()
         ):
             key = None
+        if call is not None:
+            call.finish(dsa_in, inline=key is not None)
         # At a capture boundary a plain handoff cannot supply the snapshot.
         # Materialize the delta for the original add if the join is inactive.
         if key is None and self.next_snapshot:
@@ -1381,7 +1389,9 @@ class DsaM1Layer(MlaOpsLayer):
             self, step, positions, prefix_sum, block_residual, prefix_delta
         )
 
-    def launch_pre(self, prefix, blocks, delta, sd_q, gate, md, kv_cache, slots):
+    def launch_pre(
+        self, prefix, blocks, delta, sd_q, gate, md, kv_cache, slots, call=None
+    ):
         """D1a (``dsa_pre``): AttnRes, the projections, norms and the KV write,
         writing ``sd_q`` and ``gate`` as ``prologue`` does; then the indexer's
         scoring and top-k (vLLM's op) on its projections."""
@@ -1465,6 +1475,11 @@ class DsaM1Layer(MlaOpsLayer):
         if scored is not None:
             from vllm.models.kimi_k3.amd.dsa import _consume_shard_logits
 
+            # Only defer the fresh score tensor returned by _score_row.
+            # The split indexer may reuse its own workspace before K2.
+            if call is not None and self.next_run is not None:
+                joined = self.next_run.join_key
+                call.defer = joined is not None and bool(joined.inline_top)
             group, ends, score = scored
             _consume_shard_logits(
                 group,

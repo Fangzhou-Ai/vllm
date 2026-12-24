@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Manually build the optional gfx950 selector against amd-aiter 0.1.29.post1."""
 
+import argparse
 import hashlib
 import importlib.util
 import subprocess
@@ -78,7 +79,54 @@ def _generate(src: Path, tmp: Path) -> None:
     (tmp / "exact.hpp").write_text(kernels + marker + "\n")
 
 
+def inline_path() -> Path:
+    """A bitcode artifact belongs to the exact sources used to build it."""
+    digest = hashlib.sha256()
+    for name in ("build.py", "compact.hip", "inline.hip.hpp", "aiter.sha256"):
+        digest.update((ROOT / name).read_bytes())
+    return ROOT / f"_inline_{digest.hexdigest()[:16]}.bc"
+
+
+def _build_inline(src: Path, tmp: Path) -> None:
+    # Only the inline variant borrows the caller's LDS. Leave the global
+    # entry and the normal shared library's AITER code unchanged.
+    header = tmp / "topk_sampled/topk_generalize.hip.hpp"
+    prefix, sep, body = header.read_text().partition("k31_select_lds(")
+    last = "const uint32_t* __restrict__ threshold)"
+    dynamic = "extern __shared__ __align__(16) uint32_t s_dyn[];"
+    if not sep or body.count(last) != 1 or body.count(dynamic) != 1:
+        raise RuntimeError("Unsupported AITER phase C shared memory")
+    body = body.replace(last, last[:-1] + ", uint32_t* s_dyn)")
+    header.write_text(prefix + sep + body.replace(dynamic, ""))
+    output = inline_path()
+    bitcode = tmp / output.name
+    subprocess.run(
+        [
+            "hipcc",
+            "--offload-device-only",
+            "--offload-arch=gfx950",
+            "-std=c++20",
+            "-O3",
+            "-emit-llvm",
+            "-fgpu-rdc",
+            "-DK31_INLINE_PAIR4",
+            f"-I{tmp}",
+            f"-I{src / 'include'}",
+            str(ROOT / "compact.hip"),
+            "-c",
+            "-o",
+            str(bitcode),
+        ],
+        check=True,
+    )
+    bitcode.replace(output)
+    print(f"Built {output}")
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--inline", action="store_true", help="also build K2 bitcode")
+    args = parser.parse_args()
     src = _source_dir()
     output = ROOT / "_gfx950.so"
     with tempfile.TemporaryDirectory(dir=ROOT) as directory:
@@ -101,6 +149,8 @@ def main() -> None:
             ],
             check=True,
         )
+        if args.inline:
+            _build_inline(src, tmp)
         lib.replace(output)
     print(f"Built {output}")
 

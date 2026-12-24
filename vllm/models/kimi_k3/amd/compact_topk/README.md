@@ -156,3 +156,28 @@ together across all layers, warmup and serialized replays. Never reset
 one independently or use the same runner concurrently. K2 consumes the
 same tagged output. As with Pair4, verify tail latency and acceptance
 on the intended workload.
+
+### Optional inline Pair4 at a joined K2 entry
+
+On gfx950, build once with `python build.py --inline` in this directory before
+starting the workers. This also builds the normal shared library. Keep the
+generated local bitcode alongside it. The filename depends on the sources
+and the JIT cache key includes the bitcode digest.
+
+Add `K31_INLINE_PAIR4=1` to the single-launch Pair4 settings with `K31_JOIN=1`
+and `K31_DSA_PRE_SCORE=1`. Check `K31_INLINE_PAIR4 compiled DSA layers` for
+the admitted edges. Each TP rank needs the same build and settings. An absent
+artifact or a failed build on one rank leaves that edge on ordinary publication.
+Only the fresh D1a score row can be deferred and only during graph capture.
+
+The 128 attention workgroups and any additional producers needed for long
+rows snapshot the previous generation before voting. Each producer builds
+the same pilot locally. Each ready word contains the original FP32 score,
+its 20-bit position and a 12-bit bin. Incomplete or oversized lists trigger
+exact selection. The workspace, alternating banks, 1–2,046 tags and
+serialization rules are shared with the single-launch path.
+
+With those settings, the TP8 test
+`test_numerics.py::test_kda_run_tp8_fast_options_are_bit_exact` also exercises
+the inline selector across wrap. It checks the selected scores and reuses
+the published rows for a bitwise comparison with ordinary joined K2.

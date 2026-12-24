@@ -12,7 +12,7 @@ mask inputs. Waves 0..3 consume it after the first tile barrier.
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels.tensor_shim import GTensor, buf_base_i64
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import range_constexpr, rocdl
+from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -93,7 +93,10 @@ def stage_kv(c, v, barriers):
     ip_hi, ip_lo = ip[qi + 1], ip[qi]
     metadata = a["topk"]
     peer = load_ptr64(metadata, qi)
-    tag = uniform(ld_i32(metadata, fx.Int32(16)))
+    if const_expr("inline_tag" in a):
+        tag = a["inline_tag"]
+    else:
+        tag = uniform(ld_i32(metadata, fx.Int32(16)))
     col = sj * 128 + w * 32 + lane
     row_len = uniform(ip_hi) - uniform(ip_lo)
     bsm = fx.Int64(a["bsm"])

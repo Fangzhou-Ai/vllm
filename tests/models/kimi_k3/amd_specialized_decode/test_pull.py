@@ -61,6 +61,7 @@ def test_k2_pull_binds_exactly_one_row(monkeypatch):
         words=torch.zeros(17, dtype=torch.int32),
         workspace=torch.empty(98560, dtype=torch.uint8),
         publish=Mock(return_value=0),
+        fused=False,
     )
     group = SimpleNamespace(world_size=8, rank_in_group=4)
     scores = torch.empty(1, 1049600, dtype=torch.float32)
@@ -85,6 +86,34 @@ def test_k2_pull_binds_exactly_one_row(monkeypatch):
         state.workspace.data_ptr(),
         stream.cuda_stream,
     )
+    # An inline decision must leave the original tensors alive for the
+    # descriptor. If the join falls through, publish exactly once instead.
+    state.fused = True
+    state.workspace = torch.zeros(295168, dtype=torch.uint8)
+    for inline in (True, False):
+        state.publish.reset_mock()
+        with pull.capture(state, dest) as call:
+            call.defer = True
+            assert pull.try_publish(*args) and not call.published
+            assert call.pending is not None and call.pending[0] is scores
+            with pytest.raises(RuntimeError):
+                pull.try_publish(*args)
+        feed = {"pull_metadata": state.words}
+        stream.cuda_stream += 1
+        with pytest.raises(RuntimeError, match="changed before K2"):
+            call.finish(feed, inline)
+        stream.cuda_stream -= 1
+        call.finish(feed, inline)
+        assert call.pending is None and call.published != inline
+        if inline:
+            x, end, scratch, addr = feed["inline_pair4"]
+            assert x is scores and end is ends and scratch is state.workspace
+            assert addr == state.local and not state.publish.called
+        else:
+            assert "inline_pair4" not in feed and state.publish.call_count == 1
+        with pytest.raises(RuntimeError, match="changed before K2"):
+            call.finish(feed, inline)
+
     state.publish.return_value = 1
     with pytest.raises(RuntimeError, match="HIP error"), pull.capture(state, dest):
         pull.try_publish(*args)

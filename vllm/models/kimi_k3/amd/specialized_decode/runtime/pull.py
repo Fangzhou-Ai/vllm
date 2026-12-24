@@ -46,6 +46,7 @@ class PullRows:
         assert offset is not None and offset % 256 == 0
         assert offset + ROW_BYTES <= runner.peers.bytes.numel()
         self.rank = runner.rank
+        self.fused = fused
         self.local = runner.peers.local + offset
         device = runner.epoch.device
         self.words = torch.zeros(17, device=device, dtype=torch.int32)
@@ -81,6 +82,30 @@ class _Call:
     destination: int
     stream: int
     published: bool = False
+    defer: bool = False
+    pending: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def finish(self, dsa_in, inline: bool):
+        """Transfer both tensor owners to DsaEntry or publish before ordinary K2."""
+        if (
+            self.pending is None
+            or self.published
+            or dsa_in["pull_metadata"] is not self.state.words
+            or not torch.cuda.is_current_stream_capturing()
+            or torch.cuda.current_stream().cuda_stream != self.stream
+        ):
+            raise RuntimeError("Kimi inline row changed before K2")
+        logits, ends = self.pending
+        if inline:
+            dsa_in["inline_pair4"] = (
+                logits,
+                ends,
+                self.state.workspace,
+                self.state.local,
+            )
+        else:
+            _publish(self, logits, ends)
+        self.pending = None
 
 
 _active: ContextVar[_Call | None] = ContextVar("k31_dsa_pull", default=None)
@@ -123,10 +148,20 @@ def try_publish(group, logits, ends, selected, max_model_len) -> bool:
         return False
     if (
         call.published
+        or call.pending is not None
         or not torch.cuda.is_current_stream_capturing()
         or torch.cuda.current_stream().cuda_stream != call.stream
     ):
         raise RuntimeError("K2 pull requires a single producer on the capture stream")
+    if call.defer and state.fused:
+        call.pending = (logits, ends)
+    else:
+        _publish(call, logits, ends)
+    return True
+
+
+def _publish(call, logits, ends):
+    state = call.state
     status = state.publish(
         logits.data_ptr(),
         ends.data_ptr(),
@@ -138,7 +173,6 @@ def try_publish(group, logits, ends, selected, max_model_len) -> bool:
     if status:
         raise RuntimeError(f"TP8 K2 index publication failed with HIP error {status}")
     call.published = True
-    return True
 
 
 def supports(layer, runner):

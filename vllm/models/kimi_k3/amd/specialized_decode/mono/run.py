@@ -42,6 +42,7 @@ Row copies into LDS are written loads-first (``gemv.rows_to_lds_first``; ``xb``,
 thread's range test" form compiles to one memory round trip a chunk.
 """
 
+import hashlib
 from dataclasses import dataclass
 
 import flydsl.compiler as flyc
@@ -497,6 +498,8 @@ class RunBuild:
     join: int = 0
     # Store the adjacent DSpark snapshot in the first KDA prefix pass.
     snapshot: int = 0
+    # Full bitcode digest, set only for an admitted K2 pull join.
+    inline_top: str = ""
 
     def __post_init__(self):
         if self.tokens != 8 or self.qlen != 8 or self.state_len != 10:
@@ -1497,6 +1500,9 @@ def dsa_row(
     assert m1b_in["o"].dtype == torch.bfloat16 and blocks.size(1) >= key.nblocks
     dk = entry_key(key)
     wa = k2.m1b.host_args(1, **m1b_in)
+    dsa_in = dict(dsa_in)
+    inline = dsa_in.pop("inline_pair4", None)
+    assert bool(key.inline_top) == (inline is not None)
     fields = [wa[i] for i in (0, 3, 8, 9, 10, 15)] + k2.dsa_args(dk, m1b_in, dsa_in)
     assert len(fields) == len(_DSA_SLOTS)
     v = {k: 0 for k in ROW_FIELDS}
@@ -1527,7 +1533,20 @@ def dsa_row(
         skip_k1=1,
     )
     v.update(zip(_DSA_SLOTS, fields))
-    return [v[name] for name in ROW_FIELDS] + [0] * (ROW_WORDS - len(ROW_FIELDS))
+    row = [v[name] for name in ROW_FIELDS] + [0] * (ROW_WORDS - len(ROW_FIELDS))
+    if inline is not None:
+        scores, ends, scratch, local = inline
+        device = dsa_in["q"].device
+        assert key.join == 2 and device.type == "cuda"
+        assert scores.device == ends.device == scratch.device == device
+        assert scores.shape in ((1, 1048576), (1, 1049600))
+        assert scores.dtype == torch.float32 and scores.is_contiguous()
+        assert scores.data_ptr() % 16 == 0 and local and local % 4 == 0
+        assert ends.dtype == torch.int32 and ends.shape == (1,)
+        assert scratch.nbytes == 295168 and scratch.data_ptr() % 256 == 0
+        assert scratch.dtype == torch.uint8 and scratch.is_contiguous()
+        row[-4:] = [scores.data_ptr(), ends.data_ptr(), scratch.data_ptr(), local]
+    return row
 
 
 def exit_build(key):
@@ -1660,6 +1679,21 @@ def dsa_entry(env, key):
     def n(i):
         return ent32(env, _AT[_DSA_SLOTS[i]] // 8)
 
+    if const_expr(bool(key.inline_top)):
+        # All DSA consumers receive the same next generation before
+        # publication races ahead. Reuse the DSA arena only after the CTA
+        # has finished reading its own candidates and output indices.
+        sel_tag = fx.Int32(
+            env["select"](
+                ent64(env, ROW_WORDS - 4),
+                ent64(env, ROW_WORDS - 3),
+                ent64(env, ROW_WORDS - 2),
+                ent64(env, ROW_WORDS - 1),
+                p(8),
+                fx.Int32(fx.ptrtoint(env["dlds"])),
+            )
+        )
+        gpu.barrier()
     if bid >= cta0:
         dargs = {
             "q": p(6),
@@ -1679,6 +1713,8 @@ def dsa_entry(env, key):
             "bsr": n(14),
             "bsm": p(15),
         }
+        if const_expr(bool(key.inline_top)):
+            dargs["inline_tag"] = uniform(sel_tag)
         k2.dsa_stage(
             {"put": mb.put, "ardy": ardy}, attn, bid - cta0, tid, env["dlds"], dargs
         )
@@ -1717,6 +1753,31 @@ def dsa_entry(env, key):
 _BUILDS: dict = {}
 
 
+def inline_digest() -> str:
+    """Include the exact device code, outside mono's source tree, in the JIT key."""
+    from vllm.models.kimi_k3.amd.compact_topk.build import inline_path
+
+    bitcode = inline_path().read_bytes()
+    if not bitcode.startswith(b"BC\xc0\xde"):
+        raise ValueError("Kimi inline Pair4 expects LLVM bitcode")
+    return hashlib.sha256(bitcode).hexdigest()
+
+
+def _selector(digest):
+    from flydsl.compiler.extern_link import BoundExternFunction
+
+    from vllm.models.kimi_k3.amd.compact_topk.build import inline_path
+
+    if inline_digest() != digest:
+        raise ValueError("Kimi inline Pair4 bitcode changed during compilation")
+    return BoundExternFunction(
+        "k31_inline_pair4",
+        ["uint64"] * 5 + ["uint32"],
+        "uint32",
+        bitcode_path=str(inline_path()),
+    )
+
+
 def build(key: RunBuild):
     if key in _BUILDS:
         return _BUILDS[key]
@@ -1734,6 +1795,11 @@ def build(key: RunBuild):
         assert key.reorder and key.nblocks <= 8 and not key.dbg
         assert len(dsa_pre.EXIT_FIELDS) <= ROW_WORDS
         assert dsa_pre.uk_tpad(s) <= 16 and kda.vals_all(s, ns, s * COLS * 4)
+    select = None
+    if key.inline_top:
+        assert key.join == 2 and (BLOCKS, THREADS) == (256, 512)
+        assert len(ROW_FIELDS) + 4 <= ROW_WORDS
+        select = _selector(key.inline_top)
     if key.join:
         assert key.join in (1, 2) and s == L == 8
         assert key.handoff and key.dma_in and key.tab and key.omap
@@ -1910,6 +1976,9 @@ def build(key: RunBuild):
         assert DMA_BYTES == WAVES * 2 * 4 * 64 * 16
     total_lds = lds_bytes(Smem) + lds_bytes(RedLds) + lds_bytes(MainLds)
     assert total_lds <= LDS_BYTES, total_lds
+    if key.inline_top:
+        # Keep room for the inlined AITER helper's static LDS.
+        assert lds_bytes(MainLds) >= 108544 and total_lds + 4096 <= LDS_BYTES
 
     keyed = key_tuple(key, kda._SOURCES)
     name = (
@@ -1919,6 +1988,7 @@ def build(key: RunBuild):
         + (f"_kf{key.kfast}" if key.kfast else "")
         + ("_dma" if key.dma_in else "")
         + ("_reorder1" if key.reorder else "")
+        + (f"_sel{key.inline_top[:10]}" if key.inline_top else "")
         + ("_gh1" if key.group_heads else "")
         + ("_xpre1" if key.exit_pre else "")
         + (f"_join{key.join}" if key.join else "")
@@ -2373,6 +2443,8 @@ def build(key: RunBuild):
             env["dlds"] = main.dsa.peek().raw.ptr
             env["mlat"] = main.m1b.peek().lat.ptr
             env["mcw"] = main.m1b.peek().cw.ptr
+            if const_expr(bool(key.inline_top)):
+                env["select"] = select
             dsa_entry(env, key)
         li = fx.Int32(0)
         while li < nlayers:

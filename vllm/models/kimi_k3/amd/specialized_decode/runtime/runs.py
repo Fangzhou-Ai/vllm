@@ -66,6 +66,7 @@ _NOT_OVERRIDABLE = frozenset(
         "join",
         "snapshot",
         "exit_pre",
+        "inline_top",
     )
 )
 
@@ -886,8 +887,22 @@ def configure_joins(runner, by, cpu, aux=()):
         return
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
 
+    digest = ""
+    if (
+        os.getenv("K31_INLINE_PAIR4") == "1"
+        and runner.pull is not None
+        and runner.pull.fused
+    ):
+        try:
+            digest = run.inline_digest()
+        except (OSError, ValueError) as exc:
+            logger.warning("Inline Pair4 bitcode unavailable (%s)", exc)
+    if not tp_agree(bool(digest), cpu):
+        digest = ""
+
     compiled = {}
     linked: list[int] = []
+    inline: list[int] = []
     # _link_handoffs excluded unsupported shapes and stubs and obtained
     # rank agreement on every next_run, including snapshot boundaries.
     for i in sorted(by):
@@ -902,16 +917,29 @@ def configure_joins(runner, by, cpu, aux=()):
             continue
         if dsa.next_snapshot:
             key = replace(key, snapshot=1)
-        if key not in compiled:
-            try:
-                compile_run(run, key)
-                compiled[key] = True
-            except Exception as err:
-                logger.warning("Kimi joined DSA build failed at layer %d (%s)", i, err)
-                compiled[key] = False
-        if tp_agree(compiled[key], cpu):
-            head.join_key = key
-            linked.append(i)
+        # Compile before capture. Any failed rank keeps this edge on
+        # the ordinary publisher and attempts the original joined build.
+        candidates = [key]
+        if digest and tp_agree(key.join == 2 and bool(dsa.score_ctas), cpu):
+            candidates.insert(0, replace(key, inline_top=digest))
+        for candidate in candidates:
+            if candidate not in compiled:
+                try:
+                    compile_run(run, candidate)
+                    compiled[candidate] = True
+                except Exception as err:
+                    logger.warning(
+                        "Kimi joined DSA build failed at layer %d (%s)", i, err
+                    )
+                    compiled[candidate] = False
+            if tp_agree(compiled[candidate], cpu):
+                head.join_key = candidate
+                linked.append(i)
+                if candidate.inline_top:
+                    inline.append(i)
+                break
+    if digest:
+        logger.info("K31_INLINE_PAIR4 compiled DSA layers %s", inline)
     logger.info(
         "K31_JOIN compiled DSA layers %s (pull=%s)", linked, runner.pull is not None
     )
