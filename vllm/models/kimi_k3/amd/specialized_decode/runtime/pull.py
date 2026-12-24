@@ -23,12 +23,24 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_agree
 
 logger = init_logger(__name__)
 ROW_BYTES = 2 * 2048 * 4
+_FUSED_BYTES = selector._WORKSPACE_BYTES + 2 * 12288 * 8
+
+
+def _fused_available() -> bool:
+    """Require the extended workspace ABI before agreeing on fused launches."""
+    lib = selector._library()
+    size = getattr(lib, "k31_pair4_fused_workspace_size", None)
+    if size is None or not hasattr(lib, "k31_pair4_fused_publish"):
+        return False
+    size.argtypes = []
+    size.restype = ctypes.c_size_t
+    return size() == _FUSED_BYTES
 
 
 class PullRows:
     """No private IPC mapping. The runner zeroes, exchanges and closes peers."""
 
-    def __init__(self, runner, *, pair4: bool = False):
+    def __init__(self, runner, *, pair4: bool = False, fused: bool = False):
         assert runner.world == 8 and runner.dcp == 1
         offset = runner.pull_offset
         assert offset is not None and offset % 256 == 0
@@ -42,14 +54,22 @@ class PullRows:
         lib = selector._library()
         if lib is None:
             raise RuntimeError("Missing compact_topk library")
-        self.publish = lib.k31_pair4_publish if pair4 else lib.k31_mid16h8_publish
+        if fused:
+            if not pair4 or not _fused_available():
+                raise RuntimeError("Incompatible fused Pair4 selector")
+            self.publish = lib.k31_pair4_fused_publish
+        else:
+            self.publish = lib.k31_pair4_publish if pair4 else lib.k31_mid16h8_publish
         self.publish.argtypes = [ctypes.c_void_p] * 6
         self.publish.restype = ctypes.c_int
         # Pair4 consumes the counters and pilot slots on its first launch.
-        # Each subsequent publisher resets them before the next serialized use.
+        # The fused kernel clears the opposite bank on each serialized call.
+        # Never restart words[16] independently of its zeroed workspace.
         allocate = torch.zeros if pair4 else torch.empty
         self.workspace = allocate(
-            selector._WORKSPACE_BYTES, device=device, dtype=torch.uint8
+            _FUSED_BYTES if fused else selector._WORKSPACE_BYTES,
+            device=device,
+            dtype=torch.uint8,
         )
         if self.local % 4 or self.workspace.data_ptr() % 256:
             raise RuntimeError("Misaligned peer or selector buffer")
@@ -183,6 +203,10 @@ def configure(runner, layers, group):
         and hasattr(selector._library(), "k31_pair4_publish"),
         group,
     )
+    # Only enter the second vote after unanimous Pair4 admission.
+    fused = pair4 and tp_agree(
+        os.getenv("K31_PAIR4_FUSED") == "1" and _fused_available(), group
+    )
     rows = None
     try:
         by = [layers[i] for i in runner.dsa_layers]
@@ -202,7 +226,7 @@ def configure(runner, layers, group):
                 keys.add(replace(k, dsa_pull=True))
                 if x.next_run is not None:
                     keys.add(replace(k, dsa_pull=True, reduce=False))
-            candidate = PullRows(runner, pair4=pair4)
+            candidate = PullRows(runner, pair4=pair4, fused=fused)
             for key in keys:
                 compile_build(key)
             torch.accelerator.synchronize()
@@ -213,7 +237,7 @@ def configure(runner, layers, group):
         runner.pull = rows
         logger.info(
             "TP8 K2 index pull prepared for seven draft tokens with %s",
-            "pair4" if pair4 else "mid16h8",
+            "pair4-fused" if fused else "pair4" if pair4 else "mid16h8",
         )
     else:
         logger.warning("K2 index pull unavailable on one or more ranks")

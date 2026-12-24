@@ -69,7 +69,8 @@ def test_compact_topk_replay(pitch):
 
 
 @pytest.mark.parametrize("pitch", [1048576, 1049600])
-def test_pair4_publication_replay(pitch):
+@pytest.mark.parametrize("fused", [False, True])
+def test_pair4_publication_replay(pitch, fused):
     """Check the first use, short rows, tie boundaries and reusable pilot slots."""
     import ctypes
 
@@ -82,7 +83,13 @@ def test_pair4_publication_replay(pitch):
     if lib is None:
         pytest.skip("Run amd/compact_topk/build.py to test this optional kernel")
     assert lib is not None
+    size = compact_topk._WORKSPACE_BYTES
     publish = lib.k31_pair4_publish
+    if fused:
+        publish = lib.k31_pair4_fused_publish
+        lib.k31_pair4_fused_workspace_size.restype = ctypes.c_size_t
+        size = lib.k31_pair4_fused_workspace_size()
+        assert size == compact_topk._WORKSPACE_BYTES + 2 * 12288 * 8
     publish.argtypes = [ctypes.c_void_p] * 6
     publish.restype = ctypes.c_int
 
@@ -92,9 +99,7 @@ def test_pair4_publication_replay(pitch):
         ends = torch.zeros(1, dtype=torch.int32, device=device)
         rows = torch.zeros(2, 2048, dtype=torch.int32, device=device)
         seq = torch.full((1,), 2045, dtype=torch.int32, device=device)
-        scratch = torch.zeros(
-            compact_topk._WORKSPACE_BYTES, dtype=torch.uint8, device=device
-        )
+        scratch = torch.zeros(size, dtype=torch.uint8, device=device)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
             status = publish(
@@ -117,20 +122,32 @@ def test_pair4_publication_replay(pitch):
             (8192, 1),
             (8192, 128),
             (8192, 129),
+            (16384, 8193),
+            (16384, 12288),
+            (16384, 12289),
             (524288, 0),
+            (524289, 0),
             (1048576, 0),
             (471509, 0),
         )
         for step, (n, tied) in enumerate(cases):
             scores.normal_(generator=gen)
-            if tied:
-                # Exactly 8192 scores means the pilot sees every value.
+            if n == 16384:
+                # Restore an oversized list, then exceed its capacity.
+                scores.zero_()
+                scores[0, :tied] = 5
+                scores[0, :2047] = 15
+            elif tied:
                 # The pivot contains 'tied' copies of the same full key.
                 scores.zero_()
                 scores[0, :2047] = 3
                 scores[0, 2047 : 2047 + tied] = 2
             elif n == 524288:
-                scores[0, 504:n:1024] = 100  # undershoot
+                scores[0, 508:n:1024] = 100  # both pilots undershoot
+            elif n == 524289:
+                # The half pilot samples rank 37 and must rescan. The
+                # 8192-score pilot uses rank 70 and admits the background.
+                scores[0, 508 : 48 * 1024 : 1024] = 100
             elif n == 1048576:
                 scores.zero_()  # overflow
             scores[0, n:].fill_(float("inf"))
@@ -151,4 +168,11 @@ def test_pair4_publication_replay(pitch):
             values = scores[0, ids].sort(descending=True).values
             assert torch.equal(values, scores[0, :n].topk(k).values)
             assert not scratch[8:16].any().item()
-            assert not scratch[128:192].any().item()
+            if fused:
+                bank = tag & 1
+                assert not scratch[20:28].any().item()  # arrivals
+                assert not scratch[128 + bank * 64 : 192 + bank * 64].any().item()
+                start = compact_topk._WORKSPACE_BYTES + bank * 12288 * 8
+                assert not scratch[start : start + 12288 * 8].any().item()
+            else:
+                assert not scratch[128:192].any().item()

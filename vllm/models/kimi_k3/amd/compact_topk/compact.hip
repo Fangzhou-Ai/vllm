@@ -19,10 +19,19 @@ struct alignas(256) Workspace {
   unsigned overflow;
   // Pair4 uses the existing header padding. Keep records at byte 256.
   unsigned upper;
-  alignas(128) uint64_t ready[kPilotSlots];
+  unsigned progress[2];
+  alignas(128) uint64_t ready[2 * kPilotSlots];
   alignas(256) uint64_t records[kCapacity];
 };
 static_assert(sizeof(Workspace) == 98560);
+
+// Fused producers only write the active inbox. The original records
+// remain private scratch for the final CTA's exact fallback.
+struct FusedWorkspace {
+  Workspace core;
+  uint64_t inbox[2][kCapacity];
+};
+static_assert(sizeof(FusedWorkspace) == 295168);
 
 // Fold the sampled scores into descending bins. Saturate extreme
 // exponents while preserving a conservative lower bound for every bin.
@@ -241,23 +250,28 @@ struct Bounds {
   unsigned lo, hi;
 };
 
-// The low rank matches pilot() and controls admission. The high rank
-// estimates a useful scale for the second histogram, never membership.
+// The low rank controls admission. The high rank only sets the scale of
+// the second histogram. Both pilot widths use the same exact publisher.
+template <bool Half>
 __device__ __forceinline__ void pair_bounds(const float* x, unsigned n,
                                             unsigned* hist, Bounds* bounds) {
   const unsigned t = threadIdx.x, lane = t & 63, wave = t >> 6;
-  const float expected = float(kTop * kSample) / n;
-  const unsigned rlo = min(unsigned(kSample),
-                           unsigned(expected + 6.5f * sqrtf(expected) + 2.f));
+  constexpr unsigned samples = Half ? kSample / 2 : kSample;
+  constexpr unsigned vectors = Half ? 2 : 4;
+  constexpr float margin = Half ? 4.75f : 6.5f;
+  const float expected = float(kTop * samples) / n;
+  const unsigned rlo = min(samples, unsigned(expected + margin * sqrtf(expected) + 2.f));
   const unsigned rhi = max(1u, unsigned(expected * 0.5f));
   const unsigned n4 = n / 4;
   auto sample = [&](unsigned run) {
     const unsigned start = run * n4 / 512;
     const unsigned end = (run + 1) * n4 / 512;
-    const unsigned col = start + (end - start - 3) / 2 + t % 4;
+    const unsigned col = start + (end - start - vectors + 1) / 2 + t % vectors;
     return reinterpret_cast<const vfloat4*>(x)[col];
   };
-  const auto a = sample(t / 4), b = sample(256 + t / 4);
+  const auto a = sample(t / vectors);
+  vfloat4 b;
+  if constexpr (!Half) b = sample(256 + t / vectors);
   __shared__ unsigned sums[16];
 #pragma unroll
   for (int i = 0; i < 8; ++i) hist[t + i * 1024] = 0;
@@ -265,7 +279,7 @@ __device__ __forceinline__ void pair_bounds(const float* x, unsigned n,
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     atomicAdd(hist + bin_for(a[i]), 1u);
-    atomicAdd(hist + bin_for(b[i]), 1u);
+    if constexpr (!Half) atomicAdd(hist + bin_for(b[i]), 1u);
   }
   __syncthreads();
   unsigned local[8], total = 0;
@@ -294,6 +308,55 @@ __device__ __forceinline__ void pair_bounds(const float* x, unsigned n,
   }
 }
 
+template <bool Half>
+__device__ __forceinline__ unsigned compact_tile(const float* x, unsigned n,
+                                                 uint64_t* pilot,
+                                                 uint64_t* records,
+                                                 Bounds& bounds) {
+  const unsigned t = threadIdx.x, block = blockIdx.x;
+  __shared__ unsigned used;
+  const auto data = reinterpret_cast<const vfloat4*>(x)[block * 1024 + t];
+  if (t == 0) {
+    used = 0;
+    uint64_t pair = 0;
+    if (block >= kPilotSlots) {
+      // A relaxed atomic is enough because it carries both bounds. A CTA
+      // that times out can compute the same pair without waiting on peers.
+      for (int i = 0; i < 128 && !pair; ++i) {
+        pair = __scoped_atomic_load_n(pilot + block % kPilotSlots,
+                                      __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+        if (!pair) __builtin_amdgcn_s_sleep(1);
+      }
+    }
+    bounds.lo = unsigned(pair);
+    bounds.hi = unsigned(pair >> 32);
+  }
+  __syncthreads();
+  if (!bounds.lo) {
+    // All lanes take this branch together. The first barrier in pair_bounds
+    // precedes any update of bounds, the last one here releases the histogram.
+    pair_bounds<Half>(x, n, reinterpret_cast<unsigned*>(records), &bounds);
+    __syncthreads();
+    if (!t && block < kPilotSlots) {
+      const uint64_t pair = uint64_t(bounds.lo) | (uint64_t(bounds.hi) << 32);
+      __scoped_atomic_store_n(pilot + block, pair, __ATOMIC_RELAXED,
+                              __MEMORY_SCOPE_DEVICE);
+    }
+  }
+  const float cutoff = key_to_fp32<false>(bounds.lo);
+#pragma unroll
+  for (unsigned i = 0; i < 4; ++i) {
+    const unsigned pos = block * kTile + t * 4 + i;
+    const float v = data[i];
+    if (pos < n && !(v < cutoff)) {
+      const unsigned slot = atomicAdd(&used, 1u);
+      records[slot] = (uint64_t(__float_as_uint(v)) << 32) | pos;
+    }
+  }
+  __syncthreads();
+  return used;
+}
+
 __global__ __launch_bounds__(1024, 1)
 void pair4_compact(const float* x, const int* ends, Workspace* ws) {
   const unsigned n = min(kWidth, max(0, *ends));
@@ -308,51 +371,12 @@ void pair4_compact(const float* x, const int* ends, Workspace* ws) {
   if (block * kTile >= n) return;
   __shared__ __align__(16) uint64_t records[kTile];
   __shared__ Bounds bounds;
-  __shared__ unsigned used, base;
-  const auto data = reinterpret_cast<const vfloat4*>(x)[block * 1024 + t];
-  if (t == 0) {
-    used = 0;
-    uint64_t pair = 0;
-    if (block >= kPilotSlots) {
-      // A relaxed atomic is enough because it carries both bounds. A CTA
-      // that times out can compute the same pair without waiting on peers.
-      for (int i = 0; i < 128 && !pair; ++i) {
-        pair = __scoped_atomic_load_n(ws->ready + block % kPilotSlots,
-                                      __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-        if (!pair) __builtin_amdgcn_s_sleep(1);
-      }
-    }
-    bounds.lo = unsigned(pair);
-    bounds.hi = unsigned(pair >> 32);
+  __shared__ unsigned base;
+  const unsigned count = compact_tile<false>(x, n, ws->ready, records, bounds);
+  if (!block && !t) {
+    ws->threshold = bounds.lo;
+    ws->upper = bounds.hi;
   }
-  __syncthreads();
-  if (!bounds.lo) {
-    // All lanes take this branch together. The first barrier in pair_bounds
-    // precedes any update of bounds, the last one here releases the histogram.
-    pair_bounds(x, n, reinterpret_cast<unsigned*>(records), &bounds);
-    __syncthreads();
-    if (!t && block < kPilotSlots) {
-      const uint64_t pair = uint64_t(bounds.lo) | (uint64_t(bounds.hi) << 32);
-      __scoped_atomic_store_n(ws->ready + block, pair, __ATOMIC_RELAXED,
-                              __MEMORY_SCOPE_DEVICE);
-      if (!block) {
-        ws->threshold = bounds.lo;
-        ws->upper = bounds.hi;
-      }
-    }
-  }
-  const float cutoff = key_to_fp32<false>(bounds.lo);
-#pragma unroll
-  for (unsigned i = 0; i < 4; ++i) {
-    const unsigned pos = block * kTile + t * 4 + i;
-    const float v = data[i];
-    if (pos < n && !(v < cutoff)) {
-      const unsigned slot = atomicAdd(&used, 1u);
-      records[slot] = (uint64_t(__float_as_uint(v)) << 32) | pos;
-    }
-  }
-  __syncthreads();
-  const unsigned count = used;
   if (!count) return;
   if (!t) {
     base = atomicAdd(&ws->count, count);
@@ -364,15 +388,22 @@ void pair4_compact(const float* x, const int* ends, Workspace* ws) {
   }
 }
 
+constexpr uint64_t kReady = 0x80000000ull;
+
+__device__ __forceinline__ uint64_t read_candidate(const uint64_t* ptr) {
+  return __scoped_atomic_load_n(ptr, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+}
+
 // Count coarse bins, rank only the bin containing the last winner with
 // full 32-bit keys. False always means every lane will run AITER's selector.
-__device__ __forceinline__ bool refine_pair(unsigned* hist, const Workspace* ws,
-                                            int* out) {
+template <bool Fused>
+__device__ __forceinline__ bool refine_pair(unsigned* hist, const uint64_t* records,
+                                            int* out, unsigned n, unsigned lo,
+                                            unsigned hi) {
   constexpr unsigned iters = 8;
   const unsigned t = threadIdx.x, lane = t & 63, wave = t >> 6;
-  const unsigned n = ws->count, lo = ws->threshold, hi = ws->upper;
   // Only a short row has upper == 0. The lowest valid bound is 0x007fffff.
-  if (ws->overflow || n < kTop || n > iters * 1024 || hi < lo || !hi) return false;
+  if (n < kTop || n > iters * 1024 || hi < lo || !hi) return false;
   const int shift = max(0, 32 - __clz(max(1u, hi - lo)) - 12);
   __shared__ unsigned sums[16], pivot, pop, base, bad;
   uint64_t rec[iters];
@@ -381,7 +412,11 @@ __device__ __forceinline__ bool refine_pair(unsigned* hist, const Workspace* ws,
 #pragma unroll
   for (unsigned i = 0; i < iters; ++i) {
     const unsigned idx = t + 1024 * i;
-    rec[i] = idx < n ? ws->records[idx] : 0;
+    if constexpr (Fused) {
+      rec[i] = idx < n ? read_candidate(records + idx) : 0;
+    } else {
+      rec[i] = idx < n ? records[idx] : 0;
+    }
   }
 #pragma unroll
   for (int i = 0; i < 4; ++i) hist[t + i * 1024] = 0;
@@ -390,6 +425,17 @@ __device__ __forceinline__ bool refine_pair(unsigned* hist, const Workspace* ws,
 #pragma unroll
   for (unsigned i = 0; i < iters; ++i) {
     if (t + 1024 * i < n) {
+      if constexpr (Fused) {
+        // Reservation does not imply that all stores have finished. A
+        // missing word can only divert the whole CTA to exact selection.
+        uint64_t packed = rec[i];
+        if (!packed) {
+          for (int q = 0; q < 64 && !packed; ++q)
+            packed = read_candidate(records + t + 1024 * i);
+          if (!packed) atomicOr(&bad, 2u);
+        }
+        rec[i] = packed & ~kReady;
+      }
       const unsigned key = sortable_key_bits<false>(unsigned(rec[i] >> 32));
       // Negative NaNs can pad an undersampled row. Let AITER check it.
       if (key < 0x01000000u) atomicOr(&bad, 1u);
@@ -456,14 +502,28 @@ __device__ __forceinline__ bool refine_pair(unsigned* hist, const Workspace* ws,
   return true;
 }
 
+__device__ __forceinline__ void publish_pair(unsigned* rows, unsigned tag,
+                                             const int* indices) {
+  const unsigned t = threadIdx.x;
+  unsigned* dst = rows + (tag & 1u) * kTop;
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int col = t + 1024 * i;
+    const unsigned word = (tag << 21) | (unsigned(indices[col]) & 0x1fffffu);
+    __scoped_atomic_store_n(dst + col, word, __ATOMIC_RELAXED,
+                            __MEMORY_SCOPE_SYSTEM);
+  }
+}
+
 __global__ __launch_bounds__(1024, 1)
 void pair4_publish(const float* x, const int* ends, Workspace* ws,
                    unsigned* rows, unsigned* seq) {
   const unsigned t = threadIdx.x;
   __shared__ __align__(16) int indices[kTop];
-  extern __shared__ uint32_t s_dyn[];
+  extern __shared__ __align__(16) uint32_t s_dyn[];
   const unsigned previous = *seq;
-  if (!refine_pair(s_dyn, ws, indices)) {
+  if (ws->overflow || !refine_pair<false>(s_dyn, ws->records, indices, ws->count,
+                                          ws->threshold, ws->upper)) {
     __syncthreads();
     const RowExtents<true> ext{nullptr, ends};
     k31_select_lds<true, false, false, false>(
@@ -480,15 +540,101 @@ void pair4_publish(const float* x, const int* ends, Workspace* ws,
     *seq = tag;
   }
   if (t < kPilotSlots) ws->ready[t] = 0;
-  unsigned* dst = rows + (tag & 1u) * kTop;
-#pragma unroll
-  for (int i = 0; i < 2; ++i) {
-    const int col = t + 1024 * i;
-    const unsigned word = (tag << 21) | (unsigned(indices[col]) & 0x1fffffu);
-    __scoped_atomic_store_n(dst + col, word, __ATOMIC_RELAXED,
-                            __MEMORY_SCOPE_SYSTEM);
-  }
+  publish_pair(rows, tag, indices);
 }
+
+// A tie or a saturated pivot may still leave a complete compacted list.
+// Restore it for AITER. Missing candidates or counts outside the supported
+// range leave count zero and force a full, independent scan of x.
+__device__ __forceinline__ void restore_candidates(const uint64_t* inbox,
+                                                    unsigned n, Workspace* ws) {
+  if (n < kTop || n > kCapacity) return;
+  __shared__ unsigned missing;
+  if (!threadIdx.x) missing = 0;
+  __syncthreads();
+  for (unsigned i = threadIdx.x; i < n; i += 1024) {
+    const uint64_t word = read_candidate(inbox + i);
+    if (!word) atomicOr(&missing, 1u);
+    ws->records[i] = word & ~kReady;
+  }
+  __syncthreads();
+  if (!threadIdx.x && !missing) ws->count = n;
+}
+
+__global__ __launch_bounds__(1024, 1)
+void pair4_fused(const float* x, const int* ends, FusedWorkspace* scratch,
+                 unsigned* rows, unsigned* seq) {
+  const unsigned n = min(kWidth, max(0, *ends));
+  const unsigned t = threadIdx.x, block = blockIdx.x;
+  const unsigned active = n < kSample ? 1u : (n + kTile - 1) / kTile;
+  if (block >= active) return;
+  extern __shared__ __align__(16) uint32_t s_dyn[];
+  __shared__ unsigned epoch, base, arrival;
+  __shared__ Bounds bounds;
+  __shared__ __align__(16) int indices[kTop];
+  if (!t)
+    epoch = __scoped_atomic_load_n(seq, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+  __syncthreads();
+
+  Workspace* ws = &scratch->core;
+  const unsigned bank = epoch & 1u;
+  uint64_t* inbox = scratch->inbox[bank];
+  unsigned* progress = ws->progress + bank;
+  // Even the tag wrap switches banks. Clear the opposite one during this
+  // call. The stream boundary orders this clear before its next use.
+  if (!block && t < kPilotSlots) ws->ready[(1u - bank) * kPilotSlots + t] = 0;
+  const unsigned stripe = active >= 20 ? block - kPilotSlots : block;
+  if (stripe < kCapacity / 1024) {
+    for (unsigned i = stripe * 1024 + t; i < kCapacity; i += active * 1024)
+      scratch->inbox[1u - bank][i] = 0;
+  }
+
+  unsigned total = 0;
+  if (n >= kSample) {
+    auto* records = reinterpret_cast<uint64_t*>(s_dyn);
+    const unsigned count =
+        compact_tile<true>(x, n, ws->ready + bank * kPilotSlots, records, bounds);
+    // All active CTAs reserve once, including empty tiles. The low nine
+    // bits hold up to 256 arrivals. The upper bits count up to 2^20 scores.
+    // This counter elects the final CTA. Each candidate has its own atomic
+    // readiness bit and needs no cross-CTA release or cache flush here.
+    if (!t) {
+      const unsigned prior = __scoped_atomic_fetch_add(
+          progress, (count << 9) | 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+      base = prior >> 9;
+      arrival = (prior & 511u) + 1;
+    }
+    __syncthreads();
+    total = base + count;
+    if (total <= kCapacity) {
+      for (unsigned i = t; i < count; i += 1024)
+        __scoped_atomic_store_n(inbox + base + i, records[i] | kReady,
+                                __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+    }
+    if (arrival != active) return;
+    __syncthreads();
+  }
+
+  if (n < kSample || !refine_pair<true>(s_dyn, inbox, indices, total,
+                                        bounds.lo, bounds.hi)) {
+    __syncthreads();
+    restore_candidates(inbox, total, ws);
+    __syncthreads();
+    const RowExtents<true> ext{nullptr, ends};
+    k31_select_lds<true, false, false, false>(
+        x, kWidth, ext, ws->records, &ws->count, &ws->overflow, kCapacity, kTop,
+        TopkOut<false>{indices}, RADIX_PASSES, false, 2, &ws->threshold);
+  }
+  __syncthreads();
+  const unsigned tag = epoch == kLastTag ? 1u : epoch + 1;
+  if (!t) {
+    ws->count = 0;
+    __scoped_atomic_store_n(progress, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+    __scoped_atomic_store_n(seq, tag, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+  }
+  publish_pair(rows, tag, indices);
+}
+
 }  // namespace
 
 extern "C" int k31_pair4_publish(const float* in, const int* ends,
@@ -499,5 +645,17 @@ extern "C" int k31_pair4_publish(const float* in, const int* ends,
   if (status != hipSuccess) return static_cast<int>(status);
   constexpr size_t dyn = kCapacity * 8 + 2 * WIDE_WORDS * 4;
   pair4_publish<<<1, 1024, dyn, stream>>>(in, ends, ws, rows, seq);
+  return static_cast<int>(hipPeekAtLastError());
+}
+
+extern "C" size_t k31_pair4_fused_workspace_size() {
+  return sizeof(FusedWorkspace);
+}
+
+extern "C" int k31_pair4_fused_publish(const float* in, const int* ends,
+                                        unsigned* rows, unsigned* seq,
+                                        FusedWorkspace* ws, hipStream_t stream) {
+  constexpr size_t dyn = kCapacity * 8 + 2 * WIDE_WORDS * 4;
+  pair4_fused<<<kWidth / kTile, 1024, dyn, stream>>>(in, ends, ws, rows, seq);
   return static_cast<int>(hipPeekAtLastError());
 }

@@ -52,6 +52,17 @@ def _generate(src: Path, tmp: Path) -> None:
             body = header[start:].replace(
                 sig, "__device__ __forceinline__ void\nk31_select_lds("
             )
+            # A one-row publisher can now run in any physical block. Its
+            # dynamic LDS also holds 64-bit records and 128-bit stores.
+            if body.count("blockIdx.x") != 1:
+                raise RuntimeError("Unsupported AITER phase C row index")
+            body = body.replace("blockIdx.x", "0")
+            dynamic = "extern __shared__ uint32_t s_dyn[];"
+            aligned = "extern __shared__ __align__(16) uint32_t s_dyn[];"
+            if body.count(dynamic) != 1:
+                raise RuntimeError("Unsupported AITER phase C shared memory")
+            header = header.replace(dynamic, aligned)
+            body = body.replace(dynamic, aligned)
             header += "\n" + body
         (sampled / path.name).write_text(header)
 

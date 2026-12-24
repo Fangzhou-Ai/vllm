@@ -1047,7 +1047,8 @@ def _dsa_pull_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
     runner = MonoRunner(device)
     tp = get_tp_group()
     pair4 = os.getenv("K31_PAIR4") == "1"
-    state = pull.PullRows(runner, pair4=pair4)
+    one_launch = pair4 and os.getenv("K31_PAIR4_FUSED") == "1"
+    state = pull.PullRows(runner, pair4=pair4, fused=one_launch)
     if pair4:
         assert not state.workspace.any().item()
     assert runner.pull_offset is not None

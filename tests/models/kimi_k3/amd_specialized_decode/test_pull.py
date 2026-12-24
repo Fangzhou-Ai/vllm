@@ -89,3 +89,18 @@ def test_k2_pull_binds_exactly_one_row(monkeypatch):
     with pytest.raises(RuntimeError, match="HIP error"), pull.capture(state, dest):
         pull.try_publish(*args)
     assert not pull.try_publish(*args)
+
+
+def test_fused_pair4_abi(monkeypatch):
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import pull
+
+    lib = SimpleNamespace()
+    monkeypatch.setattr(pull.selector, "_library", lambda: lib)
+    assert not pull._fused_available()
+    size = Mock(return_value=295168)
+    lib.k31_pair4_fused_workspace_size = size
+    assert not pull._fused_available()
+    lib.k31_pair4_fused_publish = Mock()
+    assert pull._fused_available()
+    size.return_value = 98560
+    assert not pull._fused_available()

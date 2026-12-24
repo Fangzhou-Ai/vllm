@@ -128,3 +128,31 @@ respectively after building the library.
 python -m pytest -q tests/models/kimi_k3/test_amd_compact_topk.py -k pair4
 K31_PAIR4=1 python -m pytest -q tests/models/kimi_k3/amd_specialized_decode/test_dsa_numerics.py -k tp8_pull_replay
 ```
+
+### Optional single-launch Pair4
+
+With the K2 pull prerequisites and `K31_PAIR4=1`, set
+`K31_PAIR4_FUSED=1` on all ranks and rebuild the library before restarting
+the workers. Look for `with pair4-fused` in the K2 pull setup message.
+If any rank lacks the switch, symbol or required workspace ABI, the group
+keeps the two-launch Pair4 path. Set both Pair4 switches when running
+the TP8 replay test above.
+
+The pilot samples eight scores in each of the same 512 regions.
+For E = 2,048 × 4,096 / length, admission uses sample rank
+floor(E + 4.75 × sqrt(E) + 2). All valid scores are still scanned.
+Each active workgroup reserves once, including empty tiles. The last
+reservation elects a publisher. Each 64-bit candidate word contains its
+own ready bit, score and index. After bounded polling the publisher
+can restore up to 12,288 complete records to private scratch for exact
+selection, including oversized pivot bins. An incomplete list, an
+undershoot or an overflow triggers an independent full-row scan. No
+workgroup needs another workgroup to run for it to finish.
+
+The runner owns one zeroed 295,168-byte workspace. Two candidate banks
+alternate with the existing 1–2,046 generation, including at wrap. Every
+launch clears the opposite bank. Keep the workspace and generation
+together across all layers, warmup and serialized replays. Never reset
+one independently or use the same runner concurrently. K2 consumes the
+same tagged output. As with Pair4, verify tail latency and acceptance
+on the intended workload.
