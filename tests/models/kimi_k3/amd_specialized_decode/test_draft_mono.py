@@ -540,7 +540,10 @@ def _stack_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
     middle = replace(_key(s, pre=True), kv_fp8=True)
     last = _key(s)
     stack = DraftStack(
-        runner, middle, [dict(w, w_qkv=h["w_qkv"]) for w, h in zip(weights, head)]
+        runner,
+        middle,
+        [dict(w, w_qkv=h["w_qkv"]) for w, h in zip(weights, head)],
+        gather=True,
     )
     stack.compile()
     # Keep JIT time outside every inter-rank device wait.
@@ -604,9 +607,22 @@ def _stack_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
     # physical pages in place. 65 and 2051 put the seven fresh rows across
     # a page boundary. The last replay drops back from 33 splits to one.
     graph = torch.cuda.CUDAGraph()
+    lookup_graph = torch.cuda.CUDAGraph()
+    ids = torch.full((s,), 10, dtype=torch.int32, device=device)
+    table = _randn(pages, 11, embedding.size(1))
+    gathered = torch.empty_like(embedding)
+
+    def lookup():
+        runner.step_begin()
+        return stack.forward(gathered, first_norm, head, metadata, lookup=(table, ids))
+
     for case, length in enumerate((3555, 7, 65, 2048, 2051, 2055, 4096, 19)):
         bt[0].copy_(torch.randperm(blocks, generator=pages, device=device))
         sl.fill_(length)
+        # Anchor plus repeated mask rows. Change IDs in place on replay.
+        ids[0] = case
+        ids[1] = 10 if case % 2 else 0
+        embedding.copy_(torch.nn.functional.embedding(ids.long(), table))
         pos.copy_(torch.arange(length - s, length, device=device))
         slots.copy_(bt[0, pos // BS].long() * BS + pos % BS)
         for kv in (cache, ref_cache):
@@ -643,6 +659,50 @@ def _stack_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
             length,
             "KV bytes",
         )
+
+        # Repeat from the same KV state, this time gathering in slot zero.
+        cache.view(torch.uint8).copy_(seed.view(torch.uint8))
+        gathered.fill_(float("nan"))
+        stack.out.fill_(float("nan"))
+        if case == 0:
+            got = lookup()
+        else:
+            if case == 1:
+                with torch.cuda.graph(lookup_graph):
+                    got = lookup()
+            lookup_graph.replay()
+        check_runner()
+        assert torch.equal(gathered, embedding), (rank, length, "embedding")
+        assert torch.equal(got, out), (rank, length, "lookup output")
+        assert torch.equal(cache.view(torch.uint8), ref_cache.view(torch.uint8))
+        for i, h in enumerate(head):
+            assert torch.equal(h["q_out"], ref_head[i]["q_out"])
+            assert torch.equal(stack.ao[i].view_as(ao[i]), ao[i])
+            assert torch.equal(stack.res[i], res[i])
+
+
+def test_draft_embedding_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.draft.runtime import (
+        EMBED_ENV,
+        embed_table,
+    )
+
+    monkeypatch.setenv(EMBED_ENV, "1")
+    table = torch.empty(11, 7168, dtype=torch.bfloat16)
+    emb = SimpleNamespace(_sd_full_weight=table, forward=lambda ids: None)
+    model = SimpleNamespace(embed_tokens=emb, has_separate_mask_embedding=False)
+    assert embed_table(model) is table
+    model.has_separate_mask_embedding = True
+    assert embed_table(model) is None
+    model.has_separate_mask_embedding = False
+    for bad in (table[::2], table.float(), table[:, :-1], None):
+        emb._sd_full_weight = bad
+        assert embed_table(model) is None
+    emb._sd_full_weight = table
+    monkeypatch.setenv(EMBED_ENV, "0")
+    assert embed_table(model) is None
 
 
 @needs_gfx950

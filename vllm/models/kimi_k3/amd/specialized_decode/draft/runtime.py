@@ -461,7 +461,12 @@ class DraftMono:
                 DraftStack,
             )
 
-            self.stack = DraftStack(self.runner, self.key(7, 0, True), self.weights)
+            self.stack = DraftStack(
+                self.runner,
+                self.key(7, 0, True),
+                self.weights,
+                gather=self.table is not None,
+            )
         self.served = 0
         self._why_ops: str | None = None
         # the last forward ran on the launches (its epoch was bumped): the
@@ -672,7 +677,15 @@ class DraftMono:
                 input_embeds = m.embed_input_ids(input_ids)
             x = self._forward_ops(positions, input_embeds)
         else:
-            if input_embeds is None and self.table is None:
+            if input_embeds is None and (
+                self.table is None
+                or input_ids is None
+                or input_ids.dtype != torch.int32
+                or input_ids.shape != (s,)
+                or not input_ids.is_contiguous()
+                or input_ids.device != self.table.device
+                or self.table.device != self.emb.device
+            ):
                 input_embeds = m.embed_input_ids(input_ids)
             x = self._forward_heads(positions, input_ids, input_embeds, ctxs)
         if not self.served:
@@ -705,12 +718,15 @@ class DraftMono:
         s = positions.shape[0]
         n = len(self.m.layers)
         w0 = self.weights[0]
+        # An explicit input embedding always takes precedence over lookup.
+        gather = input_embeds is None
+        rows = self.emb[:s] if gather else input_embeds
         if (
             self.stack is not None
-            and input_embeds is not None
-            and input_embeds.shape == (7, self.dk.HIDDEN)
-            and input_embeds.dtype == torch.bfloat16
-            and input_embeds.is_contiguous()
+            and (not gather or self.stack.embed_fn is not None)
+            and rows.shape == (7, self.dk.HIDDEN)
+            and rows.dtype == torch.bfloat16
+            and rows.is_contiguous()
             and positions.dtype == torch.int64
             and positions.is_contiguous()
             and all(
@@ -730,7 +746,10 @@ class DraftMono:
             logger.info_once(
                 "DSpark TP8 FP8 draft stack active, five layers per launch"
             )
-            return self.stack.forward(input_embeds, w0["in_w"], heads, metadata)
+            lookup = (self.table, input_ids) if gather else None
+            if gather:
+                logger.info_once("DSpark draft stack gathers replicated embeddings")
+            return self.stack.forward(rows, w0["in_w"], heads, metadata, lookup=lookup)
         head0 = self.head_args(0, positions, ctxs[0])
         if input_embeds is None:
             residual = self.emb[:s]
@@ -830,6 +849,10 @@ def setup(spec) -> None:
     why_heads = head_reason(model)
     heads = tp_agree(why_heads is None, group)
     mono = DraftMono(model, spec.device, heads)
+    if not tp_agree(mono.table is not None, group):
+        mono.table = None
+        if mono.stack is not None:
+            mono.stack.embed_fn = None
     err = None
     try:
         mono.compile(widths(spec))

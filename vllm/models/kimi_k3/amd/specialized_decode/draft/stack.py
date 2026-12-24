@@ -18,7 +18,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import arith, gpu, range_constexpr, rocdl
+from flydsl.expr import arith, const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import Int32, Int64, T
 
@@ -484,9 +484,9 @@ def stage_native(c, key, a):
     stamp(c["tl_on"], c["tls"], c["tid"], 12)
 
 
-def build_stack(key: DraftPostBuild):
-    if key in _STACK_BUILDS:
-        return _STACK_BUILDS[key]
+def build_stack(key: DraftPostBuild, gather: bool = False):
+    if (key, gather) in _STACK_BUILDS:
+        return _STACK_BUILDS[key, gather]
     check(key)
     assert key.kv_fp8 and key.pre and key.post and not key.embed
     assert not gu_split(key.tokens)
@@ -515,8 +515,8 @@ def build_stack(key: DraftPostBuild):
 
     assert lds_bytes(Lds) <= LDS_BYTES, lds_bytes(Lds)
 
-    keyed = key_tuple(key, _SOURCES)
-    name = "k3_dspark_stack_s7_fp8"
+    keyed = key_tuple(key, _SOURCES) + (("gather", gather),)
+    name = "k3_dspark_stack_s7_fp8" + ("_embed" if gather else "")
 
     @traced
     def iteration(env, slot):
@@ -759,7 +759,16 @@ def build_stack(key: DraftPostBuild):
         else:
             # Compute the embeddings' sums of squares in the first iteration.
             if is_red:
-                norm_parts(c, rb, stack_word(table, idx + COLUMN["res_in"]), msq2)
+                src = stack_word(table, idx + COLUMN["res_in"])
+                if const_expr(gather):
+                    # Slot zero has no attention output. Its attn word holds
+                    # the int32 token IDs. Publish res_out before the MSQ tag,
+                    # as in the original embedding-aware first head.
+                    ids = stack_word(table, idx + COLUMN["attn"])
+                    rows = stack_word(table, idx + COLUMN["res_out"])
+                    norm_parts(c, rb, src, msq2, ids, rows)
+                else:
+                    norm_parts(c, rb, src, msq2)
 
         if slot < 5:
             stage_native(
@@ -856,18 +865,19 @@ def build_stack(key: DraftPostBuild):
             table, workspace, peers, rank, epoch, health, alarm, layers
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
-    _STACK_BUILDS[key] = launch_stack
+    _STACK_BUILDS[key, gather] = launch_stack
     return launch_stack
 
 
 class DraftStack:
     """Static packed weights and private scratch for one serial TP8 runner."""
 
-    def __init__(self, runner, key: DraftPostBuild, weights):
+    def __init__(self, runner, key: DraftPostBuild, weights, *, gather=False):
         assert len(weights) == 5
         self.key = key
         self.runner = runner
         self.fn = build_stack(key)
+        self.embed_fn = build_stack(key, gather=True) if gather else None
         self.weights = []
         self.qkv = []
         for w in weights:
@@ -905,13 +915,15 @@ class DraftStack:
         os.environ["COMPILE_ONLY"] = "1"
         try:
             self.fn(*[0] * 8, stream=torch.cuda.current_stream())
+            if self.embed_fn is not None:
+                self.embed_fn(*[0] * 8, stream=torch.cuda.current_stream())
         finally:
             if old is None:
                 del os.environ["COMPILE_ONLY"]
             else:
                 os.environ["COMPILE_ONLY"] = old
 
-    def _table(self, embedding, w_first, head, metadata):
+    def _table(self, embedding, w_first, head, metadata, lookup=None):
         # Slot 0 forms the first head. Slots 1..5 consume the preceding head
         # and form the next one, ending with the final norm in slot 5.
         rows = []
@@ -919,6 +931,9 @@ class DraftStack:
             row: dict = dict.fromkeys(STACK_COLS, 0)
             if slot == 0:
                 row.update(res_in=embedding, res_out=embedding, w_nn=w_first)
+                if lookup is not None:
+                    weight, ids = lookup
+                    row.update(res_in=weight, attn=ids)
             else:
                 i = slot - 1
                 h = head[i]
@@ -969,11 +984,13 @@ class DraftStack:
             self.tables[stamp] = table
         return table
 
-    def forward(self, embedding, w_first, head, metadata):
-        table = self._table(embedding, w_first, head, metadata)
+    def forward(self, embedding, w_first, head, metadata, *, lookup=None):
+        fn = self.fn if lookup is None else self.embed_fn
+        assert fn is not None
+        table = self._table(embedding, w_first, head, metadata, lookup)
         r = self.runner
         _run_compiled(
-            self.fn,
+            fn,
             table.data_ptr(),
             self.workspace.data_ptr(),
             r.peer_table.data_ptr(),
