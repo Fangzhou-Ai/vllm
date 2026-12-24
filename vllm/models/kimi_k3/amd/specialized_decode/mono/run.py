@@ -506,6 +506,8 @@ class RunBuild:
     # Pair shared-down jobs on an eligible pulled C1 join. The runtime
     # may add the packed inputs and join only after building the base key.
     sd_pair: int = field(default=0, kw_only=True)
+    # Pack the W2 BF16 contributions in top-k-major order for C1 joins.
+    w2_fold: int = field(default=0, kw_only=True)
     # Pair router ranking lanes only on admitted C1 AR-ahead joins.
     route_vote: int = field(default=0, kw_only=True)
     # Runtime-only. The entry computes all immutable AttnRes logits.
@@ -524,6 +526,8 @@ class RunBuild:
     route_wave: int = 0
     # At C1 use two adjacent token rows per 64-byte latent TP block.
     lat_pair: int = field(default=0, kw_only=True)
+    # On eight-row joins issue W13 scales first. Mode 2 also caches expert IDs.
+    ug_issue: int = field(default=0, kw_only=True)
     # A rank-local column within each 128-wide tile. -1 keeps plain packing.
     pack_column: int = -1
     # With reordered eight-row KDA, fetch the output gate with Q/K/V and
@@ -557,6 +561,8 @@ class RunBuild:
             or self.nblocks > 6
         ):
             object.__setattr__(self, "group_heads", 0)
+        if self.w2_fold not in (0, 1):
+            raise ValueError("KDA w2_fold must be 0 or 1")
         if self.route_wave not in (0, 1):
             raise ValueError("KDA route_wave must be 0 or 1")
         if self.tokens != 8 or self.qlen != 8:
@@ -576,6 +582,8 @@ class RunBuild:
             raise ValueError("KDA route_vote must be 0 or 1")
         if self.ar_ahead not in (0, 1):
             raise ValueError("KDA ar_ahead must be 0 or 1")
+        if self.ug_issue not in (0, 1, 2):
+            raise ValueError("KDA ug_issue must be 0, 1 or 2")
         if self.lat_pair not in (0, 1, 2):
             raise ValueError("KDA lat_pair must be 0, 1 or 2")
         if self.k2tile not in (0, 2):
@@ -648,6 +656,18 @@ def use_sd_pair(key: RunBuild) -> bool:
     )
 
 
+def use_w2_fold(key: RunBuild) -> bool:
+    """Both sides of the fold must use the eight-row packed down stream."""
+    return bool(
+        key.w2_fold
+        and key.ugp == 6
+        and key.lat_pair == 2
+        and k2.pack_down_enabled(key.tokens, key.opt)
+        and use_lat_pair(key)
+        and use_route_vote(key)
+    )
+
+
 def use_lat_pair(key: RunBuild) -> bool:
     """Both producers and consumers must use the four-word LATR path."""
     return bool(
@@ -696,6 +716,18 @@ def use_route_vote(key: RunBuild) -> bool:
         and key.ar_ahead
         and key.opt & k2.OPT_ROUTE_BOUND
         and can_ar_ahead(key, write=bool(key.bw))
+    )
+
+
+def use_ug_issue(key: RunBuild) -> bool:
+    """Use the W13 pipeline only with the non-clamping eight-row task loop."""
+    return bool(
+        key.ug_issue
+        and key.ugp == 6
+        and lean_of(key) & 8
+        and key.lat_pair == 2
+        and use_lat_pair(key)
+        and use_route_vote(key)
     )
 
 
@@ -1818,13 +1850,20 @@ def k2_body(c, key):
     total = nt * k2b.UG_GROUPS
     last = total - 1
     task = BLOCKS - 1 - bid
-    ops = k2b.ug_loads(c, fx.min(task, last))
+    # A wave needs at most six IDs. Read them in parallel and select
+    # the next one by lane, outside the transaction for the weight tiles.
+    if const_expr(use_ug_issue(key) and key.ug_issue == 2):
+        index = k2b.ug_slot(task + (c["lane"] % 8) * BLOCKS)
+        cached = fx.ptr_load(c["rt"]["expert"] + fx.min(index, nt - 1))
+    else:
+        cached = None
+    ops = k2b.ug_loads(c, fx.min(task, last), cached)
     if const_expr(bool(lean_of(key) & 8)):
         # the CTA's last task issues no task after it (a full clamped set of
         # loads the wave would retire in front of the next stage's first load)
         while task + BLOCKS < total:
             nxt = task + BLOCKS
-            ops_n = k2b.ug_loads(c, nxt)
+            ops_n = k2b.ug_loads(c, nxt, cached)
             k2b.stage_ug(c, task, ops, latent)
             if const_expr(on):
                 if task < 3 * BLOCKS:
@@ -2477,6 +2516,10 @@ def build(key: RunBuild):
         i: RedI
 
     route_vote = use_route_vote(key)
+    ug_issue = key.ug_issue if use_ug_issue(key) else 0
+    if ug_issue:
+        assert (BLOCKS, WAVES, k2b.max_u(s), k2b.UG_GROUPS) == (256, 8, 128, 12)
+        assert (k2b.ROWS, k2b.RI, k2b.W13_K, k2b.W13_STEPS) == (16, 384, 3584, 28)
     if route_vote:
         assert (s, L, TP_, THREADS, WAVES) == (8, 8, 8, 512, 8)
         assert key.route_wave and (k2b.E, k2b.TOPK) == (896, 16)
@@ -2496,6 +2539,10 @@ def build(key: RunBuild):
         assert (k2b.DOWN_TASKS, k2b.SD_TASKS, k2b.UP_TASKS) == (224, 448, 56)
         assert (k2b.ROWS, k2b.SI, gemv.LDS_PAD) == (16, 768, 8)
         assert 2 * s * (k2b.SI + gemv.LDS_PAD) <= DMA_BASE
+    w2_fold = use_w2_fold(key)
+    if w2_fold:
+        assert (s, L, TP_, k2b.ROWS, k2b.TOPK) == (8, 8, 8, 16, 16)
+        assert key.gate_norm and route_vote
     xl_words = k2.xl_words(s)
     if key.dma_in:
         xl_words = max(xl_words, (DMA_BASE + DMA_BYTES) // 4)
@@ -2624,7 +2671,9 @@ def build(key: RunBuild):
     name = (
         f"k3_mono_kda_run_s{s}_l{L}_nb{key.nblocks}_o{key.opt}_late{key.late}"
         f"_ip{key.inproj}_k{key.kda0}_cf{key.cflag}_tail{key.tail}_tab{key.tab}_nap{key.nap}"
-        f"_xb{key.xb}n{key.xbn}_pre{key.pre}_oh{key.ohold}_xn{key.xnap}_om{key.omap}_wv{key.wv}_kd{key.kdr}_ug{key.ugp}_fw{key.fw}_nw{key.nwp}_sd{key.std}_gx{key.gx}"
+        f"_xb{key.xb}n{key.xbn}_pre{key.pre}_oh{key.ohold}_xn{key.xnap}_om{key.omap}_wv{key.wv}_kd{key.kdr}"
+        + (f"_ui{ug_issue}" if ug_issue else f"_ug{key.ugp}")
+        + f"_fw{key.fw}_nw{key.nwp}_sd{key.std}_gx{key.gx}"
         + (f"_kf{key.kfast}" if key.kfast else "")
         + ("_dma" if key.dma_in else "")
         + ("_reorder1" if key.reorder else "")
@@ -2649,7 +2698,7 @@ def build(key: RunBuild):
         + ("_ar2" if key.ar_ahead else "")
         + (f"_k2t{key.k2tile}" if key.k2tile else "")
         + ("_final1" if key.final_join else "")
-        + ("_gn1" if key.gate_norm else "")
+        + ("_wf1" if w2_fold else "_gn1" if key.gate_norm else "")
         + ("_dense0compact" if key.dense_first else "")
         + ("_ns" if key.stream_states else "")
         + (
@@ -2884,10 +2933,12 @@ def build(key: RunBuild):
                 "ug_ptr": key.ugp,
             }
             c["ug_wave"] = bool(key.opt & k2.OPT_UG_WAVE) and s <= 8
+            c["w2_fold"] = w2_fold
             c["pack_down"] = k2.pack_down_enabled(s, key.opt)
             c["k2tile"] = key.k2tile
             c["route_wave"] = key.route_wave
             c["route_vote"] = route_vote
+            c["ug_issue"] = ug_issue
             c["route_bound"] = bool(key.opt & k2.OPT_ROUTE_BOUND) and s <= 8
             c["tag_x"] = bool(key.opt & k2.OPT_TAG_X)
             c["batch"] = bool(key.opt & k2.OPT_BATCH)

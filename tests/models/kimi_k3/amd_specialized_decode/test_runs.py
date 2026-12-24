@@ -601,6 +601,77 @@ def test_c1_route_wave_guards(monkeypatch):
         replace(base, route_wave=2)
 
 
+def test_c1_ug_issue_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer, run
+
+    base = run.RunBuild(
+        tokens=8, qlen=8, nblocks=4, state_len=10, kfast=3, reorder=1, dma_in=1,
+        gate_norm=1, handoff=1, group_heads=1, route_wave=1, sd_pair=1,
+        opt=layer.K2_OPT | layer.K2_OPT_MORE | layer.K2_OPT_EXPERIMENTAL,
+        packed_input=True, join=2, inline_top="a" * 64, exit_regs=1, k2tile=2,
+        exit_pre=0.125, share_off=(layer.extra_peer_end()+255)//256*256+16384,
+        lat_pair=2, route_vote=1, ar_ahead=1, ugp=6,
+    )  # fmt: skip
+    assert not run.use_ug_issue(base)
+    with pytest.raises(ValueError, match="ug_issue"):
+        replace(base, ug_issue=3)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "ug_issue=-1")
+    with pytest.raises(ValueError, match="ug_issue"):
+        build_overrides(f.name for f in fields(base))
+    for mode in (1, 2):
+        monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", f"ug_issue={mode}")
+        key = replace(base, **build_overrides(f.name for f in fields(base)))
+        assert key.ug_issue == mode and run.use_ug_issue(key)
+        assert run.k1s_layout(key) == run.k1s_layout(base)
+        for nb in range(1, 9):
+            for write in range(int(nb > 1) + 1):
+                k = replace(key, nblocks=nb, bw=write, snapshot=int(nb >= 7))
+                assert run.use_ug_issue(k)
+                assert run.use_ug_issue(replace(k, pack_column=122))
+        for changes in (
+            {"ugp": 4},
+            {"lean": 7},
+            {"lat_pair": 1},
+            {"route_vote": 0},
+            {"route_wave": 0},
+            {"ar_ahead": 0},
+            {"final_join": True},
+            {"nblocks": 9},
+            {"timeline": True},
+            {"tokens": 16},
+        ):
+            assert not run.use_ug_issue(replace(key, **changes)), changes
+
+
+def test_c1_ug_issue_slots_and_offsets():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
+
+    # All 256 initial tasks, including clamped reads by idle CTAs.
+    for n in range(1, 129):
+        last = n * moe.UG_GROUPS - 1
+        for task in range(256):
+            cached = [min(moe.ug_slot(task + lane * 256), n - 1) for lane in range(8)]
+            for j in range(min(task, last), last + 1, 256):
+                assert cached[j >> 8] == j // moe.UG_GROUPS
+    assert all(moe.ug_slot(i) == i // 12 for i in range(2048))
+
+    for expert in (0, moe.E // 2, moe.E - 1):
+        for group in range(moe.UG_GROUPS):
+            for wave in range(8):
+                rg = (wave % 4 // 2) * (moe.RI // 16) + 2 * group + wave % 2
+                for lane in range(64):
+                    w, sc = moe.ug_offsets(expert, group, wave, lane)
+                    for i in range(14):
+                        step = (wave // 4) * 14 + i
+                        row = expert * (2 * moe.RI // 16) + rg
+                        assert w + i * 256 == (row * 28 + step) * 256 + lane * 4
+                        assert sc + (i // 2) * 64 == moe.w13_scale_word(
+                            expert, rg, step, lane
+                        )
+
+
 def test_c1_route_vote_guards(monkeypatch):
     from dataclasses import fields, replace
 
@@ -645,6 +716,88 @@ def test_c1_route_vote_guards(monkeypatch):
         {"opt": k.opt & ~layer.OPT_ROUTE_BOUND},
     ):
         assert not run.use_route_vote(replace(active, **args)), args
+
+
+def test_c1_w2_fold_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer, run
+
+    base = run.RunBuild(
+        tokens=8, qlen=8, nblocks=4, state_len=10, kfast=3, reorder=1, dma_in=1,
+        gate_norm=1, handoff=1, group_heads=1, route_wave=1, sd_pair=1,
+        opt=layer.K2_OPT | layer.K2_OPT_MORE | layer.K2_OPT_EXPERIMENTAL,
+        packed_input=True, join=2, inline_top="a" * 64, exit_regs=1, k2tile=2,
+        exit_pre=0.125, share_off=(layer.extra_peer_end()+255)//256*256+16384,
+        lat_pair=2, route_vote=1, ar_ahead=1, ugp=6,
+    )  # fmt: skip
+    assert not run.use_w2_fold(base)
+    with pytest.raises(ValueError, match="w2_fold"):
+        replace(base, w2_fold=2)
+    names = [f.name for f in fields(base)]
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "w2_fold=-1")
+    with pytest.raises(ValueError, match="w2_fold"):
+        build_overrides(names)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "w2_fold=1")
+    key = replace(base, **build_overrides(names))
+    assert key.w2_fold == 1 and run.use_w2_fold(key)
+    assert run.k1s_layout(key) == run.k1s_layout(base)
+    for nb in range(1, 9):
+        for write in range(int(nb > 1) + 1):
+            k = replace(key, nblocks=nb, bw=write, snapshot=int(nb >= 7))
+            assert run.use_w2_fold(k)
+            assert run.use_w2_fold(replace(k, pack_column=122))
+    for bit in (
+        layer.OPT_DOWN_STREAM,
+        layer.OPT_DOWN_PACK,
+        layer.OPT_UG_WAVE,
+        layer.OPT_LDS_PAD,
+    ):
+        assert not run.use_w2_fold(replace(key, opt=key.opt & ~bit))
+    for changes in (
+        {"ugp": 4},
+        {"lat_pair": 1},
+        {"route_vote": 0},
+        {"gate_norm": 0},
+        {"ar_ahead": 0},
+        {"inline_top": ""},
+        {"join": 0},
+        {"final_join": True},
+        {"dense_first": True},
+        {"nblocks": 9},
+        {"timeline": True},
+        {"tokens": 16},
+        {"qlen": 4},
+        {"state_len": 9},
+    ):
+        assert not run.use_w2_fold(replace(key, **changes)), changes
+
+
+def test_c1_w2_fold_layout():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
+
+    # Four live lanes per token write two adjacent words per top-k slot.
+    # Give every BF16 half its original unpacked LDS index as a marker.
+    words = {}
+    for k in range(moe.TOPK):
+        for lane in range(64):
+            if lane & 8:
+                continue
+            t, kb = lane & 7, lane // 16
+            base = (t * moe.TOPK + k) * moe.ROWS + kb * 4
+            at = moe.w2_fold_offset(k, t * 8 + kb * 2)
+            assert at % 2 == 0
+            for j in range(2):
+                assert at + j not in words
+                lo = base + 2 * j
+                words[at + j] = lo | ((lo + 1) << 16)
+    assert sorted(words) == list(range(1024))
+    for idx in range(64):
+        t, rp = divmod(idx, moe.ROWS // 2)
+        for k in range(moe.TOPK):
+            word = words[moe.w2_fold_offset(k, idx)]
+            base = (t * moe.TOPK + k) * moe.ROWS + 2 * rp
+            assert (word & 0xFFFF, word >> 16) == (base, base + 1)
 
 
 def test_c1_route_vote_coverage():

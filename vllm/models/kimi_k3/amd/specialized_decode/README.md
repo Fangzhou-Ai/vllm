@@ -600,3 +600,25 @@ single activation read for multiple output tiles. The early owners
 still issue the partials awaited by the latent up projection first.
 Unsupported builds keep the ordinary schedule. The kernel name
 includes `_sdp1` only when the paired schedule is active.
+
+### Pipelining the W13 projection on MI355X
+
+The eight-row C1 kernel can issue the seven scale reads for each
+gate and up projection tile before its 14 weight reads. This keeps the
+next tile in flight as the wave computes the current tile. With
+`ugp=6`, `lat_pair=2`, `route_vote=1` and the lean loop enabled, append
+`,ug_issue=1` to `VLLM_KIMI_SD_RUN_BUILD` for this ordering. Mode 2
+also reads the expert IDs for all iterations in parallel, then selects
+one per iteration with a lane read. The kernel uses `_ui1` or `_ui2`
+in place of `_ug6` when active. The default is 0. Other shapes and
+the final layer keep the existing schedule.
+
+### Packed W2 contributions on MI355X
+
+For the TP8 C1 inline join with packed W2 streaming, AttnRes lookahead,
+`ugp=6`, `lat_pair=2` and `route_vote=1`, append `,w2_fold=1` to
+`VLLM_KIMI_SD_RUN_BUILD`. This option is off by default. The kernel
+stores pairs of rounded BF16 contributions in LDS by top-k slot and
+expands them before each addition. The slot order, rounding after
+every addition and peer output layout stay the same. Active builds
+use `_wf1` in place of `_gn1`. Other builds retain the original fold.

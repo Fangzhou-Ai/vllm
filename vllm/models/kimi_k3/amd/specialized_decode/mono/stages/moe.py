@@ -1245,9 +1245,50 @@ def w13_scale_word(e, rg, st, lane):
     )
 
 
-def ug_loads(c, task):
+def ug_slot(task):
+    """Exact floor(task / 12) through the largest lookahead index, 2047."""
+    return (task * 2731) >> 15
+
+
+def ug_offsets(e, group, wave, lane):
+    """Dword bases of a wave's 14 W13 tiles and seven packed scale words."""
+    pair = group + (wave & 2) * 6
+    rg = (pair << 1) + (wave & 1)
+    half = wave >> 2
+    weights = e * (2 * RI * W13_K // 8) + (
+        rg * (2 * W13_K) + half * (14 * 256) + lane * 4
+    )
+    scales = e * (2 * RI * W13_K // 128) + ((pair * 14 + half * 7) * 64 + lane)
+    return weights, scales
+
+
+def ug_issue_loads(c, task, cached):
+    slot = ug_slot(task)
+    if cached is None:
+        e = uniform(fx.ptr_load(c["rt"]["expert"] + slot))
+    else:
+        e = readlane(cached, uniform(task >> 8))
+    at, sw = ug_offsets(e, task - slot * UG_GROUPS, c["wave"], c["lane"])
+    r = rsrc(c["args"]["w13"])
+    rs = rsrc(c["args"]["w13s"])
+    # Keep scale loads ahead of the payload. On gfx950 the next
+    # iteration's scale reads can otherwise land after the 13th MFMA.
+    # These are compiler scheduling boundaries, without a device wait.
+    scale = [
+        fx.Int32(bo.buffer_load(rs, sw + i * 64, vec_width=1, dtype=T.i32))
+        for i in range(7)
+    ]
+    rocdl.sched_barrier(0)
+    data = [fp4_tile_load(r, at, 0, W13_K, i, 0) for i in range(14)]
+    rocdl.sched_barrier(0)
+    return data + scale
+
+
+def ug_loads(c, task, cached=None):
     """Task ``task``'s w13 operands for this wave (its row group, its K half)
     and their scale words: issued a task ahead (``stage_ug`` takes them)."""
+    if c.get("ug_issue", 0):
+        return ug_issue_loads(c, task, cached)
     lane, wave = c["lane"], c["wave"]
     a, rt = c["args"], c["rt"]
     if const_expr(few_rows(c["S"])):
@@ -1313,11 +1354,15 @@ def stage_ug(c, task, ops, latent=()):
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     rt = c["rt"]
     few = few_rows(s)
-    if const_expr(few):
-        slot = task // UG_GROUPS
+    if const_expr(c.get("ug_issue", 0)):
+        slot = ug_slot(task)
+        g = task - slot * UG_GROUPS
     else:
-        _, p0, n = pick_tile(c, task // UG_GROUPS)
-    g = task % UG_GROUPS
+        if const_expr(few):
+            slot = task // UG_GROUPS
+        else:
+            _, p0, n = pick_tile(c, task // UG_GROUPS)
+        g = task % UG_GROUPS
     rgl = wave % 4
     half = wave // 4
     rg = (rgl // 2) * (RI // ROWS) + 2 * g + rgl % 2
@@ -1596,6 +1641,11 @@ def poll_inter(c, pick, kb):
 DOWN_WIN = 3
 
 
+def w2_fold_offset(k, pair):
+    """One packed dword per pair in a contiguous 64-lane plane per pick."""
+    return k * 64 + pair
+
+
 @traced
 def _down_slot(c, tiles, codes, sl, nu):
     """Slot ``sl``'s product (its w2 ``tiles`` and scale ``codes`` a K step)
@@ -1604,6 +1654,7 @@ def _down_slot(c, tiles, codes, sl, nu):
     s, lane = c["S"], c["lane"]
     rt = c["rt"]
     kb = lane // 16
+    w2_fold = c.get("w2_fold", False)
     packed = c.get("pack_down", False)
     if const_expr(packed):
         # _down_chain guards sl < nu. Each MFMA output column uses just
@@ -1643,10 +1694,19 @@ def _down_slot(c, tiles, codes, sl, nu):
     if picked:
         wt = fx.ptr_load(rt["route"] + (t * 2 * TOPK + TOPK + k)).bitcast(fx.Float32)
         if const_expr(packed):
-            values = fx.Vector.from_elements(
-                [bf16_round(acc[i] * wt) for i in range(4)], fx.Float32
-            )
-            fx.ptr_store(values, c["contrib"] + (pick * ROWS + kb * 4))
+            if const_expr(w2_fold):
+                # The same BF16 product rounding. Keep both halves as bits
+                # in LDS until the fold, with two words per live lane.
+                p0 = bf16_pair(acc[0] * wt, acc[1] * wt)
+                p1 = bf16_pair(acc[2] * wt, acc[3] * wt)
+                words = fx.Vector.from_elements([p0, p1], fx.Float32)
+                at = w2_fold_offset(k, t * 8 + kb * 2)
+                fx.ptr_store(words, c["contrib"] + at)
+            else:
+                values = fx.Vector.from_elements(
+                    [bf16_round(acc[i] * wt) for i in range(4)], fx.Float32
+                )
+                fx.ptr_store(values, c["contrib"] + (pick * ROWS + kb * 4))
         else:
             for i in range_constexpr(4):
                 row = 4 * (lane // 16) + i
@@ -1936,6 +1996,7 @@ def down_fold(c, rgd):
     """``stage_down``'s fold of ``contrib`` (top-k order, a bf16 rounding an
     add) and its LATR stores."""
     s, tid = c["S"], c["tid"]
+    w2_fold = c.get("w2_fold", False)
     n = (ROWS // 2) * s
     for i in range_constexpr((n + THREADS - 1) // THREADS):
         idx = tid + THREADS * i
@@ -1944,10 +2005,22 @@ def down_fold(c, rgd):
             tt = idx // (ROWS // 2)
             y0 = fx.Float32(0.0)
             y1 = fx.Float32(0.0)
-            for k in range_constexpr(TOPK):
-                at = (tt * TOPK + k) * ROWS + 2 * rp
-                y0 = bf16_round(y0 + fx.ptr_load(c["contrib"] + at))
-                y1 = bf16_round(y1 + fx.ptr_load(c["contrib"] + (at + 1)))
+            if const_expr(w2_fold):
+                # Load all 16 planes after the producer barrier. Reconstruct
+                # each pair exactly before the original ordered BF16 fold.
+                words = [
+                    fx.ptr_load(c["contrib"] + w2_fold_offset(k, idx))
+                    for k in range(TOPK)
+                ]
+                for k in range_constexpr(TOPK):
+                    lo, hi = bf2_f32(words[k].bitcast(fx.Int32))
+                    y0 = bf16_round(y0 + lo)
+                    y1 = bf16_round(y1 + hi)
+            else:
+                for k in range_constexpr(TOPK):
+                    at = (tt * TOPK + k) * ROWS + 2 * rp
+                    y0 = bf16_round(y0 + fx.ptr_load(c["contrib"] + at))
+                    y1 = bf16_round(y1 + fx.ptr_load(c["contrib"] + (at + 1)))
             if const_expr(sent_on(c, "latr")):
                 # (OPT_SENT_LATR) Plain words to the sentinel region
                 si = latr_index(c, c["rank"], rgd * ROWS + 2 * rp, tt, s)
