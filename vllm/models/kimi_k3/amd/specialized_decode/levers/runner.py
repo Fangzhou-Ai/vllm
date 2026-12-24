@@ -65,6 +65,12 @@ def _wrap_capture_model(stock):
             from vllm.models.kimi_k3.amd.specialized_decode.levers import verify_ids
 
             verify_ids.warmup(self)
+            if os.getenv("K31_C1_METADATA") == "1":
+                from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+                    c1_metadata,
+                )
+
+                c1_metadata.warmup(self)
         if (
             not is_active()
             or os.getenv("K31_CONTEXT_FC") != "1"
