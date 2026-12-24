@@ -38,9 +38,14 @@ logger = init_logger(__name__)
 
 
 def install() -> None:
+    from vllm.models.kimi_k3.amd.specialized_decode.levers.dflash_pad import (
+        wrap_prepare,
+    )
+    from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash
     from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
+    wrap(dflash, "prepare_dflash_inputs", wrap_prepare)
     wrap(DSparkSpeculator, "_sample_sequential", _wrap_sample_sequential)
     wrap(DFlashSpeculator, "set_attn", _wrap_set_attn)
     wrap(DSparkSpeculator, "load_model", _wrap_load_model)
