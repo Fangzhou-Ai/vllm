@@ -66,3 +66,89 @@ def test_compact_topk_replay(pitch):
             expected = scores[0, :n].topk(k).values
             actual = scores[0, ids].sort(descending=True).values
             assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("pitch", [1048576, 1049600])
+def test_pair4_publication_replay(pitch):
+    """Check the first use, short rows, tie boundaries and reusable pilot slots."""
+    import ctypes
+
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("ROCm required")
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    if not compact_topk._gfx950(device):
+        pytest.skip("gfx950 required")
+    lib = compact_topk._library()
+    if lib is None:
+        pytest.skip("Run amd/compact_topk/build.py to test this optional kernel")
+    assert lib is not None
+    publish = lib.k31_pair4_publish
+    publish.argtypes = [ctypes.c_void_p] * 6
+    publish.restype = ctypes.c_int
+
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        scores = torch.empty(1, pitch, dtype=torch.float32, device=device)
+        ends = torch.zeros(1, dtype=torch.int32, device=device)
+        rows = torch.zeros(2, 2048, dtype=torch.int32, device=device)
+        seq = torch.full((1,), 2045, dtype=torch.int32, device=device)
+        scratch = torch.zeros(
+            compact_topk._WORKSPACE_BYTES, dtype=torch.uint8, device=device
+        )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            status = publish(
+                scores.data_ptr(),
+                ends.data_ptr(),
+                rows.data_ptr(),
+                seq.data_ptr(),
+                scratch.data_ptr(),
+                stream.cuda_stream,
+            )
+            assert status == 0
+
+        gen = torch.Generator(device=device).manual_seed(53)
+        cases = (
+            (300663, 0),
+            (0, 0),
+            (2047, 0),
+            (2048, 0),
+            (8191, 0),
+            (8192, 1),
+            (8192, 128),
+            (8192, 129),
+            (524288, 0),
+            (1048576, 0),
+            (471509, 0),
+        )
+        for step, (n, tied) in enumerate(cases):
+            scores.normal_(generator=gen)
+            if tied:
+                # Exactly 8192 scores means the pilot sees every value.
+                # The pivot contains 'tied' copies of the same full key.
+                scores.zero_()
+                scores[0, :2047] = 3
+                scores[0, 2047 : 2047 + tied] = 2
+            elif n == 524288:
+                scores[0, 504:n:1024] = 100  # undershoot
+            elif n == 1048576:
+                scores.zero_()  # overflow
+            scores[0, n:].fill_(float("inf"))
+            ends.fill_(n)
+            tag = (2045 + step) % 2046 + 1
+            other = rows[1 - (tag & 1)].clone()
+            graph.replay()
+            assert seq.item() == tag
+            assert torch.equal(other, rows[1 - (tag & 1)])
+            words = rows[tag & 1]
+            assert (((words >> 21) & 2047) == tag).all().item()
+            idx = (words << 11) >> 11
+            k = min(n, 2048)
+            ids = idx[:k].long()
+            assert (idx[k:] == -1).all().item()
+            assert ((ids >= 0) & (ids < n)).all().item()
+            assert ids.unique().numel() == k
+            values = scores[0, ids].sort(descending=True).values
+            assert torch.equal(values, scores[0, :n].topk(k).values)
+            assert not scratch[8:16].any().item()
+            assert not scratch[128:192].any().item()

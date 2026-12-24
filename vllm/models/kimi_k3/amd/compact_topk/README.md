@@ -90,3 +90,41 @@ repository root after rebuilding the library.
 python -m pytest -q tests/models/kimi_k3/amd_specialized_decode/test_pull.py
 python -m pytest -q tests/models/kimi_k3/amd_specialized_decode/test_dsa_numerics.py -k tp8_pull_replay
 ```
+
+### Optional two-kernel K2 publisher
+
+Set `K31_PAIR4=1` on all ranks alongside `K31_K2_PULL=1` and its
+prerequisites. Rebuild the library and restart the workers. Check for
+`TP8 K2 index pull prepared for seven draft tokens with pair4`. If any
+rank lacks the new symbol or flag, all ranks keep the original K2
+publisher. Eager selection and the standalone selector are unchanged.
+
+The first kernel loads 4,096 scores per workgroup. The first eight
+active workgroups independently derive two bounds from the same H8
+sample. Other workgroups poll a single aligned 64-bit word for both
+bounds. After 128 unsuccessful polls they compute the same bounds
+locally. No workgroup depends on another being scheduled. The lower
+bound controls admission. The upper bound, from sample rank
+max(1, floor(E / 2)), sets the final histogram resolution.
+
+The publisher counts candidates in 4,096 bins and compares full 32-bit
+keys at the boundary, breaking ties by original index. It uses the
+original exact selector for short rows, counts outside 2,048–8,192,
+extreme negative keys, a boundary group larger than 128 or a boundary
+in the saturated high bins. The exact selector can rescan the valid
+prefix. The top-k remains unordered. The fallback may choose other
+indices at tied scores. A different order can change FP8 reduction
+rounding, so compare acceptance and speed on the intended workload.
+
+Each runner owns one initially zeroed 98,560-byte workspace. The last
+kernel resets its counters and pilot slots even on fallback. Serialize
+replays using this runner. The cross-rank generation protocol and fatal
+K2 peer timeout remain unchanged. A HIP launch error is fatal.
+
+Run the optional graph tests on an idle MI355X and an idle TP8 node
+respectively after building the library.
+
+```sh
+python -m pytest -q tests/models/kimi_k3/test_amd_compact_topk.py -k pair4
+K31_PAIR4=1 python -m pytest -q tests/models/kimi_k3/amd_specialized_decode/test_dsa_numerics.py -k tp8_pull_replay
+```

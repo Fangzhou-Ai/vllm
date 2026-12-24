@@ -1025,6 +1025,7 @@ def test_dsa_k2_tp8_opt_bits_are_bit_exact(monkeypatch: pytest.MonkeyPatch) -> N
 
 @ray.remote(num_gpus=1, max_calls=1)
 def _dsa_pull_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    import os
     from dataclasses import replace
 
     from vllm.distributed import get_tp_group
@@ -1045,7 +1046,10 @@ def _dsa_pull_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
     device = _init_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
     runner = MonoRunner(device)
     tp = get_tp_group()
-    state = pull.PullRows(runner)
+    pair4 = os.getenv("K31_PAIR4") == "1"
+    state = pull.PullRows(runner, pair4=pair4)
+    if pair4:
+        assert not state.workspace.any().item()
     assert runner.pull_offset is not None
     state.words[16] = 2044
     opt = k2.K2_OPT | k2.OPT_WAITS
@@ -1054,7 +1058,7 @@ def _dsa_pull_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
     for key in (direct, fused):
         compile_build(key)
     g = torch.Generator().manual_seed(700 + rank)
-    rec, bt, topk, iptr = _paged(80, 80, [TOPK] * S, g)
+    rec, bt, topk, iptr = _paged(256, 80, [TOPK] * S, g)
     topk = topk[:S]
     inputs = dict(
         q=_q(g), kv=rec, topk=topk, iptr=iptr, scale=_scale(), bt=bt, bsr=80, bs=BS
@@ -1108,8 +1112,9 @@ def _dsa_pull_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         got = run(fused)
-    for tag, n in ((2045, 4096), (2046, 2048), (1, 5000), (2, 3073)):
-        scores.normal_()
+    gen = torch.Generator(device=device).manual_seed(49 + rank)
+    for tag, n in ((2045, 4096), (2046, 2048), (1, 5000), (2, 3073), (3, 16384)):
+        scores.normal_(generator=gen)
         scores[:, n:].fill_(float("inf"))
         ends.fill_(n)
         graph.replay()

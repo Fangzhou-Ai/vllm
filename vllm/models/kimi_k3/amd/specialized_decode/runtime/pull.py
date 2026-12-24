@@ -28,7 +28,7 @@ ROW_BYTES = 2 * 2048 * 4
 class PullRows:
     """No private IPC mapping. The runner zeroes, exchanges and closes peers."""
 
-    def __init__(self, runner):
+    def __init__(self, runner, *, pair4: bool = False):
         assert runner.world == 8 and runner.dcp == 1
         offset = runner.pull_offset
         assert offset is not None and offset % 256 == 0
@@ -42,10 +42,13 @@ class PullRows:
         lib = selector._library()
         if lib is None:
             raise RuntimeError("Missing compact_topk library")
-        self.publish = lib.k31_mid16h8_publish
+        self.publish = lib.k31_pair4_publish if pair4 else lib.k31_mid16h8_publish
         self.publish.argtypes = [ctypes.c_void_p] * 6
         self.publish.restype = ctypes.c_int
-        self.workspace = torch.empty(
+        # Pair4 consumes the counters and pilot slots on its first launch.
+        # Each subsequent publisher resets them before the next serialized use.
+        allocate = torch.zeros if pair4 else torch.empty
+        self.workspace = allocate(
             selector._WORKSPACE_BYTES, device=device, dtype=torch.uint8
         )
         if self.local % 4 or self.workspace.data_ptr() % 256:
@@ -173,6 +176,13 @@ def configure(runner, layers, group):
     )
     if not tp_agree(enabled, group):
         return
+    # An older library, or one rank without the flag, keeps all publishers
+    # on the original K2 path. Do this collective before rank-local setup.
+    pair4 = tp_agree(
+        os.getenv("K31_PAIR4") == "1"
+        and hasattr(selector._library(), "k31_pair4_publish"),
+        group,
+    )
     rows = None
     try:
         by = [layers[i] for i in runner.dsa_layers]
@@ -192,7 +202,7 @@ def configure(runner, layers, group):
                 keys.add(replace(k, dsa_pull=True))
                 if x.next_run is not None:
                     keys.add(replace(k, dsa_pull=True, reduce=False))
-            candidate = PullRows(runner)
+            candidate = PullRows(runner, pair4=pair4)
             for key in keys:
                 compile_build(key)
             torch.accelerator.synchronize()
@@ -201,6 +211,9 @@ def configure(runner, layers, group):
         logger.warning("K2 index pull unavailable (%s)", exc)
     if tp_agree(rows is not None, group):
         runner.pull = rows
-        logger.info("TP8 K2 index pull prepared for seven draft tokens")
+        logger.info(
+            "TP8 K2 index pull prepared for seven draft tokens with %s",
+            "pair4" if pair4 else "mid16h8",
+        )
     else:
         logger.warning("K2 index pull unavailable on one or more ranks")

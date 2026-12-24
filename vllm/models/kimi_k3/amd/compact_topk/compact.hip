@@ -11,11 +11,15 @@ constexpr int kTop = 2048;
 constexpr int kSample = 8192;
 constexpr unsigned kCapacity = 12288;
 
+constexpr unsigned kPilotSlots = 8;
 struct alignas(256) Workspace {
   uint32_t threshold;
   float cutoff;
   unsigned count;
   unsigned overflow;
+  // Pair4 uses the existing header padding. Keep records at byte 256.
+  unsigned upper;
+  alignas(128) uint64_t ready[kPilotSlots];
   alignas(256) uint64_t records[kCapacity];
 };
 static_assert(sizeof(Workspace) == 98560);
@@ -220,5 +224,280 @@ extern "C" int k31_mid16h8_publish(const float* in, const int* ends,
   compact4<<<kWidth / 4096, 256, 0, stream>>>(in, ends, ws);
   constexpr size_t dyn = kCapacity * 8 + 2 * WIDE_WORDS * 4;
   publish_indices<<<1, 1024, dyn, stream>>>(in, ends, ws, rows, seq);
+  return static_cast<int>(hipPeekAtLastError());
+}
+
+// Pair4 combines H8 sampling and compaction. Only the K2 pull producer
+// uses this path. Its private workspace is zero on entry to the first call.
+namespace {
+constexpr unsigned kTile = 4096;
+constexpr unsigned kBoundary = 128;
+constexpr unsigned kFineBins = 4096;
+static_assert(__builtin_offsetof(Workspace, ready) == 128);
+static_assert(__builtin_offsetof(Workspace, records) == 256);
+static_assert(kTile * sizeof(uint64_t) == kBins * sizeof(unsigned));
+
+struct Bounds {
+  unsigned lo, hi;
+};
+
+// The low rank matches pilot() and controls admission. The high rank
+// estimates a useful scale for the second histogram, never membership.
+__device__ __forceinline__ void pair_bounds(const float* x, unsigned n,
+                                            unsigned* hist, Bounds* bounds) {
+  const unsigned t = threadIdx.x, lane = t & 63, wave = t >> 6;
+  const float expected = float(kTop * kSample) / n;
+  const unsigned rlo = min(unsigned(kSample),
+                           unsigned(expected + 6.5f * sqrtf(expected) + 2.f));
+  const unsigned rhi = max(1u, unsigned(expected * 0.5f));
+  const unsigned n4 = n / 4;
+  auto sample = [&](unsigned run) {
+    const unsigned start = run * n4 / 512;
+    const unsigned end = (run + 1) * n4 / 512;
+    const unsigned col = start + (end - start - 3) / 2 + t % 4;
+    return reinterpret_cast<const vfloat4*>(x)[col];
+  };
+  const auto a = sample(t / 4), b = sample(256 + t / 4);
+  __shared__ unsigned sums[16];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) hist[t + i * 1024] = 0;
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    atomicAdd(hist + bin_for(a[i]), 1u);
+    atomicAdd(hist + bin_for(b[i]), 1u);
+  }
+  __syncthreads();
+  unsigned local[8], total = 0;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    local[i] = hist[t * 8 + i];
+    total += local[i];
+  }
+  const unsigned sum = aiter::wave_inclusive_sum_dpp(total);
+  if (lane == 63) sums[wave] = sum;
+  __syncthreads();
+  const unsigned carry = aiter::wave_inclusive_sum_dpp(lane < wave ? sums[lane] : 0u);
+  const unsigned prior = sum - total + __shfl(carry, 15);
+  const bool low = prior < rlo && rlo <= prior + total;
+  const bool high = prior < rhi && rhi <= prior + total;
+  if (low || high) {
+    unsigned prefix = prior, lo = 0, hi = 0;
+#pragma unroll
+    for (int i = 0; i < 7; ++i) {
+      prefix += local[i];
+      lo += prefix < rlo;
+      hi += prefix < rhi;
+    }
+    if (low) bounds->lo = bound(t * 8 + lo);
+    if (high) bounds->hi = bound(t * 8 + hi);
+  }
+}
+
+__global__ __launch_bounds__(1024, 1)
+void pair4_compact(const float* x, const int* ends, Workspace* ws) {
+  const unsigned n = min(kWidth, max(0, *ends));
+  const unsigned t = threadIdx.x, block = blockIdx.x;
+  if (n < kSample) {
+    if (block == 0 && t == 0) {
+      ws->threshold = 0;
+      ws->upper = 0;
+    }
+    return;
+  }
+  if (block * kTile >= n) return;
+  __shared__ __align__(16) uint64_t records[kTile];
+  __shared__ Bounds bounds;
+  __shared__ unsigned used, base;
+  const auto data = reinterpret_cast<const vfloat4*>(x)[block * 1024 + t];
+  if (t == 0) {
+    used = 0;
+    uint64_t pair = 0;
+    if (block >= kPilotSlots) {
+      // A relaxed atomic is enough because it carries both bounds. A CTA
+      // that times out can compute the same pair without waiting on peers.
+      for (int i = 0; i < 128 && !pair; ++i) {
+        pair = __scoped_atomic_load_n(ws->ready + block % kPilotSlots,
+                                      __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+        if (!pair) __builtin_amdgcn_s_sleep(1);
+      }
+    }
+    bounds.lo = unsigned(pair);
+    bounds.hi = unsigned(pair >> 32);
+  }
+  __syncthreads();
+  if (!bounds.lo) {
+    // All lanes take this branch together. The first barrier in pair_bounds
+    // precedes any update of bounds, the last one here releases the histogram.
+    pair_bounds(x, n, reinterpret_cast<unsigned*>(records), &bounds);
+    __syncthreads();
+    if (!t && block < kPilotSlots) {
+      const uint64_t pair = uint64_t(bounds.lo) | (uint64_t(bounds.hi) << 32);
+      __scoped_atomic_store_n(ws->ready + block, pair, __ATOMIC_RELAXED,
+                              __MEMORY_SCOPE_DEVICE);
+      if (!block) {
+        ws->threshold = bounds.lo;
+        ws->upper = bounds.hi;
+      }
+    }
+  }
+  const float cutoff = key_to_fp32<false>(bounds.lo);
+#pragma unroll
+  for (unsigned i = 0; i < 4; ++i) {
+    const unsigned pos = block * kTile + t * 4 + i;
+    const float v = data[i];
+    if (pos < n && !(v < cutoff)) {
+      const unsigned slot = atomicAdd(&used, 1u);
+      records[slot] = (uint64_t(__float_as_uint(v)) << 32) | pos;
+    }
+  }
+  __syncthreads();
+  const unsigned count = used;
+  if (!count) return;
+  if (!t) {
+    base = atomicAdd(&ws->count, count);
+    if (base + count > kCapacity) atomicExch(&ws->overflow, 1u);
+  }
+  __syncthreads();
+  if (base + count <= kCapacity) {
+    for (unsigned i = t; i < count; i += 1024) ws->records[base + i] = records[i];
+  }
+}
+
+// Count coarse bins, rank only the bin containing the last winner with
+// full 32-bit keys. False always means every lane will run AITER's selector.
+__device__ __forceinline__ bool refine_pair(unsigned* hist, const Workspace* ws,
+                                            int* out) {
+  constexpr unsigned iters = 8;
+  const unsigned t = threadIdx.x, lane = t & 63, wave = t >> 6;
+  const unsigned n = ws->count, lo = ws->threshold, hi = ws->upper;
+  // Only a short row has upper == 0. The lowest valid bound is 0x007fffff.
+  if (ws->overflow || n < kTop || n > iters * 1024 || hi < lo || !hi) return false;
+  const int shift = max(0, 32 - __clz(max(1u, hi - lo)) - 12);
+  __shared__ unsigned sums[16], pivot, pop, base, bad;
+  uint64_t rec[iters];
+  unsigned place[iters];
+  auto ties = reinterpret_cast<uint64_t*>(hist + kFineBins);
+#pragma unroll
+  for (unsigned i = 0; i < iters; ++i) {
+    const unsigned idx = t + 1024 * i;
+    rec[i] = idx < n ? ws->records[idx] : 0;
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i) hist[t + i * 1024] = 0;
+  if (!t) bad = 0;
+  __syncthreads();
+#pragma unroll
+  for (unsigned i = 0; i < iters; ++i) {
+    if (t + 1024 * i < n) {
+      const unsigned key = sortable_key_bits<false>(unsigned(rec[i] >> 32));
+      // Negative NaNs can pad an undersampled row. Let AITER check it.
+      if (key < 0x01000000u) atomicOr(&bad, 1u);
+      const unsigned bucket = (key > lo ? key - lo : 0u) >> shift;
+      // Stripe the highest keys across 64 counters. Accept this entire
+      // group together or defer to AITER when the pivot lands there.
+      const unsigned bin = bucket >= kFineBins - 64 ? lane : kFineBins - 1 - bucket;
+      const unsigned offset = atomicAdd(hist + bin, 1u);
+      place[i] = (bin << 16) | offset;
+    }
+  }
+  __syncthreads();
+  unsigned v[4], total = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    v[i] = hist[t * 4 + i];
+    total += v[i];
+  }
+  const unsigned sum = aiter::wave_inclusive_sum_dpp(total);
+  if (lane == 63) sums[wave] = sum;
+  __syncthreads();
+  const unsigned carry = aiter::wave_inclusive_sum_dpp(lane < wave ? sums[lane] : 0u);
+  unsigned prior = sum - total + __shfl(carry, 15);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    hist[t * 4 + i] = prior;
+    if (prior < kTop && prior + v[i] >= kTop) {
+      pivot = t * 4 + i;
+      pop = v[i];
+      base = prior;
+    }
+    prior += v[i];
+  }
+  __syncthreads();
+  if (pivot < 64 || pop > kBoundary || bad) return false;
+  const unsigned cut = pivot, start = base, count = pop;
+#pragma unroll
+  for (unsigned i = 0; i < iters; ++i) {
+    if (t + 1024 * i < n) {
+      const unsigned bin = place[i] >> 16, offset = place[i] & 65535u;
+      if (bin < cut) out[hist[bin] + offset] = int(rec[i]);
+      if (bin == cut) ties[offset] = rec[i];
+    }
+  }
+  __syncthreads();
+  // The index is unique and breaks equal-key ties within the boundary.
+  for (unsigned i = wave; i < count; i += 16) {
+    const auto center = ties[i];
+    const unsigned key = sortable_key_bits<false>(unsigned(center >> 32));
+    unsigned higher = 0;
+#pragma unroll
+    for (unsigned j = 0; j < kBoundary; j += 64) {
+      if (j < count) {
+        const bool live = lane + j < count;
+        const auto other = ties[live ? lane + j : 0];
+        const unsigned k = sortable_key_bits<false>(unsigned(other >> 32));
+        const bool above =
+            live && (k > key || (k == key && unsigned(other) < unsigned(center)));
+        higher += __popcll(__ballot(above));
+      }
+    }
+    if (!lane && start + higher < kTop) out[start + higher] = int(center);
+  }
+  return true;
+}
+
+__global__ __launch_bounds__(1024, 1)
+void pair4_publish(const float* x, const int* ends, Workspace* ws,
+                   unsigned* rows, unsigned* seq) {
+  const unsigned t = threadIdx.x;
+  __shared__ __align__(16) int indices[kTop];
+  extern __shared__ uint32_t s_dyn[];
+  const unsigned previous = *seq;
+  if (!refine_pair(s_dyn, ws, indices)) {
+    __syncthreads();
+    const RowExtents<true> ext{nullptr, ends};
+    k31_select_lds<true, false, false, false>(
+        x, kWidth, ext, ws->records, &ws->count, &ws->overflow, kCapacity, kTop,
+        TopkOut<false>{indices}, RADIX_PASSES, false, 2, &ws->threshold);
+  }
+  // Every lane has read the prior tag and consumed the workspace. Reset
+  // even on fallback so the next serialized graph starts with clean slots.
+  __syncthreads();
+  const unsigned tag = previous == kLastTag ? 1u : previous + 1;
+  if (!t) {
+    ws->count = 0;
+    ws->overflow = 0;
+    *seq = tag;
+  }
+  if (t < kPilotSlots) ws->ready[t] = 0;
+  unsigned* dst = rows + (tag & 1u) * kTop;
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int col = t + 1024 * i;
+    const unsigned word = (tag << 21) | (unsigned(indices[col]) & 0x1fffffu);
+    __scoped_atomic_store_n(dst + col, word, __ATOMIC_RELAXED,
+                            __MEMORY_SCOPE_SYSTEM);
+  }
+}
+}  // namespace
+
+extern "C" int k31_pair4_publish(const float* in, const int* ends,
+                                  unsigned* rows, unsigned* seq,
+                                  Workspace* ws, hipStream_t stream) {
+  pair4_compact<<<kWidth / kTile, 1024, 0, stream>>>(in, ends, ws);
+  const auto status = hipPeekAtLastError();
+  if (status != hipSuccess) return static_cast<int>(status);
+  constexpr size_t dyn = kCapacity * 8 + 2 * WIDE_WORDS * 4;
+  pair4_publish<<<1, 1024, dyn, stream>>>(in, ends, ws, rows, seq);
   return static_cast<int>(hipPeekAtLastError());
 }
