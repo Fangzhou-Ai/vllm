@@ -101,7 +101,14 @@ def _local_markov(spec, num_reqs: int, sample_hidden: torch.Tensor) -> bool:
     # with skip_gather=False. Keep the same LM projection and arithmetic.
     base = lp(lm, sample_hidden, skip_gather=True)
     assert base.shape == (spec.num_speculative_steps, nv)
-    if not markov_sample.run(spec, num_reqs, base.unsqueeze(0), tp, local_base=True):
+    if not markov_sample.run(
+        spec,
+        num_reqs,
+        base.unsqueeze(0),
+        tp,
+        local_base=True,
+        pack_last=os.getenv("K31_PACK_LAST", "0") == "1",
+    ):
         return False
     logger.info_once("DSpark TP8 Markov reads local base logits, %d columns", nv)
     return True

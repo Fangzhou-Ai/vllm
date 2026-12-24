@@ -249,6 +249,8 @@ def _k31_markov_tp_last_kernel(
     NSUB: tl.constexpr,
     NKEY: tl.constexpr,
     CBLOCK: tl.constexpr,
+    PACK_STRIDE: tl.constexpr = 0,
+    NV: tl.constexpr = 0,
 ):
     # One request (MAX_ROWS): program (0, 0) takes the last token and clears
     # the last step's slots (the earlier ones the step launches cleared); the
@@ -256,13 +258,29 @@ def _k31_markov_tp_last_kernel(
     s = tl.program_id(0)
     c = tl.program_id(1)
     if s == 0 and c == 0:
-        tl.store(tokens_ptr + STEP, _key_token(keys_ptr, NKEY))
+        if PACK_STRIDE:
+            j = tl.arange(0, NKEY)
+            # keys_ptr starts at the first rank's final key block.
+            offset = j // NSUB * (PACK_STRIDE // 4) + j % NSUB
+            best = tl.max(tl.load(keys_ptr + offset), 0)
+            tok = (0xFFFFFFFF - (best & 0xFFFFFFFF)).to(tl.int64)
+        else:
+            tok = _key_token(keys_ptr, NKEY)
+        tl.store(tokens_ptr + STEP, tok)
         jj = tl.arange(0, NSUB)
         tl.store(slots_ptr + STEP * NSUB + jj, tl.zeros([NSUB], tl.uint64))
     if not GREEDY:
         row = draft_logits_row(tl.load(idx_map_ptr + s).to(tl.int64), row_map_ptr)
         v = c * CBLOCK + tl.arange(0, CBLOCK)
-        x = tl.load(gathered_ptr + s * vocab + v, mask=v < vocab)
+        if PACK_STRIDE:
+            tl.static_assert(NV % CBLOCK == 0)
+            # A complete block belongs to one rank. The source gather is
+            # rank-major, then draft position, then local vocabulary column.
+            rank = c // (NV // CBLOCK)
+            src = rank * PACK_STRIDE + s * NV + v - rank * NV
+        else:
+            src = s * vocab + v
+        x = tl.load(gathered_ptr + src, mask=v < vocab)
         tl.store(
             cache_ptr + row * cache_stride0 + s * cache_stride1 + v,
             x,
@@ -374,6 +392,7 @@ def run(
     tp: tuple[int, int, Callable[[torch.Tensor], torch.Tensor]] | None = None,
     *,
     local_base: bool = False,
+    pack_last: bool = False,
 ) -> bool:
     """The Markov loop of ``_sample_sequential`` from its base logits
     ([num_reqs, k, V], or [1, k, V/TP] with local_base) on.
@@ -383,7 +402,10 @@ def run(
     ``tp`` = (rank, size, all_gather_last): each rank's launches read only its
     1 / size of ``markov_w2`` (its vocabulary slice) and the step's slots are
     all-gathered between the launches (every rank then takes the same token),
-    the logits slices once after the last step. Every logit, noise draw and
+    the logits slices once after the last step. With ``pack_last``, the
+    final packed keys ride in that logits gather for the local-base TP8
+    probabilistic path. The caller must gather raw bytes without casting.
+    Every logit, noise draw and
     token is the whole-vocabulary launch's (``tp_split_why_not`` first)."""
     n_spec = spec.num_speculative_steps
     vocab = base_logits.shape[-1]
@@ -427,7 +449,8 @@ def run(
     )  # fmt: skip
     if tp is not None:
         _run_tp(spec, base_logits, w1, w2, greedy, cache, row_mapping, idx_map,
-                sample_pos, tokens, slots, nslot, tp, local_base)  # fmt: skip
+                sample_pos, tokens, slots, nslot, tp, local_base,
+                pack_last)  # fmt: skip
         return True
     for step in range(n_spec):
         _k31_markov_step_kernel[(num_reqs, nb)](
@@ -477,14 +500,28 @@ def run(
 
 def _run_tp(
     spec, base_logits, w1, w2, greedy, cache, row_mapping, idx_map, sample_pos,
-    tokens, slots, nslot, tp, local_base=False,
+    tokens, slots, nslot, tp, local_base=False, pack_last=False,
 ) -> None:  # fmt: skip
     """``run``'s launches for one request with the vocabulary split over TP."""
     tp_rank, tp_size, gather = tp
     n_spec = spec.num_speculative_steps
     nv = base_logits.shape[-1] if local_base else base_logits.shape[-1] // tp_size
     vocab = nv * tp_size
-    loc = None if greedy else _local_logits(base_logits.device, n_spec, nv)
+    packed = (
+        pack_last
+        and local_base
+        and not greedy
+        and n_spec == 7
+        and tp_size == 8
+        and nv == 20480
+        and nslot == 8
+        and NSUB == 64
+        and nv % CBLOCK == 0
+    )
+    if packed:
+        loc, slots = _packed_logits(base_logits.device, n_spec, nv, nslot)
+    else:
+        loc = None if greedy else _local_logits(base_logits.device, n_spec, nv)
     keys = None
     for step in range(n_spec):
         _k31_markov_step_kernel[(1, nv // BLOCK)](
@@ -524,8 +561,16 @@ def _run_tp(
             num_warps=NUM_WARPS,
         )
         # Every rank's NSUB slots of the step (64-bit keys as int32 pairs).
-        keys = gather(slots[0, step : step + 1].view(torch.int32)).view(torch.uint64)
+        if not packed or step + 1 < n_spec:
+            shard = slots[0, step : step + 1].view(torch.int32)
+            keys = gather(shard).view(torch.uint64)
     gathered = None if greedy else gather(loc)
+    if packed:
+        # The AITER wrapper transports 16-byte packs through int32 views.
+        # View these bytes directly so packed keys never undergo a BF16 cast.
+        key_start = n_spec * nv // 4 + (n_spec - 1) * NSUB
+        assert gathered is not None
+        keys = gathered.view(torch.uint64)[:, key_start:]
     _k31_markov_tp_last_kernel[(1 if greedy else n_spec, triton.cdiv(vocab, CBLOCK))](
         slots,
         keys,
@@ -542,6 +587,8 @@ def _run_tp(
         NSUB=NSUB,
         NKEY=tp_size * NSUB,
         CBLOCK=CBLOCK,
+        PACK_STRIDE=loc.numel() if packed else 0,
+        NV=nv if packed else 0,
         num_warps=4,
     )
 
@@ -556,3 +603,17 @@ def _local_logits(device, n_spec: int, nv: int) -> torch.Tensor:
     if key not in _LOCAL:
         _LOCAL[key] = torch.empty(n_spec, nv, dtype=torch.bfloat16, device=device)
     return _LOCAL[key]
+
+
+_PACKED: dict = {}
+
+
+def _packed_logits(device, n_spec, nv, nslot):
+    """One graph-stable allocation. K local BF16 rows, then uint64 slots."""
+    key = (device, n_spec, nv, nslot, NSUB)
+    if key not in _PACKED:
+        width = n_spec * nv + nslot * NSUB * 4
+        buf = torch.zeros(1, width, dtype=torch.bfloat16, device=device)
+        slots = buf[:, n_spec * nv :].view(torch.uint64).view(1, nslot, NSUB)
+        _PACKED[key] = (buf, slots)
+    return _PACKED[key]

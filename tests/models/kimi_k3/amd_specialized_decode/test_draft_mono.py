@@ -619,6 +619,16 @@ def _markov_check(monkeypatch, tp_size, pp_size, rank, distributed_init_port, be
                 sharded, 1, local.unsqueeze(0), (rank, tp_size, gather), local_base=True
             )
             assert same(sharded, ref), (greedy, seed, "local base logits")
+            packed = _fresh(spec)
+            assert markov_sample.run(
+                packed,
+                1,
+                local.unsqueeze(0),
+                (rank, tp_size, gather),
+                local_base=True,
+                pack_last=True,
+            )
+            assert same(packed, ref), (greedy, seed, "combined logits and keys")
             got = _fresh(spec)
             runner.step_begin()
             markov.run(got, st, local, runner.epoch, rank)
