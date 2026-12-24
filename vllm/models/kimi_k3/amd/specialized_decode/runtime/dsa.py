@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.logger import init_logger
+from vllm.models.kimi_k3.amd.specialized_decode.runtime.final import FinalPending
 from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import (
     MlaOpsLayer,
     _k2,
@@ -1044,6 +1045,8 @@ class DsaM1Layer(MlaOpsLayer):
     ``dsa_attn``'s slices, then K2 (the slices merged, W_UV and the gate in its
     M1b, then o_proj and the MoE)."""
 
+    final_join = None
+
     def __init__(self, layer, runner: MonoRunner, width: int):
         super().__init__(layer, runner, width)
         self.wrapper = layer.self_attn.mla_attn
@@ -1243,12 +1246,15 @@ class DsaM1Layer(MlaOpsLayer):
             or md.num_actual_tokens != s
         ):
             # not a pure step of whole requests the kernels serve
-            if isinstance(prefix_delta, PendingExit):
+            if isinstance(prefix_delta, (PendingExit, FinalPending)):
                 prefix_delta = prefix_delta.materialize()
             return self.unserved(
                 step, positions, prefix_sum, block_residual, prefix_delta
             )
-        if isinstance(prefix_delta, PendingExit) and prefix_delta.consumer is not self:
+        if (
+            isinstance(prefix_delta, (PendingExit, FinalPending))
+            and prefix_delta.consumer is not self
+        ):
             raise RuntimeError("Kimi DSA projection consumed out of order")
         if self.first:
             runner.step_begin()
@@ -1359,6 +1365,10 @@ class DsaM1Layer(MlaOpsLayer):
         # An ordinary publisher (e.g. split scoring) has already advanced
         # the generation. Never run an inline selector on that row.
         call = dsa_in.pop("pending_pull", None) if dsa_in is not None else None
+        if call is not None and self.final_join is not None and not verify_on():
+            return FinalPending(
+                self, call, core, prefix_sum, block_residual, m1b_in, dsa_in
+            )
         # Pull may be active only for captured steps. Preserve the separate
         # handoff for a different interface and for core verification.
         if key is not None and (
@@ -1436,7 +1446,7 @@ class DsaM1Layer(MlaOpsLayer):
                 iw_out=prep[2],
             )
         extra = runner.launch_args()
-        if isinstance(delta, PendingExit):
+        if isinstance(delta, (PendingExit, FinalPending)):
             if scored is None:
                 delta = delta.materialize()
             else:
@@ -1480,6 +1490,8 @@ class DsaM1Layer(MlaOpsLayer):
             if call is not None and self.next_run is not None:
                 joined = self.next_run.join_key
                 call.defer = joined is not None and bool(joined.inline_top)
+            elif call is not None and self.final_join is not None:
+                call.defer = True
             group, ends, score = scored
             _consume_shard_logits(
                 group,

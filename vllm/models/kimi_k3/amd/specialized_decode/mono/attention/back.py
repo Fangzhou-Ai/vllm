@@ -485,6 +485,13 @@ def stage_slice_pre(c, task, ld):
                 bo.buffer_store(
                     bf4_words(pre), rsrc(a["delta"]), (t * HIDDEN + col) // 2
                 )
+        if const_expr(c.get("packed5") is not None):  # noqa: SIM102
+            if live & is_pre:
+                bo.buffer_store(
+                    bf4_words(pre),
+                    rsrc(c["packed5"]),
+                    ((5 * t + 4) * HIDDEN + col) // 2,
+                )
         if const_expr(bw is not None and not c.get("skip_block", False)):  # noqa: SIM102 (traced: `and` does not combine traced values)
             if live & is_pre & (bw != 0):
                 bo.buffer_store(

@@ -499,6 +499,8 @@ class RunBuild:
     waits: int = -1
     # Runtime-only. The associated descriptor rows point to private tiles.
     k2tile: int = field(default=0, kw_only=True)
+    # One DSA K2 row, one D1a row, and a third descriptor holding the FC pointers.
+    final_join: bool = field(default=False, kw_only=True)
     # Wave-local activations for shared C1 DSA exits with sd_pair.
     exit_regs: int = field(default=0, kw_only=True)
     # Pair shared-down jobs on an eligible pulled C1 join. The runtime
@@ -2024,7 +2026,7 @@ def exit_fields(env, row):
 
 
 @traced
-def dsa_exit(env, key, cp, row, share_off, native_x, ahead):
+def dsa_exit(env, key, cp, row, share_off, native_x, ahead, final_join):
     """Finish the last K2 in the following DSA projection.
 
     Keep the KDA prefix ownership (same CTA, thread, source count and
@@ -2090,6 +2092,10 @@ def dsa_exit(env, key, cp, row, share_off, native_x, ahead):
         c["ahead"] = sreg(
             env["k1s"], AR_START + (2 * env["nlayers"] - 1) * AR_STRIDE, "part"
         )
+    if const_expr(final_join):
+        fields["delta"] = ent64(env, 2 * ROW_WORDS + 4)
+        c["snapshot"] = bid < NA
+        c["packed5"] = ent64(env, 2 * ROW_WORDS + 5)
     c["on"], c["tls"] = False, env["tls"]
     if bid < NA:
         if const_expr(ahead):
@@ -2107,7 +2113,10 @@ def dsa_exit(env, key, cp, row, share_off, native_x, ahead):
     if const_expr(share_off):
         # Unique layer slot on each rank. The intervening K2 reductions
         # prevent next-step stores until all receivers finish this step.
-        at = fx.Int64(share_off) + fx.Int64((layer - 7) // 4) * dsa_pre.SHARE_BYTES
+        if const_expr(final_join):
+            at = fx.Int64(share_off + len(dsa_pre.SHARE_LAYERS) * dsa_pre.SHARE_BYTES)
+        else:
+            at = fx.Int64(share_off) + fx.Int64((layer - 7) // 4) * dsa_pre.SHARE_BYTES
         z = env["z_end"]
         own = peer64(env, env["rank"], z) + at
         c["qa"] = preg(own, 0, "qa")
@@ -2214,6 +2223,16 @@ def dsa_entry(env, key):
         # returned and its LDS is free. Resume the usual O schedule below.
         if (bid >= 56) & (bid < 120):
             ahead_entry(env, key, bid, tid)
+    if const_expr(key.final_join):  # noqa: SIM102
+        if (bid >= 56) & (bid < 112):
+            src = (bid - 56) // 14
+            vec = (bid - 56) % 14 * THREADS + tid
+            token = vec // (HIDDEN // 8)
+            w = bo.buffer_load(
+                rsrc(ent64(env, 2 * ROW_WORDS + src)), vec * 4, vec_width=4, dtype=T.i32
+            )
+            pos = vec + (4 * token + src) * (HIDDEN // 8)
+            bo.buffer_store(w, rsrc(ent64(env, 2 * ROW_WORDS + 5)), pos * 4)
     if bid >= cta0:
         dargs = {
             "q": p(6),
@@ -2320,6 +2339,12 @@ def build(key: RunBuild):
         assert (TP_, WAVES, gemv.ROWS, gemv.KCH) == (8, 8, 16, 128)
         assert (HIDDEN, k2b.E, k2b.LAT, k2b.SI) == (7168, 896, 3584, 768)
         assert (k2b.R_PARTS, k2b.L_PARTS) == (4, 2)
+    if key.final_join:
+        assert use_exit_regs(key) and key.nblocks == 8 and not key.bw
+        assert not (key.snapshot or key.dense_first or key.k2tile or key.ar_ahead)
+        assert key.omap and ROW_WORDS >= 6
+        assert len(dsa_pre.SHARE_LAYERS) == 22
+        assert (BLOCKS, THREADS, NA, HIDDEN) == (256, 512, 56, 7168)
     if use_exit_regs(key):
         assert (HIDDEN, dsa_pre.QL, WAVES, gemv.KCH) == (7168, 1536, 8, 128)
         assert gemv.token_tiles(s, dsa_pre.XT) == gemv.token_tiles(s) == [(0, 8)]
@@ -2582,6 +2607,7 @@ def build(key: RunBuild):
         + ("_dx1" if use_exit_regs(key) else "")
         + ("_ar2" if key.ar_ahead else "")
         + (f"_k2t{key.k2tile}" if key.k2tile else "")
+        + ("_final1" if key.final_join else "")
         + ("_gn1" if key.gate_norm else "")
         + ("_dense0compact" if key.dense_first else "")
         + ("_ns" if key.stream_states else "")
@@ -2944,6 +2970,7 @@ def build(key: RunBuild):
                 key.share_off,
                 use_exit_regs(key),
                 key.ar_ahead,
+                key.final_join,
             )
         else:
             if (bid >= k2b.RED0) & (bid < k2b.RED0 + k2b.RED_TASKS):
@@ -3255,7 +3282,11 @@ def run_launch(
     ``layer.k2_launch``'s. ``tl``: a timeline build's
     [BLOCKS, MAX_LAYERS * TL_POINTS] int64 record."""
     assert 1 <= nlayers <= MAX_LAYERS
-    assert not key.join or nlayers in (3, 4)
+    if key.final_join:
+        assert nlayers == 1 and key.join == 2 and key.exit_pre and key.share_off
+        assert table.shape[0] >= 3 and table.shape[1] == ROW_WORDS
+    else:
+        assert not key.join or nlayers in (3, 4)
     assert not key.ar_ahead or nlayers == 4
     assert not key.exit_pre or nlayers < MAX_LAYERS
     assert not key.exit_pre or key.join or nlayers == 2 + key.dense_first

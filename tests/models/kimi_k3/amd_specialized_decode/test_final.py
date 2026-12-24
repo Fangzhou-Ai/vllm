@@ -1,0 +1,236 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""CPU coverage of the optional terminal DSA join and snapshot handoff."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+import torch
+
+from vllm.models.kimi_k3.amd.specialized_decode.runtime import (
+    final,
+    layers,
+    peer,
+    pull,
+    runs,
+)
+from vllm.models.kimi_k3.amd.specialized_decode.runtime.dsa import DsaM1Layer
+
+AUX = (76, 80, 84, 88, 92)
+
+
+def _fixture(monkeypatch):
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer, run
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.abi import PEER_HEAD
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre
+
+    monkeypatch.setenv("VLLM_KIMI_SD_K2_OPT_BITS", "406813700")
+    key = run.RunBuild(
+        tokens=8,
+        qlen=8,
+        nblocks=8,
+        state_len=10,
+        stream_states=True,
+        opt=layers.k2_opt(),
+        kfast=3,
+        ugp=6,
+        handoff=1,
+        dma_in=1,
+        join=2,
+        reorder=1,
+        route_wave=1,
+        packed_input=True,
+        gate_norm=1,
+        sd_pair=1,
+        exit_regs=1,
+        inline_top="a" * 64,
+        share_off=(layer.extra_peer_end() + 255) // 256 * 256 + 16384,
+        exit_pre=0.0125,
+        snapshot=1,
+        k2tile=2,
+        ar_ahead=1,
+    )
+    head = object.__new__(runs.KdaRun)
+    head.exit_key = key
+    head.exit_scratch = torch.empty(
+        dsa_pre.scratch_bytes(run.exit_build(key)), dtype=torch.uint8
+    )
+    head.owner = SimpleNamespace(k1s=torch.empty(run.k1s_bytes(key), dtype=torch.uint8))
+    total = PEER_HEAD + key.share_off + 23 * dsa_pre.SHARE_BYTES
+    r = SimpleNamespace(
+        world=8,
+        rank=3,
+        dcp=1,
+        num_spec=7,
+        m1c=False,
+        mla_post_off=0,
+        fault={},
+        share_off=key.share_off,
+        peers=SimpleNamespace(bytes=SimpleNamespace(numel=lambda: total)),
+        scratch=torch.empty(0),
+        pull=object.__new__(pull.PullRows),
+    )
+    r.pull.fused = True
+    by: dict[int, Any] = {88: head}
+    norm = SimpleNamespace(variance_epsilon=1e-5)
+    for i in (91, 92):
+        op = object.__new__(DsaM1Layer)
+        by[i] = op
+        op.runner, op.next_run, op.score_ctas = r, None, 256
+        op.layer = SimpleNamespace(
+            layer_idx=i,
+            is_block_write_layer=False,
+            prev_valid_blocks=8,
+            mlp_res_norm=norm,
+            post_attention_layernorm=norm,
+            mlp=SimpleNamespace(routed_expert_norm=norm),
+        )
+        op.width = op.q = 8
+        op.key = replace(layer.dsa_build(run.entry_key(key)), ibatch=3)
+        op.idx = op.pre = op.pair_iq = True
+        op.front = None
+        op.chunks = [(0, 8, i)]
+        idx = SimpleNamespace(topk_indices_buffer=object())
+        op.wrapper = SimpleNamespace(
+            indexer=idx, mla_attn=SimpleNamespace(impl=idx), skip_topk=False
+        )
+    head.exit_layer = by[91]
+    by[92]._pre_key = lambda delta, score: run.exit_build(key)
+    by[92].tiled_pre = {"w_qkv": torch.empty(2112, 7168, dtype=torch.bfloat16)}
+    return r, by
+
+
+def test_final_join_guards(monkeypatch):
+    r, by = _fixture(monkeypatch)
+    candidate = final._candidate(r, by, AUX)
+    assert candidate is not None and candidate.key.final_join
+    assert candidate.key.k2tile == candidate.key.ar_ahead == candidate.key.snapshot == 0
+    assert candidate.owner is by[88].owner and candidate.consumer is by[92]
+    assert final._candidate(r, by, AUX[:-1]) is None
+    for obj, field, value in (
+        (r, "dcp", 8),
+        (r.pull, "fused", False),
+        (r.peers.bytes, "numel", lambda: r.share_off + 22 * 71680),
+        (by[88], "exit_key", None),
+        (by[88].owner, "k1s", torch.empty(0)),
+        (by[91], "next_run", object()),
+        (by[92], "chunks", [(0, 8, 91)]),
+        (by[92], "score_ctas", 0),
+        (by[92], "tiled_pre", {}),
+        (by[91].layer, "is_block_write_layer", True),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(obj, field, value)
+            assert final._candidate(r, by, AUX) is None, field
+
+
+def test_final_join_requires_rank_agreement(monkeypatch):
+    r, by = _fixture(monkeypatch)
+    monkeypatch.setenv("K31_FINAL_JOIN", "1")
+    monkeypatch.setattr(runs, "compile_run", lambda *_: None)
+    for admitted in (False, True):
+        votes = iter([True, admitted])
+        monkeypatch.setattr(peer, "tp_agree", lambda *_, votes=votes: next(votes))
+        final.configure_final(r, by, None, AUX)
+        assert (by[91].final_join is not None) == admitted
+
+
+def test_final_join_materialize(monkeypatch):
+    r, by = _fixture(monkeypatch)
+    first = by[91]
+    first.final_join = final._candidate(r, by, AUX)
+    seen = []
+
+    def finish(d, inline):
+        seen.append(inline)
+
+    def original(*args, **kwargs):
+        assert not kwargs["defer_final"] and kwargs["join_key"] is None
+        return torch.full_like(args[3], 2)
+
+    monkeypatch.setattr(layers, "_k2", original)
+    prefix = torch.ones(8, 7168, dtype=torch.bfloat16)
+    dst = torch.empty_like(prefix)
+    pending = final.FinalPending(
+        first, SimpleNamespace(finish=finish), None, prefix, None, {}, {}
+    )
+    with pytest.raises(RuntimeError, match="consumer"):
+        pending.with_context(None, SimpleNamespace(kernels={}), None, prefix, dst, [])
+    pending.with_context(
+        None,
+        SimpleNamespace(kernels=by),
+        None,
+        prefix,
+        dst,
+        [torch.empty_like(prefix) for _ in range(4)],
+    )
+    assert (pending.materialize() == 2).all()
+    assert (dst == 3).all() and seen == [False]
+
+
+def test_final_join_emit(monkeypatch):
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre
+
+    r, by = _fixture(monkeypatch)
+    first, last = by[91], by[92]
+    first.final_join = plan = final._candidate(r, by, AUX)
+    plan.owner.tables = runs.RunTables(
+        torch.device("cpu"), run.MAX_LAYERS, run.ROW_WORDS
+    )
+    r.launch_args = r.peer_args = dict
+    launched = []
+    monkeypatch.setattr(
+        run, "run_launch", lambda key, **kw: launched.append((key, kw["nlayers"]))
+    )
+    row = [0] * run.ROW_WORDS
+    row[run.ROW_FIELDS.index("slot")] = 91
+    prefix = torch.empty(8, 7168, dtype=torch.bfloat16)
+    bank = torch.empty(8, 8, 7168, dtype=prefix.dtype)
+    out = torch.empty_like(prefix)
+    aux = [torch.empty_like(prefix) for _ in AUX]
+    model = SimpleNamespace(
+        output_attn_res_norm=SimpleNamespace(weight=torch.empty_like(prefix[0])),
+        output_attn_res_proj=SimpleNamespace(weight=torch.empty_like(prefix[:1])),
+    )
+    action = final.FinalPending(first, None, None, prefix, bank, {}, {})
+    action.with_context(
+        model, SimpleNamespace(kernels=by), (out, aux), prefix, aux[-1], aux[:4]
+    )
+
+    def consume(inline):
+        assert inline
+        return SimpleNamespace(row=row)
+
+    monkeypatch.setattr(action, "_consume", consume)
+    pre = run.exit_build(plan.key)
+    ptr = dict(
+        layer=92,
+        score_row=r.rank,
+        scratch=plan.exit_scratch.data_ptr(),
+        w_qkv=last.tiled_pre["w_qkv"].data_ptr(),
+        prefix=prefix.data_ptr(),
+        blocks=bank.data_ptr(),
+        blk_sm=bank.stride(0),
+        blk_sr=bank.stride(1),
+    )
+    words = [ptr.get(name, 0) for name in dsa_pre.EXIT_FIELDS]
+    for name in ptr:
+        bad = words.copy()
+        bad[dsa_pre.EXIT_FIELDS.index(name)] += 1
+        with pytest.raises(RuntimeError, match="layout"):
+            action.emit(pre, bad)
+    with monkeypatch.context() as mp:
+        mp.setattr(action, "snapshots", (*aux[:4], prefix))
+        with pytest.raises(RuntimeError, match="layout"):
+            action.emit(pre, words)
+    assert not plan.owner.tables.pending and not launched
+    action.emit(pre, words)
+    assert launched == [(plan.key, 1)]
+    _, rows = plan.owner.tables.pending[0]
+    assert len(rows) == 3 and all(len(x) == run.ROW_WORDS for x in rows)
+    assert rows[0] == row and rows[1][: len(words)] == words
+    assert rows[2][:5] == [x.data_ptr() for x in aux]
+    assert rows[2][5] and rows[2][5] % 16 == 0

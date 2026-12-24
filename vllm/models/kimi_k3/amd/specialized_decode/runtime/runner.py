@@ -123,6 +123,9 @@ class MonoRunner:
             ):
                 self.share_off = nbytes - PEER_HEAD
                 nbytes += len(dsa_pre.SHARE_LAYERS) * dsa_pre.SHARE_BYTES
+                # A separate shared projection for the adjacent DSA at 92.
+                if os.getenv("K31_FINAL_JOIN") == "1":
+                    nbytes += dsa_pre.SHARE_BYTES
         self.peers = PeerBuffer(nbytes, tp.cpu_group, self.rank, tp.world_size, device)
         self.peers.bytes.zero_()
         self.peers.bytes[sent_lo : sent_lo + layer.sent_bytes()].fill_(0xFF)

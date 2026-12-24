@@ -70,6 +70,7 @@ _NOT_OVERRIDABLE = frozenset(
         "exit_pre",
         "k2tile",
         "ar_ahead",
+        "final_join",
         "dense_first",
         "share_off",
         "inline_top",
@@ -1030,11 +1031,11 @@ def joined_key(base, entry, count: int):
     return candidate
 
 
-def _can_share(layer, weight, device):
+def _can_share(layer, weight, device, *, final=False):
     from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre
 
     return (
-        layer in dsa_pre.SHARE_LAYERS
+        (layer == 92 if final else layer in dsa_pre.SHARE_LAYERS)
         and weight is not None
         and weight.device == device
         and weight.dtype == torch.bfloat16
@@ -1235,6 +1236,9 @@ def configure_exits(runner, by, cpu, aux):
                 if option.share_off:
                     shared.append(j)
                 break
+    from .final import configure_final
+
+    configure_final(runner, by, cpu, aux)
     if ahead:
         logger.info("K31_AR_AHEAD precomputed AttnRes for DSA groups %s", early)
     if tile:

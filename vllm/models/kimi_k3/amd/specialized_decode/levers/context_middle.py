@@ -100,7 +100,7 @@ class Projection:
         finally:
             main.wait_stream(self.branch)
 
-    def arm(self, model, step, outputs, prefix, delta, bank, prior):
+    def arm(self, model, step, outputs, prefix, delta, bank, prior, *, packed=None):
         from vllm.models.kimi_k3.amd.specialized_decode.levers.context_cat import (
             _layout,
         )
@@ -133,9 +133,9 @@ class Projection:
         ):
             return False
         dest = last.wrapper.indexer.topk_indices_buffer
-        return self.pack(last.runner.pull, dest, out, aux, prefix, delta)
+        return self.pack(last.runner.pull, dest, out, aux, prefix, delta, packed=packed)
 
-    def pack(self, state, dest, out, aux, prefix, delta):
+    def pack(self, state, dest, out, aux, prefix, delta, *, packed=None):
         main = torch.cuda.current_stream()
         if (
             self.pending is not None
@@ -152,7 +152,10 @@ class Projection:
             )
         ):
             return False
-        packed = self._pack(prefix, delta, aux)
+        # A final join writes both the snapshot and this private FC
+        # operand before the next selector can start its stream branch.
+        if packed is None:
+            packed = self._pack(prefix, delta, aux)
         self.pending = (
             state,
             dest.data_ptr(),

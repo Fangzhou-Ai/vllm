@@ -1293,7 +1293,12 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                         if outputs is None
                         else outputs[1][len(aux_hidden_states)]
                     )
-                    prefix_delta = delta.with_snapshot(hidden_states, aux)
+                    if layer_idx == 91 and hasattr(delta, "with_context"):
+                        prefix_delta = delta.with_context(
+                            self, step, outputs, hidden_states, aux, aux_hidden_states
+                        )
+                    else:
+                        prefix_delta = delta.with_snapshot(hidden_states, aux)
                 elif outputs is None:
                     aux = hidden_states + delta
                 else:
