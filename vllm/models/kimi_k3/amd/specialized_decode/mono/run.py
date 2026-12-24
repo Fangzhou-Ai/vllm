@@ -506,6 +506,8 @@ class RunBuild:
     # Pair shared-down jobs on an eligible pulled C1 join. The runtime
     # may add the packed inputs and join only after building the base key.
     sd_pair: int = field(default=0, kw_only=True)
+    # Pair router ranking lanes only on admitted C1 AR-ahead joins.
+    route_vote: int = field(default=0, kw_only=True)
     # Runtime-only. The entry computes all immutable AttnRes logits.
     ar_ahead: int = field(default=0, kw_only=True)
     # C1: pair the K1 projections and prefetch the last BF16 chunks
@@ -570,6 +572,8 @@ class RunBuild:
             object.__setattr__(self, "lean", on if lean_on else 0)
         if self.dbt < 0:
             object.__setattr__(self, "dbt", k2.LEAN_ON[2] if lean_on else 0)
+        if self.route_vote not in (0, 1):
+            raise ValueError("KDA route_vote must be 0 or 1")
         if self.ar_ahead not in (0, 1):
             raise ValueError("KDA ar_ahead must be 0 or 1")
         if self.lat_pair not in (0, 1):
@@ -682,6 +686,16 @@ def can_ar_ahead(key: RunBuild, *, write: bool = False) -> bool:
         and key.opt & k2.OPT_TAG_X
         and key.opt & k2.OPT_SENT_FINAL
         and key.opt & k2.OPT_FIN_ONE
+    )
+
+
+def use_route_vote(key: RunBuild) -> bool:
+    """The final DSA, dense prefix and unjoined layers retain the original vote."""
+    return bool(
+        key.route_vote
+        and key.ar_ahead
+        and key.opt & k2.OPT_ROUTE_BOUND
+        and can_ar_ahead(key, write=bool(key.bw))
     )
 
 
@@ -2462,6 +2476,11 @@ def build(key: RunBuild):
         f: RedF
         i: RedI
 
+    route_vote = use_route_vote(key)
+    if route_vote:
+        assert (s, L, TP_, THREADS, WAVES) == (8, 8, 8, 512, 8)
+        assert key.route_wave and (k2b.E, k2b.TOPK) == (896, 16)
+        assert 4 * k2b.vote_payload(192) <= lds_bytes(RedLds)
     if key.ar_ahead:
         assert can_ar_ahead(key, write=bool(key.bw))
         assert (kda.GSL, kda.COLS, kda.HIDDEN, NA) == (7, 128, 7168, 56)
@@ -2625,7 +2644,7 @@ def build(key: RunBuild):
         + (f"_db{dbt_of(key)}" if dbt_of(key) else "")
         + (f"_xp{key.xpad}" if key.xpad else "")
         + (f"_wt{waits_of(key)}" if waits_of(key) else "")
-        + ("_rw1" if key.route_wave else "")
+        + ("_rv1" if route_vote else "_rw1" if key.route_wave else "")
         + ("_dx1" if use_exit_regs(key) else "")
         + ("_ar2" if key.ar_ahead else "")
         + (f"_k2t{key.k2tile}" if key.k2tile else "")
@@ -2867,6 +2886,7 @@ def build(key: RunBuild):
             c["pack_down"] = k2.pack_down_enabled(s, key.opt)
             c["k2tile"] = key.k2tile
             c["route_wave"] = key.route_wave
+            c["route_vote"] = route_vote
             c["route_bound"] = bool(key.opt & k2.OPT_ROUTE_BOUND) and s <= 8
             c["tag_x"] = bool(key.opt & k2.OPT_TAG_X)
             c["batch"] = bool(key.opt & k2.OPT_BATCH)

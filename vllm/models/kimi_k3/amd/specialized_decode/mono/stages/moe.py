@@ -629,6 +629,41 @@ def batch_on(c):
 RANK_UNROLL = 8  # (``plan.k2sync``) candidates compared a round
 
 
+def vote_lane(lane):
+    """Index in the compacted list and the half of the list to count."""
+    return lane % 32, (lane // 32) * 16
+
+
+def vote_payload(dst):
+    """Adjacent ID and sigmoid, above both keys and _route_out's sums."""
+    return 256 + 2 * dst
+
+
+def _paired_vote(mk, lane, red):
+    # Wave-uniform for 16..32 candidates. Lanes q and q+32 read the
+    # same compacted key and vote against disjoint sets of 16 keys.
+    q, first = vote_lane(lane)
+    words = [
+        fx.Vector(
+            fx.ptr_load(
+                red + first + j * 4, result_type=fx.Vector.make_type(4, fx.Float32)
+            )
+        )
+        for j in range(4)
+    ]
+    counts = []
+    for j in range(16):
+        k = fx.Uint32(words[j // 4][j % 4].bitcast(fx.Int32))
+        # Compaction is in expert order. The highest sanitized key
+        # is 0xff800000, so adding one to break a tie cannot wrap.
+        earlier = (first + j < q).select(fx.Int32(1), fx.Int32(0))
+        before = k + fx.Uint32(earlier) > mk
+        counts.append(before.select(fx.Int32(1), fx.Int32(0)))
+    for _ in range(4):
+        counts = [counts[i] + counts[i + 1] for i in range(0, len(counts), 2)]
+    return counts[0] + xshfl(counts[0], 32)
+
+
 @traced
 def _rank_positions(mki, mk, lane, n_c):
     """Candidates occupy lanes in ascending expert order. Ties only need
@@ -697,6 +732,7 @@ def stage_route(c, t, bias_v=None):
     lane, wave, red = c["lane"], c["wave"], c["red"]
     a = c["args"]
     coarse = 16 if c.get("route_bound", False) else 0
+    vote = c.get("route_vote", False)
     route_wave = c.get("route_wave", 0)
     if wave == 0:
         s = c["S"]
@@ -806,11 +842,25 @@ def stage_route(c, t, bias_v=None):
             _route_out(c, t, red, lane < TOPK, rank, me, ms)
         else:
             # the candidates -> red (keys, experts, sigmoids), in expert order
+            if const_expr(vote):
+                # Padded keys must rank after even -infinity. Only wave
+                # zero reads or writes this region until the closing barrier.
+                fx.ptr_store(fx.Float32(0.0), red + lane)
             cbefore = fx.Int32(0)
             for i in range_constexpr(per):
                 cb = ballot(keys[i] >= t0)
                 pos = cbefore + lanes_below(cb, lane)
-                if const_expr(route_wave):
+                if const_expr(vote):
+                    # Keys occupy [0, 64), inactive lanes use [128, 192).
+                    # The packed payload stays entirely above red[192:208].
+                    dst = (keys[i] >= t0).select(pos, lane + 128)
+                    fx.ptr_store(keys[i].bitcast(fx.Float32), red + dst)
+                    pair = fx.Vector.from_elements(
+                        [fx.Int32(lane + 64 * i).bitcast(fx.Float32), sigs[i]],
+                        fx.Float32,
+                    )
+                    fx.ptr_store(pair, red + vote_payload(dst))
+                elif const_expr(route_wave):
                     # Keep the active positions identical. The inactive
                     # lane's private red words never feed a candidate.
                     dst = (keys[i] >= t0).select(pos, lane + 256)
@@ -828,11 +878,28 @@ def stage_route(c, t, bias_v=None):
                 cbefore = cbefore + popcount(cb)
             # lane j: candidate j, its rank = the candidates before it
             q = fx.min(lane, n_c - 1)
+            if const_expr(vote):
+                q = (n_c <= 32).select(fx.min(lane % 32, n_c - 1), q)
             mki = fx.ptr_load(red + q).bitcast(fx.Int32)
             mk = fx.Uint32(mki)
-            me = fx.ptr_load(red + (64 + q)).bitcast(fx.Int32)
-            ms = fx.ptr_load(red + (128 + q))
-            if const_expr(route_wave):
+            if const_expr(vote):
+                pair = fx.Vector(
+                    fx.ptr_load(
+                        red + vote_payload(q),
+                        result_type=fx.Vector.make_type(2, fx.Float32),
+                    )
+                )
+                me, ms = pair[0].bitcast(fx.Int32), pair[1]
+            else:
+                me = fx.ptr_load(red + (64 + q)).bitcast(fx.Int32)
+                ms = fx.ptr_load(red + (128 + q))
+            if const_expr(vote):
+                rank = fx.Int32(0)
+                if unlikely(n_c > 32):
+                    rank = _rank_positions(mki, mk, lane, n_c)
+                else:
+                    rank = _paired_vote(mk, lane, red)
+            elif const_expr(route_wave):
                 rank = _rank_positions(mki, mk, lane, n_c)
             elif const_expr(k2sync()):
                 rank = _rank_bounded(mki, mk, me, n_c)

@@ -102,6 +102,8 @@ def build_overrides(names) -> dict[str, int]:
         raise ValueError("KDA lat_pair must be 0 or 1")
     if out.get("exit_regs", 0) not in (0, 1):
         raise ValueError("KDA exit_regs must be 0 or 1")
+    if out.get("route_vote", 0) not in (0, 1):
+        raise ValueError("KDA route_vote must be 0 or 1")
     if out.get("sd_pair", 0) not in (0, 1):
         raise ValueError("KDA sd_pair must be 0 or 1")
     return out

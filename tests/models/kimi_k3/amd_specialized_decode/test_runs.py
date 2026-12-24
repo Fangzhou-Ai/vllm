@@ -601,6 +601,80 @@ def test_c1_route_wave_guards(monkeypatch):
         replace(base, route_wave=2)
 
 
+def test_c1_route_vote_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer, run
+
+    base = run.RunBuild(
+        tokens=8, qlen=8, nblocks=4, state_len=10, kfast=3, reorder=1, dma_in=1,
+        gate_norm=1, handoff=1, group_heads=1, route_wave=1, sd_pair=1,
+        opt=layer.K2_OPT | layer.K2_OPT_MORE | layer.K2_OPT_EXPERIMENTAL,
+        packed_input=True, join=2, inline_top="a" * 64, exit_regs=1, k2tile=2,
+        exit_pre=0.125, share_off=(layer.extra_peer_end()+255)//256*256+16384,
+    )  # fmt: skip
+    assert not run.use_route_vote(replace(base, ar_ahead=1))
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "route_vote=1")
+    k = replace(base, **build_overrides(f.name for f in fields(base)))
+    assert k.route_vote == 1 and not run.use_route_vote(k)
+    with pytest.raises(ValueError, match="route_vote"):
+        replace(base, route_vote=2)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "route_vote=-1")
+    with pytest.raises(ValueError, match="route_vote"):
+        build_overrides(f.name for f in fields(base))
+
+    for nb in range(1, 9):
+        for write in range(int(nb > 1) + 1):
+            a = replace(k, nblocks=nb, bw=write, ar_ahead=1, snapshot=int(nb >= 7))
+            assert run.use_route_vote(a)
+            assert run.use_route_vote(replace(a, pack_column=122))
+            assert run.k1s_layout(a) == run.k1s_layout(replace(a, route_vote=0))
+    # Terminal 91 -> 92 has no KDA rows or AR-ahead schedule.
+    assert not run.use_route_vote(replace(k, final_join=True, nblocks=8, k2tile=0))
+    active = replace(k, ar_ahead=1)
+    for args in (
+        {"tokens": 16},
+        {"qlen": 4},
+        {"route_wave": 0},
+        {"k2tile": 0},
+        {"inline_top": ""},
+        {"dense_first": True},
+        {"final_join": True},
+        {"timeline": True},
+        {"dbg": True},
+        {"opt": k.opt & ~layer.OPT_ROUTE_BOUND},
+    ):
+        assert not run.use_route_vote(replace(active, **args)), args
+
+
+def test_c1_route_vote_coverage():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
+
+    # Disjoint compacted keys, dummy writes, both payloads and the
+    # existing serial top-16 renormalization. All pair stores are aligned.
+    slots = [*range(64), *range(128, 192)]
+    used = {*slots, *range(192, 208)}
+    for dst in slots:
+        p = moe.vote_payload(dst)
+        assert p % 2 == 0 and 0 <= p < 2048
+        assert p not in used and p + 1 not in used
+        used.update((p, p + 1))
+
+    for n in range(16, 33):
+        keys = [0x007FFFFF, 0xFF800000, 0x7FFFFFFF, 0x80000000] * 8
+        keys[n:] = [0] * (32 - n)
+        order = sorted(range(n), key=lambda j: (-keys[j], j))
+        for i in range(n):
+            rank = 0
+            for lane in (i, i ^ 32):
+                q, first = moe.vote_lane(lane)
+                assert q == i
+                rank += sum(
+                    keys[j] + (j < q) > keys[q] for j in range(first, first + 16)
+                )
+            assert rank == order.index(i)
+
+
 def test_c1_gate_norm_guards(monkeypatch):
     from dataclasses import fields, replace
 
