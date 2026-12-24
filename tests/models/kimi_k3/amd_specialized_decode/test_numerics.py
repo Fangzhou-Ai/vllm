@@ -1410,6 +1410,10 @@ def _kda_run_opt_worker(
             if packed_input is not None:
                 # Same signed BF16 values on both paths. Exercise the full
                 # 12-bit span and signed zero on the four padded rows.
+                if i == 1:
+                    # Chunk 4 also changes between layers. The packed
+                    # route_wave path reconstructs it in K1 GEMV LDS.
+                    w["w_in"][:, 4096:5120].neg_()
                 bits = w["w_in"].view(torch.int16)
                 bits.copy_((bits & -32768) | (bits & 32767).clamp(11776, 15871))
                 bits[0, :4:2] = 11776
@@ -1562,12 +1566,14 @@ def _kda_run_opt_worker(
                 a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
             ), (group_heads, i)
 
-    want = launch(opt, reorder=1, group_heads=1, packed_input=False, **args)
-    got = launch(opt, reorder=1, group_heads=1, packed_input=True, **args)
-    for i, (a, b) in enumerate(zip(got, want)):
-        assert torch.equal(
-            a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
-        ), i
+    for routed in (False, True):
+        packed_args = dict(args, reorder=1, group_heads=1, route_wave=routed)
+        want = launch(opt, packed_input=False, **packed_args)
+        got = launch(opt, packed_input=True, **packed_args)
+        for i, (a, b) in enumerate(zip(got, want)):
+            assert torch.equal(
+                a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+            ), (routed, i)
 
     # Folded DSA at layer 35 precedes a block write. The entry producer
     # reads three blocks, the KDA consumer writes and then uses a fourth.

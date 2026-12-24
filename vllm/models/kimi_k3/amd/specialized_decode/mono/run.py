@@ -1086,19 +1086,70 @@ def exact_bf(ops, q):
     return fx.Vector.from_elements(words, fx.Int32).bitcast(fx.BFloat16)
 
 
+def exact_staging(c, group, q):
+    # A lane owns both the store and the load, with no wave exchange.
+    at = (c["wave"] * 8 + group * 4 + q) * 64 + c["lane"]
+    return c["xl"] + 4 * at
+
+
+def exact_predecode(c, ops0, ops1):
+    """Overlap BF16 reconstruction of the first five chunks with X production.
+
+    Chunks 0..3 stay in registers. Chunk 4 uses 64 KiB of the idle K1
+    GEMV tile. Chunks 5 and 6 depend on the outstanding DMA.
+    """
+    result: list[list[list]] = [[], []]
+    for i in range(5):
+        for group, ops in enumerate((ops0, ops1)):
+            raw = exact_frag(c, group, ops, i)
+            ready = []
+            for q in range(4):
+                v = exact_bf(raw, q).bitcast(fx.Int32)
+                if i == 4:
+                    fx.ptr_store(v, exact_staging(c, group, q))
+                else:
+                    # Empty asm uses keep the unpack ahead of the XRDY poll.
+                    llvm.inline_asm(
+                        None,
+                        [fx.Int32(v[j]).ir_value() for j in range(4)],
+                        "",
+                        "v,v,v,v,~{memory}",
+                        has_side_effects=True,
+                    )
+                    ready.append(v)
+            result[group].append(ready)
+    return result[0] + ops0[5:], result[1] + ops1[5:]
+
+
+def exact_operand(c, group, ops, i, q):
+    if not c["predecode"] or i >= 5:
+        return exact_bf(ops, q)
+    if i == 4:
+        v = fx.Vector(
+            fx.ptr_load(
+                exact_staging(c, group, q), result_type=fx.Vector.make_type(4, fx.Int32)
+            )
+        )
+        return v.bitcast(fx.BFloat16)
+    return ops[q].bitcast(fx.BFloat16)
+
+
 def exact_gemv(c, x, ops0, ops1):
     a = fx.Vector.filled(4, 0.0, fx.Float32)
     b = fx.Vector.filled(4, 0.0, fx.Float32)
     for i in range(7):
-        w0 = exact_frag(c, 0, ops0, i)
-        w1 = exact_frag(c, 1, ops1, i)
+        if c["predecode"] and i < 5:
+            w0, w1 = ops0[i], ops1[i]
+        else:
+            w0 = exact_frag(c, 0, ops0, i)
+            w1 = exact_frag(c, 1, ops1, i)
         for q in range(4):
             v = x[i][q // 2]
             if q % 2:
                 v = kda.native_odd(v)
             v = v.bitcast(fx.BFloat16)
-            a = kda.mfma_bf16(exact_bf(w0, q), v, a)
-            b = kda.mfma_bf16(exact_bf(w1, q), v, b)
+            a = kda.mfma_bf16(exact_operand(c, 0, w0, i, q), v, a)
+            b = kda.mfma_bf16(exact_operand(c, 1, w1, i, q), v, b)
     return a, b
 
 
@@ -1227,7 +1278,7 @@ def native_tiles(c, gi):
 
 @traced
 def native_input(c, gi):
-    """Read X once into registers. No store to xl, one reduction barrier."""
+    """Read X once into registers, with one reduction barrier."""
     tid, lane, wave, red = c["tid"], c["lane"], c["wave"], c["red"]
     on, tls, rtl = c["on"], c["tls"], c["rtl"]
     xp = c.get("xpad", 1)
@@ -1245,6 +1296,8 @@ def native_input(c, gi):
     if const_expr(c["reorder"]):  # noqa: SIM102 - compile-time guard
         if gi < 144:
             native_halo(c, gi, meta)
+    if const_expr(c["predecode"]):
+        ops0, ops1 = exact_predecode(c, ops0, ops1)
     if lane < kda.PER_WAVE:
         c["poll"]([(c["xrdy"], (wave + WAVES * lane) * xp, 1)])
     # All lanes consume only the slices polled by this wave. Its last
@@ -2125,6 +2178,17 @@ def build(key: RunBuild):
         assert max(lds_bytes(UgLds), lds_bytes(DownLds)) <= DMA_BASE
         assert 2 * s * (max(k2b.SI, k2b.LAT) + gemv.LDS_PAD) <= DMA_BASE
         assert DMA_BYTES == WAVES * 2 * 4 * 64 * 16
+    predecode = bool(
+        key.packed_input and key.group_heads and key.route_wave and not key.tail
+    )
+    if predecode:
+        # The previous K2 releases MainLds at the down fold or shared
+        # down barrier. K1 reads X directly into registers. Its staging
+        # starts at MainLds byte zero, while DMA starts inside K2's xl,
+        # after RouteLds. The GEMV reduction barrier ends both lifetimes.
+        size = WAVES * 2 * 4 * 64 * 16
+        assert size <= lds_bytes(K1GemvLds)
+        assert size <= lds_bytes(RouteLds) + DMA_BASE
     total_lds = lds_bytes(Smem) + lds_bytes(RedLds) + lds_bytes(MainLds)
     assert total_lds <= LDS_BYTES, total_lds
     if key.inline_top:
@@ -2142,6 +2206,7 @@ def build(key: RunBuild):
         + (f"_sel{key.inline_top[:10]}" if key.inline_top else "")
         + ("_gh1" if key.group_heads else "")
         + ("_bf13" if key.packed_input else "")
+        + ("_dec5" if predecode else "")
         + ("_xpre1" if key.exit_pre else "")
         + ("_dshare1" if key.share_off else "")
         + (f"_join{key.join}" if key.join else "")
@@ -2254,6 +2319,7 @@ def build(key: RunBuild):
             "reorder": key.reorder,
             "group_heads": key.group_heads,
             "packed_input": key.packed_input,
+            "predecode": predecode,
             "dma": env["xl"] + DMA_BASE // 4 if key.dma_in else None,
             "st_defer": bool(key.std),
             "kfast": key.kfast if L == 8 and key.state_len == 10 else 0,
