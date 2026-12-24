@@ -92,6 +92,33 @@ class Step(NamedTuple):
     attn_metadata: Mapping[str, Any]  # by layer name
     kernels: Mapping[int, Kernel]  # by decoder layer, at this width
 
+    epoch_started: bool = False
+
+    def embed(self, model, ids: torch.Tensor):
+        """The local copy returned to this forward owns the epoch increment."""
+        first = self.kernels.get(0)
+        if (
+            self.width == 8
+            and not self.epoch_started
+            and isinstance(first, WholeLayer)
+            and first.first
+            and first.dense_tail is not None
+            and model.start_layer == 0
+            and first.layer is model.layers[0]
+            and os.getenv("K31_EMBED_EPOCH") == "1"
+        ):
+            from vllm.models.kimi_k3.amd.specialized_decode.runtime.embedding import (
+                try_embed,
+            )
+
+            hidden = try_embed(ids, model.embed_tokens, first.runner)
+            if hidden is not None:
+                logger.info_once(
+                    "K31_EMBED_EPOCH fused target embedding and step start"
+                )
+                return hidden, self._replace(epoch_started=True)
+        return model.embed_input_ids(ids), self
+
     def layer(self, idx: int) -> Callable | None:
         """The kernel replacing decoder layer idx in this step, or None (vLLM's)."""
         kernel = self.kernels.get(idx)

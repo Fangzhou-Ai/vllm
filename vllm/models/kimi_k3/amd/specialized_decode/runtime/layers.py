@@ -423,7 +423,7 @@ class WholeLayer(_Layer):
         layer, runner = self.layer, self.runner
         attn = layer.self_attn
         m: Any = step.attn_metadata[attn.prefix]
-        if self.first:
+        if self.first and not step.epoch_started:
             runner.step_begin()
         conv_state, rstate = self.caches()
         s = prefix_sum.size(0)

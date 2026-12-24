@@ -173,6 +173,7 @@ def replicate_embeddings(*models) -> None:
             return _lookup_rows(input_, _full)
 
         emb.forward = forward
+        emb._sd_lookup = forward
         logger.info(
             "Input embedding replicated: %d x %d (%.2f GiB a rank)",
             full.shape[0],

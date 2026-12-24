@@ -1198,6 +1198,8 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
+            elif step is not None and input_ids is not None:
+                hidden_states, step = step.embed(self, input_ids)
             else:
                 hidden_states = self.embed_input_ids(input_ids)
             residual = None

@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Optional C1 target embedding lookup and step-start operation."""
+
+import torch
+
+from vllm.triton_utils import tl, triton
+
+
+@triton.jit(debug=True)
+def _embed_begin(ids, table, dst, epoch, N: tl.constexpr, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    if pid == 0:
+        tl.store(epoch, (tl.load(epoch).to(tl.int64) + 1).to(tl.int32))
+    row = pid // (7168 // BLOCK)
+    token = tl.load(ids + row)
+    valid = (token >= 0) & (token < N)
+    tl.device_assert(valid, "Kimi C1 embedding index outside vocabulary")
+    token = tl.where(valid, token, 0)
+    lane = tl.arange(0, BLOCK)
+    col = pid % (7168 // BLOCK) * BLOCK + lane
+    vector = tl.load(table + token * 7168 + col)
+    tl.store(dst + pid * BLOCK + lane, vector)
+
+
+def embed_begin(ids, table, epoch):
+    block = 256
+    dst = table.new_empty((8, 7168))
+    _embed_begin[(8 * 7168 // block,)](
+        ids, table, dst, epoch, table.shape[0], block, num_warps=1
+    )
+    return dst
+
+
+def try_embed(ids, embedding, runner):
+    """Only the unmodified replicated BF16 target with a plain mono epoch."""
+    table = getattr(embedding, "_sd_full_weight", None)
+    epoch = runner.epoch
+    if (
+        runner.akr_k1 is not None
+        or runner.akr_k2 is not None
+        or runner.dcp != 1
+        or runner.num_spec != 7
+        or ids.shape != (8,)
+        or ids.dtype != torch.int32
+        or not ids.is_contiguous()
+        or not ids.is_cuda
+        or table is None
+        or getattr(embedding, "_sd_lookup", None) is not embedding.forward
+        or embedding._forward_pre_hooks
+        or embedding._forward_hooks
+        or table.shape != (163840, 7168)
+        or table.dtype != torch.bfloat16
+        or not table.is_contiguous()
+        or table.device != ids.device
+        or epoch.shape != (1,)
+        or epoch.device != ids.device
+        or epoch.dtype != torch.int32
+    ):
+        return None
+    return embed_begin(ids, table, epoch)

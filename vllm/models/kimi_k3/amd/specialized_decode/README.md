@@ -486,3 +486,8 @@ mono/            kernel source
     abi.py       the error-word layout
     wide/        the wide KDA layer launch (adapted from sgl-amd-mono, Apache-2.0)
 ```
+
+`K31_EMBED_EPOCH=1` fuses the target embedding lookup and the mono
+step counter update on eight-row C1 dense-prefix and dense-tail steps
+with a replicated BF16 embedding. Leave this disabled for models with
+embedding hooks or a custom embedding implementation.
