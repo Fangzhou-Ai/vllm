@@ -275,6 +275,52 @@ def test_k1_matches_vllm_ops(
 
 
 @needs_gfx950
+@pytest.mark.parametrize("dim_first", [True, False])
+@pytest.mark.parametrize("nacc", [1, 8])
+def test_k1_dense_prefix(dim_first: bool, nacc: int) -> None:
+    """Layer zero has only an embedding. Save it unchanged and restart the prefix."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import kda
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import HEALTH_WORDS
+
+    w = _kda_inputs(0, nacc, dim_first, 8, 8)
+    w["delta"] = None
+    ref = _kda_reference(w, 0, 8, 8, 0)
+    key = kda.KdaPreBuild(
+        tokens=8,
+        qlen=8,
+        nblocks=0,
+        delta=False,
+        state_len=10,
+        write_idx=0,
+        ar_tok=3,
+        ar_pre=True,
+        g1_early=1,
+        stream_states=True,
+    )
+    core = torch.zeros(8, kda.PROJ, dtype=bf, device="cuda")
+    health = torch.zeros(HEALTH_WORDS, dtype=torch.int32, device="cuda")
+    alarm = torch.zeros(8, dtype=torch.int32, device="cuda")
+    kda.kda_pre(
+        key,
+        **w,
+        core_out=core,
+        scratch=torch.zeros(kda.scratch_bytes(key), dtype=torch.uint8, device="cuda"),
+        layer=0,
+        epoch=torch.ones(1, dtype=torch.int32, device="cuda"),
+        health=health,
+        alarm=alarm.data_ptr(),
+    )
+    torch.accelerator.synchronize()
+    assert not health.any() and not alarm.any()
+    assert torch.equal(w["prefix"], ref["prefix"])
+    assert torch.equal(w["blocks"], ref["blocks"])
+    assert torch.equal(w["blocks"][:, 0], ref["prefix"])
+    for name in ("conv_state", "rstate"):
+        assert _rel_l2(w[name], ref[name]) < 1e-3
+    assert _cos(core, ref["core"]) > COS_MIN
+
+
+@needs_gfx950
 @pytest.mark.parametrize("S, L", [(8, 8), (16, 4), (64, 16)])
 @pytest.mark.parametrize("dim_first", [True, False])
 @pytest.mark.parametrize("nacc", [1, 3])

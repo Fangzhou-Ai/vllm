@@ -650,7 +650,9 @@ def install(decode, kinds: dict[int, str]) -> Runs | None:
         logger.info("%s: no width runs K1 / K2 launches; separate launches", OFF)
         return None
     ref = {
-        i: k for i, k in decode.kernels[widths[0]].items() if isinstance(k, WholeLayer)
+        i: k
+        for i, k in decode.kernels[widths[0]].items()
+        if i in kinds and isinstance(k, WholeLayer)
     }
     why = deployment_reasons(runner, list(ref.values()))
     run: Any = None

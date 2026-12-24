@@ -163,7 +163,38 @@ class SpecializedDecode:
 
     def __init__(self, backbone, config: DecodeConfig):
         tp, dcp = get_tp_group(), get_dcp_group()
-        reasons = weight_reasons(backbone)
+        dense = tp_agree(os.environ.get("K31_DENSE_PREFIX") == "1", tp.cpu_group)
+        if dense and (
+            tp.world_size != 8
+            or backbone.start_layer != 0
+            or backbone.config.first_k_dense_replace != 1
+            or not backbone.config.is_kda_layer(0)
+            or not dsa_model(backbone.config)
+            or dcp.world_size != 1
+            or config.q != 8
+            or config.widths != (8,)
+            or config.wide
+            or not backbone.layers[0].use_attn_residuals
+            or not backbone.layers[0].is_block_write_layer
+            or backbone.layers[0].prev_valid_blocks != 0
+            or backbone.layers[0].block_write_idx != 0
+            or backbone.layers[0].self_attn.get_input_quant_key() is not None
+            or backbone.layers[0].self_attn.use_kda_replayssm
+            or getattr(backbone.layers[0].self_attn, "use_recoverssm", False)
+            or backbone.layers[0]._akr_attn_deferred
+            or backbone.layers[0]._akr_mlp_deferred
+        ):
+            # Fail on every rank via the existing weight agreement below.
+            reasons = [
+                (
+                    "K31_DENSE_PREFIX requires K3.1 C1 K7 TP8 DCP1, BF16 inputs, "
+                    "full reductions and the standard KDA state layout"
+                )
+            ]
+        elif dense:
+            reasons = weight_reasons(backbone, dense_prefix=True)
+        else:
+            reasons = weight_reasons(backbone)
         if dcp.world_size > 1 and (
             dcp.world_size != DCP or dcp.rank_in_group != tp.rank_in_group
         ):
@@ -198,7 +229,7 @@ class SpecializedDecode:
         runner = self.runner = MonoRunner(next(backbone.parameters()).device, m1=m1)
         runner.num_spec = config.q - 1
         runner.interleave = config.interleave
-        runner.first_layer = min(kinds)
+        runner.first_layer = 0 if dense else min(kinds)
         whole = [i for i, kind in kinds.items() if kind == WHOLE]
         runner.kda_prefix = backbone.layers[whole[0]].self_attn.prefix
         if m1:
@@ -228,6 +259,11 @@ class SpecializedDecode:
             }
             for w in config.widths
         }
+        if dense:
+            # Its MLP stays on the original dense kernels. Keep this layer
+            # outside 'kinds' so KDA runs still begin on the first MoE layer.
+            self.kernels[8][0] = WholeLayer(backbone.layers[0], runner, 8)
+            logger.info("K31_DENSE_PREFIX enabled for the first KDA layer")
         self.kda: list[WholeLayer] = [
             k for k in self.kernels[config.widths[0]].values()
             if isinstance(k, WholeLayer)

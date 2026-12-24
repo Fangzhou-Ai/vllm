@@ -361,6 +361,8 @@ class WholeLayer(_Layer):
         from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import kda
 
         q = self.runner.num_spec + 1
+        if self.layer.layer_idx == 0:
+            return [self._k1_key(q, kda.CONV_W - 1 + self.runner.num_spec, False)]
         # the conv state keeps CONV_W - 1 + num_spec entries; a layer after
         # another always has a pending delta
         k1 = self._k1_key(q, kda.CONV_W - 1 + self.runner.num_spec, True)
@@ -388,7 +390,11 @@ class WholeLayer(_Layer):
         qlen = runner.num_spec + 1
         key = self._k1_key(qlen, conv_state.size(-1), prefix_delta is not None)
         core = None
-        if getattr(runner, "akr_k1", None) is not None and not key.ring:
+        if (
+            layer.layer_idx != 0
+            and getattr(runner, "akr_k1", None) is not None
+            and not key.ring
+        ):
             # amd_kernels K1 (VLLM_KIMI_AKR_K1=1); None: the stock launch below
             # (its qlen is the state indices' width: one slot under the ring)
             core = akr_k1k2.k1_launch(
@@ -442,6 +448,23 @@ class WholeLayer(_Layer):
                 ring=attn.replayssm_ring if key.ring else None,
                 **runner.launch_args(),
             )
+        if layer.layer_idx == 0:
+            from vllm.models.kimi_k3.amd.linear import _apply_attn_res
+
+            # Same dense tail and reduction order as forward_attn_residual.
+            # K1 has written the original embedding to block 0. The reduced
+            # attention output starts the next prefix, with no pending delta.
+            prefix_sum = attn.o_proj(core)[0]
+            hidden = _apply_attn_res(
+                prefix_sum,
+                block_residual,
+                layer.mlp_res_proj,
+                layer.mlp_res_norm,
+                1,
+                output_norm=layer.post_attention_layernorm,
+                quant_key=layer.mlp.get_input_quant_key(),
+            )
+            return prefix_sum, block_residual, layer.mlp(hidden)
         if layer.is_block_write_layer:
             # the prefix restarts at the attention's output
             prefix_sum = torch.empty_like(prefix_sum)

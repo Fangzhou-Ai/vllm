@@ -37,7 +37,7 @@ def _need(reasons: list[str]):
     return need
 
 
-def weight_reasons(model) -> list[str]:
+def weight_reasons(model, dense_prefix: bool = False) -> list[str]:
     """``model``: the loaded ``KimiLinearModel``; every kernel layer's weights as
     K1 and K2 read them, and the MoE backend that lays them out. The MLA layers'
     attention is ``mla_weight_reasons``'."""
@@ -51,6 +51,18 @@ def weight_reasons(model) -> list[str]:
     kinds = layer_kinds(model.config)
     if not kinds:
         return ["no layer has an AttnRes latent MoE"]
+    if dense_prefix:
+        first = model.layers[0]
+        H = kda.HIDDEN
+        need("layer 0 input_layernorm", first.input_layernorm.weight, (H,), bf)
+        need("layer 0 residual norm", first.self_attention_res_norm.weight, (H,), bf)
+        need(
+            "layer 0 residual projection",
+            first.self_attention_res_proj.weight,
+            (1, H),
+            bf,
+        )
+        _check_kda(first.self_attn, "layer 0", need, reasons)
     for i, kind in kinds.items():
         if not model.start_layer <= i < model.end_layer:
             continue
@@ -97,17 +109,23 @@ def weight_reasons(model) -> list[str]:
              (1, H), bf)  # fmt: skip
         if kind == FFN:
             continue
-        a = layer.self_attn
-        if a.local_num_heads != kda.NH or a.head_dim != kda.HD or a.conv_size != 4:
-            reasons.append(f"{p}: KDA heads/head_dim/conv_size")
-            continue
-        need(f"{p} in_proj", a.in_proj_qkvgfab.weight, (kda.NPROJ, H), bf)
-        need(f"{p} f_b_proj", a.f_b_proj.weight, (kda.PROJ, kda.HD), bf)
-        need(f"{p} o_norm", a.o_norm.weight, (kda.HD,), bf)
-        need(f"{p} conv1d", a.conv1d.weight.view(-1, 4), (kda.QKV, 4), f32)
-        need(f"{p} A_log", a.A_log.view(-1), (kda.NH,), f32)
-        need(f"{p} dt_bias", a.dt_bias.view(-1), (kda.PROJ,), f32)
+        _check_kda(layer.self_attn, p, need, reasons)
     return reasons
+
+
+def _check_kda(a, p, need, reasons) -> None:
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import kda
+
+    bf, f32, H = torch.bfloat16, torch.float32, kda.HIDDEN
+    if a.local_num_heads != kda.NH or a.head_dim != kda.HD or a.conv_size != 4:
+        reasons.append(f"{p}: KDA heads/head_dim/conv_size")
+        return
+    need(f"{p} in_proj", a.in_proj_qkvgfab.weight, (kda.NPROJ, H), bf)
+    need(f"{p} f_b_proj", a.f_b_proj.weight, (kda.PROJ, kda.HD), bf)
+    need(f"{p} o_norm", a.o_norm.weight, (kda.HD,), bf)
+    need(f"{p} conv1d", a.conv1d.weight.view(-1, 4), (kda.QKV, 4), f32)
+    need(f"{p} A_log", a.A_log.view(-1), (kda.NH,), f32)
+    need(f"{p} dt_bias", a.dt_bias.view(-1), (kda.PROJ,), f32)
 
 
 def mla_weight_reasons(model) -> list[str]:

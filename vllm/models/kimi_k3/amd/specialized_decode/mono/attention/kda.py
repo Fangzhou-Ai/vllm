@@ -1029,16 +1029,20 @@ def stage_tmix(c, t, ld, pw):
                 pv = f4(ld["pre"][r])
         else:
             pv = f4(pw[r])
-        mixed = [fx.Float32(0.0) for _ in range(4)]
-        for src in range_constexpr(ns):
-            wt = fx.ptr_load(red + (WG0 + src))
-            if const_expr(src < nb):
-                v = f4(ld["blk"][r][src])
-            else:
-                v = pv
-            mixed = [mixed[j] + wt * v[j] for j in range(4)]
-        den = fx.ptr_load(red + (WG0 + ns))
-        mixed = [mixed[j] / den for j in range(4)]
+        if const_expr(nb == 0):
+            # A single source has probability one at layer zero.
+            mixed = pv
+        else:
+            mixed = [fx.Float32(0.0) for _ in range(4)]
+            for src in range_constexpr(ns):
+                wt = fx.ptr_load(red + (WG0 + src))
+                if const_expr(src < nb):
+                    v = f4(ld["blk"][r][src])
+                else:
+                    v = pv
+                mixed = [mixed[j] + wt * v[j] for j in range(4)]
+            den = fx.ptr_load(red + (WG0 + ns))
+            mixed = [mixed[j] / den for j in range(4)]
         sq = (
             mixed[0] * mixed[0]
             + mixed[1] * mixed[1]
@@ -1807,11 +1811,16 @@ def build(key: KdaPreBuild):
     ns = key.nblocks + 1
     lay = scratch_layout(key)
     xrow = HIDDEN + LDS_PAD
-    assert 1 <= s <= MAX_S and L <= 16 and key.nblocks >= 1
+    assert 1 <= s <= MAX_S and L <= 16 and key.nblocks >= 0
+    if key.nblocks == 0:
+        # The dense first layer receives the unmodified embedding rows.
+        assert not key.delta and key.write_idx == 0 and s == L == 8
     assert key.inproj >= 0 and key.inproj + key.x_ahead <= PER_WAVE
     # the mix re-reads blocks 0 .. nblocks - 1: none may be this launch's write
     assert vals_all(s, ns) or key.write_idx < 0 or key.write_idx >= key.nblocks
     ar_tok = key.ar_tok if tok_on(s, key.ar_tok) and s <= K1_TOK_ROWS else 0
+    if key.nblocks == 0:
+        ar_tok = 3  # token-owned prefix and one XRDY flag per token
     assert not ar_tok or key.write_idx < 0 or key.write_idx >= key.nblocks
     tok_words = tok_lds_words(s, ns, ar_tok)
 
@@ -1994,7 +2003,14 @@ def build(key: KdaPreBuild):
         c["on"], c["tls"] = on, tls
         stamp_begin(on, tls, tid, TL_POINTS)
         if bid < NA:
-            if const_expr(ar_tok):
+            if const_expr(key.nblocks == 0):
+                # One token per CTA. Save the embedding in block zero and
+                # publish its normalized row to the projection workgroups.
+                if bid < s:
+                    ld = tmix_loads(c, bid)
+                    stage_tmix(c, bid, ld, None)
+                    stamp(on, tls, tid, 3)
+            elif const_expr(ar_tok):
                 tok_stages(c, bid)
             else:
                 if const_expr(key.ar_pre):
