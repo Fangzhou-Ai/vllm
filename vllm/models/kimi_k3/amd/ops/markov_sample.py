@@ -623,53 +623,72 @@ def _run_tp(
         inbox, peers, owner, epoch = exchange
     else:
         inbox = peers = owner = epoch = None
-    for step in range(n_spec):
-        _k31_markov_step_kernel[(1, nv // BLOCK)](
-            slots,
-            spec.input_buffers.input_ids,
-            spec._anchor_idx,
-            tokens,
-            tokens.stride(0),
-            w1,
-            w2,
-            base_logits[:, step],
-            base_logits.stride(0),
-            cache,
-            cache.stride(0),
-            cache.stride(1),
-            row_mapping,
-            idx_map,
-            idx_map.stride(0),
-            sample_pos,
-            sample_pos.stride(0),
-            spec.temperature,
-            spec.seeds,
-            nv,
-            keys,
-            loc,
-            tp_rank * nv,
-            GREEDY=greedy,
-            STEP=step,
-            RANK=w1.shape[1],
-            BLOCK=BLOCK,
-            K_CHUNK=K_CHUNK,
-            NSLOT=nslot,
-            NSUB=NSUB,
-            TP_SPLIT=True,
-            LOCAL_BASE=local_base,
-            inbox_ptr=inbox,
-            peers_ptr=peers,
-            owner_ptr=owner,
-            epoch_ptr=epoch,
-            DIRECT=direct,
-            NKEY=tp_size * NSUB,
-            num_warps=NUM_WARPS,
+    chain = direct and inbox.numel() == 6 * 256
+    if chain and packed and w1.shape[1] == 512 and w2.shape[1] == 512:
+        from vllm.models.kimi_k3.amd.specialized_decode.draft.markov import (
+            _k31_markov_chain,
         )
-        # Retain a final collective (keys or packed logits). Each rank must
-        # finish consuming the inbox before any peer begins the next call.
-        if (not direct and step + 1 < n_spec) or (not packed and step + 1 == n_spec):
-            shard = slots[0, step : step + 1].view(torch.int32)
-            keys = gather(shard).view(torch.uint64)
+
+        logger.info_once("DSpark TP8 fused seven Markov steps with packed logits")
+        _k31_markov_chain[(160,)](
+            inbox, peers, epoch, slots, spec.input_buffers.input_ids, spec._anchor_idx,
+            tokens, w1, w2, base_logits, base_logits.stride(1), idx_map,
+            sample_pos, spec.temperature, spec.seeds, loc, tp_rank, num_warps=4,
+        )  # fmt: skip
+    else:
+        # Different layouts cannot alternate in the same IPC region.
+        if chain:
+            direct = False
+            inbox = peers = owner = epoch = None
+        for step in range(n_spec):
+            _k31_markov_step_kernel[(1, nv // BLOCK)](
+                slots,
+                spec.input_buffers.input_ids,
+                spec._anchor_idx,
+                tokens,
+                tokens.stride(0),
+                w1,
+                w2,
+                base_logits[:, step],
+                base_logits.stride(0),
+                cache,
+                cache.stride(0),
+                cache.stride(1),
+                row_mapping,
+                idx_map,
+                idx_map.stride(0),
+                sample_pos,
+                sample_pos.stride(0),
+                spec.temperature,
+                spec.seeds,
+                nv,
+                keys,
+                loc,
+                tp_rank * nv,
+                GREEDY=greedy,
+                STEP=step,
+                RANK=w1.shape[1],
+                BLOCK=BLOCK,
+                K_CHUNK=K_CHUNK,
+                NSLOT=nslot,
+                NSUB=NSUB,
+                TP_SPLIT=True,
+                LOCAL_BASE=local_base,
+                inbox_ptr=inbox,
+                peers_ptr=peers,
+                owner_ptr=owner,
+                epoch_ptr=epoch,
+                DIRECT=direct,
+                NKEY=tp_size * NSUB,
+                num_warps=NUM_WARPS,
+            )
+            # Retain a final collective (keys or packed logits). Each rank must
+            # finish consuming the inbox before any peer begins the next call.
+            if (not direct and step + 1 < n_spec) or (
+                not packed and step + 1 == n_spec
+            ):
+                shard = slots[0, step : step + 1].view(torch.int32)
+                keys = gather(shard).view(torch.uint64)
     gathered = None if greedy else gather(loc)
     if packed:
         # The AITER wrapper transports 16-byte packs through int32 views.

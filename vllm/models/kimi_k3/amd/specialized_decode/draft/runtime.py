@@ -222,7 +222,7 @@ class DraftRunner:
         own = self.peers.bytes[self.markov_off : self.markov_off + nbytes]
         return own.view(torch.uint64), self.peers.addresses + self.markov_off
 
-    def make_key_exchange(self) -> tuple[torch.Tensor, ...]:
+    def make_key_exchange(self, *, chain: bool = False) -> tuple[torch.Tensor, ...]:
         """Call once before capture, with the persistent Markov option off.
 
         The constructor already initialized the uncached peer region to
@@ -230,8 +230,11 @@ class DraftRunner:
         Allocate this state once per runner so every captured graph uses
         the same counter. Its final collective orders successive calls.
         """
-        inbox, peers = self.markov_mbox(8 * 8 * 8)
-        assert inbox.numel() == 64 and inbox.data_ptr() % 8 == 0
+        # Reserve a separate pitch per intermediate step. Each row has
+        # 160 program maxima and eight TP maxima at the start of its 256 words.
+        words = 6 * 256 if chain else 64
+        inbox, peers = self.markov_mbox(words * 8)
+        assert inbox.numel() == words and inbox.data_ptr() % 8 == 0
         assert peers.numel() == 8 and peers.dtype == torch.int64
         owner = torch.full((8,), -1, dtype=torch.int32, device=inbox.device)
         epoch = torch.zeros(1, dtype=torch.int32, device=inbox.device)
@@ -880,7 +883,12 @@ def setup(spec) -> None:
         and os_flag("K31_LOCAL_MARKOV_EXCHANGE", "0") == "1"
     )
     if tp_agree(direct, group):
-        mono.key_exchange = mono.runner.make_key_exchange()
+        chain = tp_agree(
+            os_flag("K31_MARKOV_CHAIN", "0") == "1"
+            and os_flag("K31_PACK_LAST", "0") == "1",
+            group,
+        )
+        mono.key_exchange = mono.runner.make_key_exchange(chain=chain)
         logger.info("DSpark compact TP8 Markov graph exchange initialized")
     spec._draft_mono = mono
     model.model.forward = mono.forward

@@ -1104,16 +1104,26 @@ def test_draft_post_tp8_bench(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _compact_exchange_checks(
-    runner, comm, markov_sample, device, rank, cpu_group, repeats=64, skew_ms=5
+    runner,
+    comm,
+    markov_sample,
+    device,
+    rank,
+    cpu_group,
+    repeats=64,
+    skew_ms=5,
+    *,
+    chain=False,
 ):
     """Alternate two graphs sharing only the runner's exchange state."""
-    exchange = runner.make_key_exchange()
+    exchange = runner.make_key_exchange(chain=chain)
     inbox, peers, owner, epoch = exchange
-    assert inbox.shape == (64,) and peers.shape == (8,)
+    size = 6 * 256 if chain else 64
+    assert inbox.shape == (size,) and peers.shape == (8,)
     assert not (inbox.view(torch.int64) != -1).any()
     assert not (owner != -1).any() and epoch.item() == 0
     assert int(peers[rank].item()) == inbox.data_ptr()
-    guard = runner.markov_mbox(1024)[0][64:].view(torch.int64)
+    guard = runner.markov_mbox((size + 64) * 8)[0][size:].view(torch.int64)
     assert not (guard != -1).any()
     tag = 0x3FFA
     epoch.fill_(tag)  # Cross the 14-bit wrap on the fifth invocation.
@@ -1138,6 +1148,12 @@ def _compact_exchange_checks(
 
     def check_state(expected):
         assert epoch.item() == expected
+        if chain:
+            words = inbox.view(torch.int64).reshape(6, 256)
+            used = (expected - 1) % 0x3FFF
+            assert (((words[:, :168] >> 50) & 0x3FFF) == used).all()
+            assert (words[:, 168:] == -1).all() and (guard == -1).all()
+            return
         assert (owner[1:7] == expected).all()
         assert owner[0].item() == owner[7].item() == -1
         words = inbox.view(torch.int64).reshape(8, 8)
@@ -1155,8 +1171,8 @@ def _compact_exchange_checks(
 
     pairs = []
     rng = torch.Generator(device=device).manual_seed(2232 + rank)
-    for greedy in (False, True):
-        spec = _markov_spec(device, greedy, seed=142 + int(greedy))
+    for index, greedy in enumerate((False, not chain)):
+        spec = _markov_spec(device, greedy, seed=142 + index)
         ref, got = _fresh(spec), _fresh(spec)
         local = _randn(rng, 1, NSPEC, VOCAB // 8)
         sample(ref, local, False)
@@ -1222,6 +1238,14 @@ def _compact_exchange_worker(
     comm = AiterCustomAllreduce(cpu_group, device)
     try:
         _compact_exchange_checks(runner, comm, markov_sample, device, rank, cpu_group)
+        torch.accelerator.synchronize()
+        dist.barrier(group=cpu_group)
+        runner.markov_mbox(6 * 256 * 8)[0].view(torch.int64).fill_(-1)
+        torch.accelerator.synchronize()
+        dist.barrier(group=cpu_group)
+        _compact_exchange_checks(
+            runner, comm, markov_sample, device, rank, cpu_group, chain=True
+        )
     finally:
         comm.close()
         runner.peers.close()
