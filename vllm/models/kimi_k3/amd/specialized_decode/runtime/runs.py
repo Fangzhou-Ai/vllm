@@ -94,6 +94,8 @@ def build_overrides(names) -> dict[str, int]:
             )
         out[name] = int(value)
     # Reject bad values while install() can still agree on fallback.
+    if out.get("exit_regs", 0) not in (0, 1):
+        raise ValueError("KDA exit_regs must be 0 or 1")
     if out.get("sd_pair", 0) not in (0, 1):
         raise ValueError("KDA sd_pair must be 0 or 1")
     return out

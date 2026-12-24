@@ -631,6 +631,84 @@ def test_c1_gate_norm_guards(monkeypatch):
         assert [divmod(t, 16) for t in panels] == [(token, q) for q in range(8)]
 
 
+def test_c1_exit_regs_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer, run
+
+    base = run.RunBuild(
+        tokens=8, qlen=8, nblocks=4, state_len=10, kfast=3, reorder=1, dma_in=1,
+        gate_norm=1, handoff=1, group_heads=1, route_wave=1, sd_pair=1,
+        opt=layer.K2_OPT | layer.K2_OPT_MORE | layer.OPT_LATR4,
+    )  # fmt: skip
+    assert base.exit_regs == 0
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "exit_regs=1")
+    requested = replace(base, **build_overrides(f.name for f in fields(base)))
+    assert requested.exit_regs == 1 and not run.use_exit_regs(requested)
+    with pytest.raises(ValueError, match="exit_regs"):
+        replace(base, exit_regs=4)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "exit_regs=-1")
+    with pytest.raises(ValueError, match="exit_regs"):
+        build_overrides(f.name for f in fields(base))
+
+    offset = (layer.extra_peer_end() + 255) // 256 * 256 + 16384
+    active = replace(
+        requested,
+        packed_input=True,
+        join=2,
+        inline_top="a" * 64,
+        exit_pre=0.125,
+        share_off=offset,
+    )
+    assert run.use_exit_regs(active)
+    pre = run.exit_build(active)
+    assert pre == run.exit_build(replace(active, exit_regs=0))
+    assert pre.idx and pre.tiled and pre.pair_iq and pre.score_ctas == 256
+    assert pre.iw_scale == active.exit_pre
+    for args in (
+        {"exit_regs": 0},
+        {"sd_pair": 0},
+        {"share_off": 0},
+        {"exit_pre": 0},
+        {"packed_input": False},
+        {"join": 1},
+        {"inline_top": ""},
+        {"tokens": 16},
+        {"qlen": 4},
+        {"timeline": True},
+        {"dbg": True},
+    ):
+        assert not run.use_exit_regs(replace(active, **args)), args
+
+
+def test_c1_exit_regs_layout():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre as d
+
+    # A lane reads eight BF16s. DPP forwards the odd fragment from lane + 8.
+    for width in (d.HIDDEN, d.QL):
+        per, chunks = d.gemv.chunks(width)
+        assert chunks * 128 == width
+        for wave in range(d.WAVES):
+            for i in range(per):
+                ch = wave + d.WAVES * i
+                if ch >= chunks:
+                    assert width == d.QL and i == 1 and wave >= 4
+                    continue
+                for lane in range(64):
+                    for pair in range(2):
+                        k = pair * 64 + (lane // 16) * 8 + (lane % 16 // 8) * 32
+                        word = d.wave_word(ch, pair, lane)
+                        assert word * 2 == d.kda.native_ix(ch, lane % 8, k)
+                        assert 0 <= word <= 8 * width // 2 - 4
+
+    workers = range(d.QB0, 192)
+    assert sorted(map(d.shared_qb_worker, workers)) == list(workers)
+    assert d.NORM_FIRST == 179
+    for bid in range(d.NORM_FIRST, d.NORM_FIRST + 8):
+        task = d.shared_qb_worker(bid) - d.QB0
+        assert task % d.QB_SUB >= d.NOPE // d.ROWS
+
+
 def test_c1_sd_pair_guards(monkeypatch):
     from dataclasses import fields, replace
 

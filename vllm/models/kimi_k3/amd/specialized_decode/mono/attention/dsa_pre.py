@@ -52,6 +52,7 @@ from aiter.ops.flydsl.kernels.mqa_logits.pa_mqa_logits_fp4_rowgroup import (
     _permlane_swap,
     _vop,
 )
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import Int32, Int64, T
@@ -456,13 +457,80 @@ def proj_loads(c, task):
     return gemv.loads(c["lane"], c["wave"], w, row0, HIDDEN)
 
 
+def wave_word(chunk, pair, lane):
+    """Four dwords per lane in kda.native_ix order."""
+    return (chunk * 128 + pair * 64 + lane) * 4
+
+
+def wave_regs(c, src, k):
+    """Two packed BF16 loads per 128-column chunk, in native_ix order."""
+    # End the wave-local flag polling region before consuming X or QC.
+    llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
+    desc = rsrc(src)
+    per, n = gemv.chunks(k)
+    xs = []
+    for i in range(per):
+        ch = c["wave"] + WAVES * i
+        if per * WAVES != n:
+            ch = fx.min(ch, n - 1)
+        xs.append(
+            [
+                fx.Vector(
+                    bo.buffer_load(
+                        desc,
+                        wave_word(ch, p, c["lane"]),
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=CM_DEV,
+                    )
+                )
+                for p in range(2)
+            ]
+        )
+    # Keep every load ahead of the MFMA dependency chain.
+    rocdl.sched_barrier(0)
+    return xs
+
+
+def wave_mm(c, k, xs, ops):
+    """Identical 16x16x32 inputs for the eight live columns of each MFMA."""
+    acc = fx.Vector.filled(4, 0.0, fx.Float32)
+    per, n = gemv.chunks(k)
+    for i in range(per):
+        live = c["wave"] + WAVES * i < n
+        for q in range(4):
+            v = xs[i][q // 2]
+            if q % 2:
+                v = kda.native_odd(v)
+            # The clamped second Q_C load on waves 4..7 is padding.
+            if per * WAVES != n:
+                v = fx.Vector.from_elements(
+                    [live.select(v[d], fx.Int32(0)) for d in range(4)], fx.Int32
+                )
+            acc = kda.mfma_bf16(
+                ops[i][q].bitcast(fx.BFloat16), v.bitcast(fx.BFloat16), acc
+            )
+    return acc
+
+
+@traced
+def wait_wave_qc(c):
+    # All lanes read the same tokens after their own wave has acquired them.
+    if c["lane"] < 8:
+        c["poll"]([(c["qcr"], c["lane"], 1)])
+
+
 @traced
 def stage_proj(c, task, ops, t0, n):
     """Task ``task`` against the LDS x (tokens t0 .. t0 + n): q_c | kv_c | k_pe
     rows -> QA, wk rows -> IKR, wv rows -> ``iv_out``, g rows -> the gate."""
     tid, lane, wave, red = c["tid"], c["lane"], c["wave"], c["red"]
     a = c["args"]
-    acc = gemv.mfmas(lane, wave, c["xl"], HIDDEN + LDS_PAD, HIDDEN, n, ops)
+    if const_expr(c.get("native_x", False)):
+        x = wave_regs(c, c["xbuf"], HIDDEN)
+        acc = wave_mm(c, HIDDEN, x, ops)
+    else:
+        acc = gemv.mfmas(lane, wave, c["xl"], HIDDEN + LDS_PAD, HIDDEN, n, ops)
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
     r2 = tid % 8
@@ -506,10 +574,17 @@ def gemv_tasks(c, gi):
     """Gemv CTA ``gi``: task gi (weights issued before x lands)."""
     s, on, tls, tid = c["S"], c["on"], c["tls"], c["tid"]
     ops0 = proj_loads(c, gi)
-    kda.wait_x(c)
-    for t0, n in gemv.token_tiles(s, XT):
-        kda.load_x(c, t0, n)
-        stage_proj(c, gi, ops0, t0, n)
+    if const_expr(c.get("native_x", False)):
+        # Each wave acquires just its seven chunks. No other wave
+        # consumes the corresponding registers before the reduction.
+        if c["lane"] < HIDDEN // (WAVES * gemv.KCH):
+            c["poll"]([(c["xrdy"], c["wave"] + WAVES * c["lane"], 1)])
+        stage_proj(c, gi, ops0, 0, 8)
+    else:
+        kda.wait_x(c)
+        for t0, n in gemv.token_tiles(s, XT):
+            kda.load_x(c, t0, n)
+            stage_proj(c, gi, ops0, t0, n)
     stamp(on, tls, tid, 4)
 
 
@@ -643,11 +718,15 @@ def stage_norm(c, t):
         kw = ld_bf4(a["kv_nw"], fx.max(tid - QL // 4, 0) * 4)
     qn = [bf16r(v[j] * rq * nw[j]) for j in range(4)]
     kn = [bf16r(v[j] * rkv * kw[j]) for j in range(4)]
+    reg_qc = c.get("native_x", False)
     if is_q:
+        at_q = t * QL + tid * 4
+        if const_expr(reg_qc):
+            at_q = kda.native_ix(tid // 32, t, (tid % 32) * 4)
         bo.buffer_store(
             bf4_words(qn),
             rsrc(c["qc"]),
-            (t * QL + tid * 4) // 2,
+            at_q // 2,
             cache_modifier=CM_DEV,
         )
     if const_expr(early_qc):
@@ -750,10 +829,17 @@ def stage_qb(c, task, ops):
     a = c["args"]
     h = task // QB_SUB
     sub = task % QB_SUB
-    wait_qc(c)
+    if const_expr(c.get("native_x", False)):
+        wait_wave_qc(c)
+    else:
+        wait_qc(c)
     for t0, n in gemv.token_tiles(s):
-        gemv.dev_rows_to_lds(tid, c["qc"], QL, n, c["xl"], QCROW, t0=t0)
-        acc = gemv.mfmas(lane, wave, c["xl"], QCROW, QL, n, ops)
+        if const_expr(c.get("native_x", False)):
+            xs = wave_regs(c, c["qc"], QL)
+            acc = wave_mm(c, QL, xs, ops)
+        else:
+            gemv.dev_rows_to_lds(tid, c["qc"], QL, n, c["xl"], QCROW, t0=t0)
+            acc = gemv.mfmas(lane, wave, c["xl"], QCROW, QL, n, ops)
         fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
         gpu.barrier()
         r2 = tid % 8
@@ -822,11 +908,20 @@ def paired_iq(c, pair, left, right, lds_qc=False):
     order. A 16-lane group then owns all 32 outputs for one token.
     """
     tid, lane, wave, red = c["tid"], c["lane"], c["wave"], c["red"]
-    if const_expr(not lds_qc):
-        wait_qc(c)
-        gemv.dev_rows_to_lds(tid, c["qc"], QL, 8, c["xl"], QCROW)
-    a = gemv.mfmas(lane, wave, c["xl"], QCROW, QL, 8, left)
-    b = gemv.mfmas(lane, wave, c["xl"], QCROW, QL, 8, right)
+    if const_expr(c.get("native_x", False)):
+        # The 16 workers shared with Q_B already acquired Q_C in
+        # stage_qb. Reload in the same waves after the Q_B reduction.
+        if const_expr(not lds_qc):
+            wait_wave_qc(c)
+        xs = wave_regs(c, c["qc"], QL)
+        a = wave_mm(c, QL, xs, left)
+        b = wave_mm(c, QL, xs, right)
+    else:
+        if const_expr(not lds_qc):
+            wait_qc(c)
+            gemv.dev_rows_to_lds(tid, c["qc"], QL, 8, c["xl"], QCROW)
+        a = gemv.mfmas(lane, wave, c["xl"], QCROW, QL, 8, left)
+        b = gemv.mfmas(lane, wave, c["xl"], QCROW, QL, 8, right)
     if (lane & 15) < 8:
         fx.ptr_store(a, red + (wave * 64 + lane) * 4)
         fx.ptr_store(b, red + (wave * 64 + lane + 8) * 4)
@@ -1220,6 +1315,35 @@ def shared_task(bid, rank):
     return (bid - NA) * 8 + rank
 
 
+# First idle CTA after the shared projection workers. Move all eight
+# normalizations here, off the critical path of the preceding AttnRes.
+NORM_FIRST = NA + 17 + GEMV_TASKS - IK0
+
+
+def shared_qb_worker(bid):
+    """Give the eight norm CTAs RoPE tasks that do not feed W_UK."""
+
+    def choose(pred, yes, no):
+        if isinstance(pred, bool):
+            return yes if pred else no
+        return pred.select(yes, no)
+
+    # Swap 168 with 179 and 169..171 with 184..186.
+    return choose(
+        bid == 168,
+        bid + 11,
+        choose(
+            bid == 179,
+            bid - 11,
+            choose(
+                (bid >= 169) & (bid < 172),
+                bid + 15,
+                choose((bid >= 184) & (bid < 187), bid - 15, bid),
+            ),
+        ),
+    )
+
+
 @traced
 def shared_projections(c, rank):
     """One complete 16-row QKV_A task per worker and no cross-rank sums."""
@@ -1232,16 +1356,19 @@ def shared_projections(c, rank):
             gemv_tasks(c, task)
     if (bid >= NA + 17) & (bid < NA + 17 + GEMV_TASKS - IK0):
         gemv_tasks(c, IK0 + bid - NA - 17)
-    if bid < 8:
-        stage_norm(c, bid)
+    native = c.get("native_x", False)
+    norm = bid - NORM_FIRST if native else bid
+    owns_norm = ((norm >= 0) & (norm < 8)) if native else bid < 8
+    if owns_norm:
+        stage_norm(c, norm)
         # Only this CTA reads the token. The poll precedes block_sum2's
         # barriers, including lanes that reuse the RoPE or index key words.
         # Clear every tag even if a graph later skips a full epoch cycle.
-        rearm_sent4(c["qa"], [bid * QKV_A + tid * 4])
+        rearm_sent4(c["qa"], [norm * QKV_A + tid * 4])
         if tid < ROPE // 4:
-            rearm_sent4(c["qa"], [bid * QKV_A + QL + KVL + tid * 4])
+            rearm_sent4(c["qa"], [norm * QKV_A + QL + KVL + tid * 4])
         if tid < IKD // 4:
-            rearm_sent4(c["ikr"], [bid * IKD + tid * 4])
+            rearm_sent4(c["ikr"], [norm * IKD + tid * 4])
     # Pairs 0..127 on 192..255 and 0..63. Only the first 16 share Q_B,
     # avoiding the busy front workers. Every CTA publishes IDR once.
     pair = first_task(bid, 192)
@@ -1261,7 +1388,8 @@ def shared_projections(c, rank):
         stage_uk(c, bid - UK0, ws)
     if (bid >= QB0) & (bid < 192):
         publish(c["put"], c["idr"], bid, fx.Int32(1), tid == 0)
-        stage_qb(c, bid - QB0, qb_loads(c, bid - QB0))
+        qid = shared_qb_worker(bid) if native else bid
+        stage_qb(c, qid - QB0, qb_loads(c, qid - QB0))
 
 
 @traced

@@ -497,6 +497,8 @@ class RunBuild:
     # word), 2 the K1 body's mix (its in-norm weight; not shown to pay).
     # -1 (default): 1 when ``opt`` has ``layer.OPT_WAITS``, else 0
     waits: int = -1
+    # Wave-local activations for shared C1 DSA exits with sd_pair.
+    exit_regs: int = field(default=0, kw_only=True)
     # Pair shared-down jobs on an eligible pulled C1 join. The runtime
     # may add the packed inputs and join only after building the base key.
     sd_pair: int = field(default=0, kw_only=True)
@@ -560,6 +562,8 @@ class RunBuild:
             object.__setattr__(self, "lean", on if lean_on else 0)
         if self.dbt < 0:
             object.__setattr__(self, "dbt", k2.LEAN_ON[2] if lean_on else 0)
+        if self.exit_regs not in (0, 1):
+            raise ValueError("KDA exit_regs must be 0 or 1")
         if self.sd_pair not in (0, 1):
             raise ValueError("KDA sd_pair must be 0 or 1")
         if self.waits < 0:
@@ -1942,6 +1946,13 @@ def can_start_exit(key):
     )
 
 
+def use_exit_regs(key: RunBuild) -> bool:
+    """Keep the private X and Q_C layout local to a scored, shared C1 exit."""
+    return bool(
+        key.exit_regs and key.exit_pre > 0 and key.share_off and use_sd_pair(key)
+    )
+
+
 def exit_build(key):
     return dsa_pre.DsaPreBuild(
         tokens=8,
@@ -1964,7 +1975,7 @@ def exit_fields(env, row):
 
 
 @traced
-def dsa_exit(env, key, cp, row, share_off):
+def dsa_exit(env, key, cp, row, share_off, native_x):
     """Finish the last K2 in the following DSA projection.
 
     Keep the KDA prefix ownership (same CTA, thread, source count and
@@ -1999,6 +2010,7 @@ def dsa_exit(env, key, cp, row, share_off):
         "idx": key.idx,
         "iw_scale": key.iw_scale,
         "score_ctas": key.score_ctas,
+        "native_x": native_x,
         "pair_iq": key.pair_iq,
         # Same-grid consumers can run on a different XCD. The writer
         # must use device scope as well as draining before publication.
@@ -2208,6 +2220,12 @@ def build(key: RunBuild):
         assert key.reorder and key.nblocks <= 8 and not key.dbg
         assert len(dsa_pre.EXIT_FIELDS) <= ROW_WORDS
         assert dsa_pre.uk_tpad(s) <= 16 and kda.vals_all(s, ns, s * COLS * 4)
+    if use_exit_regs(key):
+        assert (HIDDEN, dsa_pre.QL, WAVES, gemv.KCH) == (7168, 1536, 8, 128)
+        assert gemv.token_tiles(s, dsa_pre.XT) == gemv.token_tiles(s) == [(0, 8)]
+        assert (dsa_pre.QB_SUB, dsa_pre.NORM_FIRST) == (12, 179)
+        pre = exit_build(key)
+        assert pre.idx and pre.tiled and pre.pair_iq and pre.score_ctas == BLOCKS
     if key.share_off:
         assert key.share_off == (k2.extra_peer_end() + 255) // 256 * 256 + 16384
         assert key.inline_top and key.exit_pre > 0 and key.join == 2
@@ -2455,6 +2473,7 @@ def build(key: RunBuild):
         + (f"_xp{key.xpad}" if key.xpad else "")
         + (f"_wt{waits_of(key)}" if waits_of(key) else "")
         + ("_rw1" if key.route_wave else "")
+        + ("_dx1" if use_exit_regs(key) else "")
         + ("_gn1" if key.gate_norm else "")
         + ("_dense0compact" if key.dense_first else "")
         + ("_ns" if key.stream_states else "")
@@ -2802,7 +2821,14 @@ def build(key: RunBuild):
             "tls": env["tls"] + (n - 1) * TL_POINTS + TL_K2,
         }
         if const_expr(key.exit_pre):
-            dsa_exit(env, exit_build(key), c, n * ROW_WORDS, key.share_off)
+            dsa_exit(
+                env,
+                exit_build(key),
+                c,
+                n * ROW_WORDS,
+                key.share_off,
+                use_exit_regs(key),
+            )
         else:
             if (bid >= k2b.RED0) & (bid < k2b.RED0 + k2b.RED_TASKS):
                 k2b.stage_reduce(c, bid - k2b.RED0)
