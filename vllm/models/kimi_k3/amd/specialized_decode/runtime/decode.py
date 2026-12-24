@@ -342,6 +342,12 @@ class SpecializedDecode:
         }
         for build in builds:
             compile_build(build)
+        if dense_tail and tp_agree(
+            os.environ.get("K31_DENSE_PAIR") == "1", tp.cpu_group
+        ):
+            pair_layer = self.kernels[8][0]
+            assert isinstance(pair_layer, WholeLayer)
+            pair_layer.prepare_dense_pair(tp.cpu_group)
         self.runs = install_runs(self, kinds)
         if 8 in dsa and runner.dcp == 1 and runner.world == 8:
             from .pull import configure

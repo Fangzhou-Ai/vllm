@@ -1006,6 +1006,8 @@ def stage_tmix(c, t, ld, pw):
     xp = c.get("xpad", 1)
     assert 8 * ns * 2 <= WG0 and WG0 + ns < MS0 and MS0 + NA <= MG0
     tag_x = c.get("tag_x", False)
+    native = c.get("native_x", False)
+    assert not native or (not tag_x and nb == 0 and c["S"] == 8)
     local = c["ar_tok"] == 1
     own = c.get("tk_own", False)
     reset = c.get("reset", False)
@@ -1070,7 +1072,10 @@ def stage_tmix(c, t, ld, pw):
         wn = f4(ld["wn"][r])
         xw = bf4_words([mixed[j] * rs * wn[j] for j in range(4)])
         if mine:
-            at = (t * HIDDEN + col) // 2
+            if const_expr(native):
+                at = native_ix(col // COLS, t, col % COLS) // 2
+            else:
+                at = (t * HIDDEN + col) // 2
             if const_expr(tag_x):
                 c["put_words"](c["xt"], at, [xw[0], xw[1]])
             bo.buffer_store(xw, rsrc(c["xbuf"]), at, cache_modifier=CM_DEV)

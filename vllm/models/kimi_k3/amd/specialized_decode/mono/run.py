@@ -1365,9 +1365,17 @@ def native_input(c, gi):
             native_halo(c, gi, meta)
     if const_expr(c["predecode"]):
         ops0, ops1 = exact_predecode(c, ops0, ops1)
-    if lane < kda.PER_WAVE:
-        c["poll"]([(c["xrdy"], (wave + WAVES * lane) * xp, 1)])
-    # All lanes consume only the slices polled by this wave. Its last
+    # The single-source layer-zero RMS publishes one full row per token.
+    # Every consumer wave reads columns from all eight rows. Other K1
+    # launches publish one flag per 128-column slice.
+    token_x = c.get("token_x", False)
+    if const_expr(token_x):
+        if lane < 8:
+            c["poll"]([(c["xrdy"], lane * xp, 1)])
+    else:
+        if lane < kda.PER_WAVE:
+            c["poll"]([(c["xrdy"], (wave + WAVES * lane) * xp, 1)])
+    # All lanes consume only the words polled by this wave. Its last
     # weight chunks have the same owner. Complete DMA before the LDS reads.
     llvm.inline_asm(None, [], "s_waitcnt vmcnt(0)", "~{memory}", has_side_effects=True)
     x = native_x_reads(c)

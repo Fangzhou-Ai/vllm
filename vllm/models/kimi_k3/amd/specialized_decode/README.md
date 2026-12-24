@@ -255,6 +255,16 @@ lacks a compatible layout or fails compilation, all ranks retain the
 ordinary exit for that layer. Prefill and standalone DSA stay unchanged.
 Restart the engine after changing weights or graph settings.
 
+For the C1 layer-zero pair, add `K31_DENSE_PAIR=1` on every TP rank with
+`K31_DENSE_PREFIX=1`, `K31_DENSE_TAIL=1` and `VLLM_KIMI_SD_K1_AR=1`.
+A single launch runs the eight-row KDA projection and dense MLP.
+It retains a lossless BF16 projection (74,651,136 bytes) and a private
+781,312-byte scratch buffer on each rank. Look for
+`K31_DENSE_PAIR enabled on layer zero` at startup. The two existing
+launches remain active if any rank has an incompatible input layout,
+cannot pack all rows with 12-bit differences or fails kernel setup.
+The embedding and epoch advance, prefill and following KDA run are unchanged.
+
 With `K31_INDEX_TP8=1`, also set `K31_INDEX_DIRECT=1` to gather straight
 into the top-k buffer. This requires the AITER sampled top-k path and
 its registered or staged IPC all-gather. The ordinary gather followed by

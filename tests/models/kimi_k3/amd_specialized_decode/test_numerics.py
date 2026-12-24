@@ -1194,6 +1194,99 @@ def _dense_tail_check(runner, rank, device):
         assert _cos(out, expected) > COS_MIN
         assert not runner.health.any() and not runner.flags.any()
 
+    _dense_pair_check(runner, key, w, core, prefix, out)
+
+
+def _dense_pair_check(runner, tail, weights, core, prefix, out):
+    """The fused layer must match both state updates and both returned tensors."""
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import dense, dense_pair
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import kda
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.bf16_pack import PackedInput
+
+    k = kda.KdaPreBuild(
+        tokens=8,
+        qlen=8,
+        nblocks=0,
+        delta=False,
+        state_len=10,
+        write_idx=0,
+        ar_tok=3,
+        ar_pre=True,
+        g1_early=1,
+        stream_states=True,
+    )
+    pair = dense_pair.option(k, tail)
+    assert pair is not None
+    for changes in (
+        {"delta": True},
+        {"tiled": True},
+        {"ring": True},
+        {"state_len": 9},
+        {"write_idx": -1},
+        {"g1_early": 0},
+        {"nblocks": 1},
+    ):
+        assert dense_pair.option(replace(k, **changes), tail) is None
+    for build in (k, pair):
+        _launch_together(build)
+    arena = torch.zeros(
+        dense_pair.work_bytes(pair), dtype=torch.uint8, device=out.device
+    )
+    layers = _kda_inputs(0, 1, False, 8, 8)
+    layers["delta"] = None
+    embedding, blocks = layers["prefix"], layers["blocks"]
+    # Include the full signed BF16 magnitude span accepted by the codec.
+    bits = layers["w_in"].view(torch.int16)
+    bits.copy_((bits & -32768) | (bits & 32767).clamp(11776, 15871))
+    bits[0, :4:2] = 11776
+    bits[0, 1:4:2] = 15871
+    bits[-4:] &= -32768
+    packed = PackedInput.prepare(layers["w_in"])
+    inputs = {
+        n: v
+        for n, v in layers.items()
+        if n
+        not in (
+            "delta",
+            "prefix",
+            "blocks",
+            "ares_nw",
+            "ares_qk",
+        )
+    }
+    inputs["w_in"] = packed.for_weight(layers["w_in"])
+    results = (prefix, out, blocks, layers["conv_state"], layers["rstate"])
+    stock = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(stock):
+        runner.step_begin()
+        kda.kda_pre(k, **layers, core_out=core, layer=0, **runner.launch_args())
+        dense.launch(tail, runner, core, blocks, weights, prefix, out)
+    fused = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(fused):
+        runner.step_begin()
+        dense_pair.launch(
+            pair, runner, arena, embedding, blocks, weights, prefix, out, **inputs
+        )
+    for n in (1, 8):
+        layers["num_acc"].fill_(n)
+        embedding.mul_(0.75)
+        before = [x.clone() for x in results[2:]]
+        stock.replay()
+        ref = [x.clone() for x in results]
+        for x, initial in zip(results[2:], before):
+            x.copy_(initial)
+        prefix.fill_(float("nan"))
+        out.fill_(float("nan"))
+        fused.replay()
+        assert torch.equal(blocks[:, 0], embedding)
+        for x, y in zip(results, ref, strict=True):
+            assert torch.equal(
+                x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8)
+            )
+        assert not runner.health.any() and not runner.flags.any()
+
 
 @ray.remote(num_gpus=1, max_calls=1)
 def _k2_worker(
@@ -2051,11 +2144,11 @@ def test_m1a_pad_through_aiter_cprr(monkeypatch: pytest.MonkeyPatch, qlen: int) 
     import vllm.model_executor.layers.attention.mla_attention as mla_attention
     from vllm.config import set_current_vllm_config
     from vllm.v1.attention.backends.mla import rocm_aiter_mla as am
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
     from tests.v1.attention import test_rocm_aiter_mla_dcp_cprr_numerics as cp
     from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.mla import NH
     from vllm.models.kimi_k3.amd.specialized_decode.runtime import mla
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
     dcp, rank, nr, ctx = 8, 3, 3, 700
     n = dcp * NH

@@ -34,6 +34,10 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime.runner import MonoRunner
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.dense_pair import (
+        DensePairBuild,
+    )
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.bf16_pack import PackedInput
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.decode import Step
 
 
@@ -294,7 +298,7 @@ def compile_build(key) -> None:
     FlyDSL's compile-only mode returns before the launch."""
     import os
 
-    from vllm.models.kimi_k3.amd.specialized_decode.mono import dense
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import dense, dense_pair
     from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
     from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import (
         dsa_attn,
@@ -307,6 +311,7 @@ def compile_build(key) -> None:
 
     mod = {
         dense.DenseBuild: dense,
+        dense_pair.DensePairBuild: dense_pair,
         dsa_attn.DsaAttnBuild: dsa_attn,
         dsa_front.DsaFrontBuild: dsa_front,
         dsa_pre.DsaPreBuild: dsa_pre,
@@ -345,6 +350,39 @@ class _Layer:
 class WholeLayer(_Layer):
     tiled_w_in: torch.Tensor | None = None
     dense_tail: tuple[Any, dict[str, torch.Tensor]] | None = None
+
+    paired_dense: tuple["DensePairBuild", torch.Tensor, "PackedInput"] | None = None
+
+    def prepare_dense_pair(self, cpu_group) -> None:
+        """Agree before capture. Every rank can still run the two launches."""
+        from vllm.models.kimi_k3.amd.specialized_decode.mono import dense_pair
+        from vllm.models.kimi_k3.amd.specialized_decode.runtime.bf16_pack import (
+            PackedInput,
+        )
+        from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_agree
+
+        assert self.first and self.dense_tail is not None
+        key = dense_pair.option(self._k1_key(8, 10, False), self.dense_tail[0])
+        if not tp_agree(key is not None, cpu_group):
+            logger.info("K31_DENSE_PAIR unavailable for this KDA layout")
+            return
+        assert key is not None
+        ready = None
+        try:
+            packed = PackedInput.prepare(self.input_weight())
+            compile_build(key)
+            arena = torch.zeros(
+                dense_pair.work_bytes(key),
+                dtype=torch.uint8,
+                device=self.runner.scratch.device,
+            )
+            ready = key, arena, packed
+        except Exception as exc:
+            logger.warning("K31_DENSE_PAIR setup failed (%s)", exc)
+        if tp_agree(ready is not None, cpu_group):
+            assert ready is not None
+            self.paired_dense = ready
+            logger.info("K31_DENSE_PAIR enabled on layer zero")
 
     def enable_dense_tail(self) -> None:
         """Keep the ordinary dense parameters for prefill and fallback."""
@@ -430,6 +468,36 @@ class WholeLayer(_Layer):
         # ReplaySSM keeps one state slot a request for the whole window
         qlen = runner.num_spec + 1
         key = self._k1_key(qlen, conv_state.size(-1), prefix_delta is not None)
+        if self.paired_dense is not None and self.dense_tail is not None:
+            from vllm.models.kimi_k3.amd.specialized_decode.mono import dense_pair
+
+            pair, arena, packed = self.paired_dense
+            tail, weights = self.dense_tail
+            if prefix_sum.is_contiguous() and dense_pair.option(key, tail) == pair:
+                prefix = torch.empty_like(prefix_sum)
+                out = torch.empty_like(prefix)
+                dense_pair.launch(
+                    pair,
+                    runner,
+                    arena,
+                    prefix_sum,
+                    block_residual,
+                    weights,
+                    prefix,
+                    out,
+                    in_nw=layer.input_layernorm.weight,
+                    w_in=packed.for_weight(self.input_weight()),
+                    w_fb=attn.f_b_proj.weight,
+                    conv_w=attn.conv1d.weight.view(kda.QKV, 4),
+                    conv_state=conv_state,
+                    a_log=attn.A_log,
+                    dt_bias=attn.dt_bias,
+                    on_w=attn.o_norm.weight,
+                    rstate=rstate,
+                    st_idx=m.spec_state_indices_tensor,
+                    num_acc=m.num_accepted_tokens,
+                )
+                return prefix, block_residual, out
         core = None
         if (
             layer.layer_idx != 0
