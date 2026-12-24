@@ -681,6 +681,31 @@ def _stack_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
             assert torch.equal(stack.res[i], res[i])
 
 
+def test_draft_stack_o_tiles() -> None:
+    """Each O tile must retain row_sum coordinates and mailbox pitch."""
+    from vllm.models.kimi_k3.amd.specialized_decode.draft import stack
+
+    words = set()
+    for bid in range(stack.NW):
+        for wave in range(2):
+            for lane in range(7 * 8):
+                tile, token, row = stack.o_tile_pair(bid, wave, lane)
+                assert (tile, token, row) == (
+                    bid + wave * 224,
+                    wave * 8 + lane // 8,
+                    2 * (lane % 8),
+                )
+                # For the second tile, row_sum reads the masked high half.
+                for k in range(8):
+                    idx = k * 64 + 16 * (row // 4) + token
+                    assert 0 <= idx < stack.THREADS
+                    assert idx - 8 * wave == k * 64 + 16 * (row // 4) + lane // 8
+                words.add(stack.ar_word(5, tile, lane))
+    assert words == {
+        (5 * 448 + t) * 64 + lane for t in range(448) for lane in range(56)
+    }
+
+
 def test_draft_stack_norm_packets() -> None:
     """Each live lane must use its prefetched columns and cover each row once."""
     from vllm.models.kimi_k3.amd.specialized_decode.draft import stack

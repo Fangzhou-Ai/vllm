@@ -523,6 +523,35 @@ def push_pair(c, acc, task, peers):
     gpu.barrier()
 
 
+def o_tile_pair(task, wave, lane):
+    """The first two waves send matching pairs on the two O tiles."""
+    return task + NW * wave, lane // 8 + wave * 8, 2 * (lane % 8)
+
+
+@traced
+def push_o_tiles(c, acc, second, task, peers):
+    """Use vacant token columns 8..14 for the second output tile.
+
+    The two owner waves reduce 56 pairs each, preserving the row_sum
+    accumulation order and mailbox locations for both tiles.
+    """
+    s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
+    if lane % 16 < s:
+        fx.ptr_store(acc, red + tid * 4)
+        fx.ptr_store(second, red + (tid + 8) * 4)
+    gpu.barrier()
+    if tid < 128:  # noqa: SIM102 - uniform wave branch before the lane mask
+        if lane < s * 8:
+            tile, tt, r0 = o_tile_pair(task, wave, lane)
+            v0 = bf16_round(row_sum(red, r0, tt))
+            v1 = bf16_round(row_sum(red, r0 + 1, tt))
+            word = sent_word(bf16_pair(v0, v1))
+            at = ar_word(c["rank"], tile, lane)
+            for p in range_constexpr(TP):
+                bo.buffer_store(word, rsrc(peers[p].value), at, cache_modifier=CM_SYS)
+    gpu.barrier()
+
+
 _STACK_BUILDS: dict = {}
 STACK_STRIDE = 2 * 1024 * 1024
 STACK_COLS = (
@@ -662,6 +691,7 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
     assert key.kv_fp8 and key.pre and key.post and not key.embed
     assert not gu_split(key.tokens)
     assert not key.timeline and key.tokens == 7 and key.inter == 1792
+    assert WAVES == 8 and 2 * NW == AR_TASKS
     assert THREADS == 512 and HIDDEN == 7168 and QK_K == 1792
     assert TP == 8 and ROWS == 16 and AR_TASKS == NR * AR_GROUP == 448
     assert PAIRS == AR_GROUP * 8 and AR_GROUP * AR_PITCH <= THREADS * AR_WIDTH
@@ -691,7 +721,7 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
     assert lds_bytes(Lds) <= LDS_BYTES, lds_bytes(Lds)
 
     keyed = key_tuple(key, _SOURCES) + (("gather", gather),)
-    name = "k3_dspark_stack_s7_fp8_early" + ("_embed" if gather else "")
+    name = "k3_dspark_stack_s7_fp8_pair_o" + ("_embed" if gather else "")
 
     @traced
     def iteration(env, slot):
@@ -833,9 +863,8 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
                     OK,
                 )
                 acc_o = gemv.mfmas(lane, wave, c["xl"], OK + LDS_PAD, OK, s, oops)
-                push_pair(c, acc_o, bid, peer["ar1"])
                 acc_o1 = gemv.mfmas(lane, wave, c["xl"], OK + LDS_PAD, OK, s, oops1)
-                push_pair(c, acc_o1, bid + NW, peer["ar1"])
+                push_o_tiles(c, acc_o, acc_o1, bid, peer["ar1"])
             stamp(on, tls, tid, 1)
 
             # ---- reducers: AR1 + residual -> RES, MSQ1
