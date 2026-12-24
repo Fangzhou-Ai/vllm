@@ -805,3 +805,78 @@ def test_join_exit_descriptor(monkeypatch):
         with pytest.raises(RuntimeError, match="changed"):
             pending.emit(replace(pre, **kwargs), list(fields.values()))
     assert not calls
+
+
+def test_first_exit_dense_delta(monkeypatch, capturing):
+    """Only the captured 1–2 run can carry the dense delta through DSA 3."""
+    from dataclasses import replace
+
+    log: list = []
+    head, members, owner = _run(monkeypatch, log, layers=(1, 2))
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer, run
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import dsa, layers
+
+    runner = head.runner
+    runner.world, runner.dcp, runner.num_spec, runner.first_layer = 8, 1, 7, 0
+    runner.pull, runner.scratch = object(), torch.empty(1)
+    dense = layers.WholeLayer(SimpleNamespace(layer_idx=0), runner, 8)
+    head.first, head.packed_inputs = False, [object(), object()]
+    head.key = run.RunBuild(
+        tokens=8,
+        qlen=8,
+        nblocks=1,
+        state_len=10,
+        opt=layer.K2_OPT | layer.K2_OPT_MORE,
+        handoff=1,
+        dma_in=1,
+        kfast=3,
+        reorder=1,
+        group_heads=1,
+        packed_input=True,
+        route_wave=1,
+    )
+    key = replace(head.key, exit_pre=0.015625)
+    assert run.can_start_exit(key)
+    for change in ({"nblocks": 2}, {"packed_input": False}, {"share_off": 256}):
+        assert not run.can_start_exit(replace(key, **change))
+    nxt = object.__new__(dsa.DsaM1Layer)
+    nxt.layer = SimpleNamespace(layer_idx=3, is_block_write_layer=False)
+    nxt.pre, nxt.pair_iq, nxt.front = True, True, None
+    nxt.width = nxt.q = 8
+    nxt.chunks = [(0, 8, 3)]
+    monkeypatch.setattr(nxt, "_pre_key", lambda delta, score: run.exit_build(key))
+    by = {0: dense, 1: head, 2: members[0], 3: nxt}
+    compiled: list = []
+    monkeypatch.setattr(runs_mod, "compile_run", lambda run, key: compiled.append(key))
+    monkeypatch.setenv("K31_JOIN_EXIT", "1")
+    monkeypatch.delenv("K31_FIRST_EXIT", raising=False)
+    dense.dense_tail = (None, {})
+    runs_mod.configure_exits(runner, by, None, ())
+    monkeypatch.setenv("K31_FIRST_EXIT", "1")
+    for aux in ((2,), (3,)):
+        runs_mod.configure_exits(runner, by, None, aux)
+    dense.dense_tail = None
+    runs_mod.configure_exits(runner, by, None, ())
+    assert head.exit_key is None and not compiled
+    dense.dense_tail = (None, {})
+    runs_mod.configure_exits(runner, by, None, ())
+    assert compiled == [key] and head.exit_key == key and head.join_key is None
+
+    prefix, blocks, delta = torch.zeros(8, 4), torch.zeros(8, 2, 4), torch.ones(8, 4)
+    step = Step(8, {}, by)
+    assert isinstance(head.launch(step, None, prefix, blocks, delta)[2], torch.Tensor)
+    assert log[-1][0] == "run" and not owner.tables.pending
+    capturing.on = True
+    log.clear()
+    got = head.launch(step, None, prefix, blocks, delta)
+    marker = members[0].launch(step, None, *got)[2]
+    assert isinstance(marker, runs_mod.PendingExit) and marker.consumer is nxt
+    assert marker.incoming is delta and marker.key == head.key
+    assert log == [("engaged", 8)] and not owner.tables.pending
+    # A missing score row must still issue the two original KDA rows.
+    assert marker.materialize() is marker.out
+    assert log[-1][0] == "run" and log[-1][2] == 2
+    assert len(owner.tables.pending[0][1]) == 2
+    del by[3]
+    assert isinstance(head.launch(step, None, prefix, blocks, delta)[2], torch.Tensor)
+    assert len(owner.tables.pending) == 2

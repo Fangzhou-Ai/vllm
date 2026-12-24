@@ -283,8 +283,8 @@ class PendingFinal(NamedTuple):
 class PendingExit(NamedTuple):
     """Delay a captured KDA run until the following DSA allocates its outputs.
 
-    Keep both the incoming DSA buffers and snapshot alive across the
-    allocation. A step with no sharded score row launches the original
+    Keep the incoming DSA buffers and snapshot, or the dense delta, alive
+    across allocation. A step with no sharded score row launches the original
     KDA build and materializes its delta before the DSA starts.
     """
 
@@ -293,7 +293,7 @@ class PendingExit(NamedTuple):
     key: Any
     rows: list[list[int]]
     out: torch.Tensor
-    incoming: PendingFinal
+    incoming: PendingFinal | torch.Tensor
 
     def issue(self, key, rows):
         from vllm.models.kimi_k3.amd.specialized_decode.mono import run
@@ -515,6 +515,21 @@ class KdaRun:
                             self, self.exit_layer, key, rows, out, prefix_delta
                         ),
                     )
+        elif (
+            self.exit_key is not None
+            and not self.exit_key.join
+            and isinstance(prefix_delta, torch.Tensor)
+            and torch.cuda.is_current_stream_capturing()
+            and step.kernels.get(3) is self.exit_layer
+            and getattr(step.kernels.get(2), "head", None) is self
+        ):
+            # Row zero still points at the dense layer's materialized
+            # delta. Keep it alive until emit or materialize has launched.
+            return (
+                prefix_sum,
+                block_residual,
+                PendingExit(self, self.exit_layer, key, rows, out, prefix_delta),
+            )
         if torch.cuda.is_current_stream_capturing():
             table = owner.tables.take()
             owner.tables.defer(table, rows)
@@ -893,8 +908,35 @@ def _can_share(layer, weight, device):
     )
 
 
+def _first_exit_ready(runner, by, aux, run):
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import WholeLayer
+
+    dense, head, member = by.get(0), by.get(1), by.get(2)
+    return (
+        os.getenv("K31_FIRST_EXIT") == "1"
+        and runner.world == 8
+        and runner.dcp == 1
+        and runner.num_spec == 7
+        and runner.first_layer == 0
+        and 2 not in aux
+        and 3 not in aux
+        and isinstance(dense, WholeLayer)
+        and dense.dense_tail is not None
+        and isinstance(head, KdaRun)
+        and not head.owner.stub
+        and not head.first
+        and head.width == 8
+        and head.join_key is None
+        and head.packed_inputs is not None
+        and [k.layer.layer_idx for k in head.layers] == [1, 2]
+        and isinstance(member, RunMember)
+        and member.head is head
+        and run.can_start_exit(head.key)
+    )
+
+
 def configure_exits(runner, by, cpu, aux):
-    """Append one scored DSA projection to each compatible joined group."""
+    """Append one scored DSA projection to each compatible group."""
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
     from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.dsa import DsaM1Layer
@@ -914,9 +956,14 @@ def configure_exits(runner, by, cpu, aux):
     compiled = {}
     linked: list[int] = []
     shared: list[int] = []
+    first_ready = tp_agree(_first_exit_ready(runner, by, aux, run), cpu)
     for i in sorted(by):
         head = by[i]
-        if not isinstance(head, KdaRun) or head.join_key is None:
+        if not isinstance(head, KdaRun):
+            continue
+        first = i == 1 and first_ready
+        front = head.key if first else head.join_key
+        if front is None:
             continue
         j = head.layers[-1].layer.layer_idx + 1
         dsa = by.get(j)
@@ -930,11 +977,11 @@ def configure_exits(runner, by, cpu, aux):
             and dsa.width == dsa.q == 8
             and len(dsa.chunks) == 1
             and not dsa.layer.is_block_write_layer
-            and head.join_key.join == 2
-            and head.join_key.reorder == 1
+            and (first or front.join == 2)
+            and front.reorder == 1
         ):
             pre = dsa._pre_key(True, score=True)
-            key = replace(head.join_key, exit_pre=pre.iw_scale)
+            key = replace(front, exit_pre=pre.iw_scale)
             if pre.iw_scale > 0 and run.exit_build(key) == pre:
                 candidate = key
         # One CPU collective, including when sharing is disabled. A
@@ -954,6 +1001,7 @@ def configure_exits(runner, by, cpu, aux):
         level = tp_min(level, cpu)
         if not level:
             continue
+        assert candidate is not None  # A nonzero minimum requires local support.
         options = [candidate]
         if level == 2:
             options.insert(0, replace(candidate, share_off=offset))

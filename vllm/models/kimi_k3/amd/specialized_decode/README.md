@@ -232,6 +232,17 @@ all ranks keep the original group. Check `K31_KDA_BF16_PACK enabled on layers`
 for the list. Packed runs restore the original BF16 bits before the matrix
 instructions. Restart the engine to change weights.
 
+`K31_FIRST_EXIT=1` appends the layer 3 DSA projection and index scores
+to the first packed KDA run (layers 1 and 2). It is off by default.
+Use the [C1 recipe](c1_mi355x.md) with `K31_DENSE_PREFIX=1`,
+`K31_DENSE_TAIL=1`, `K31_KDA_BF16_PACK=1`, `K31_JOIN=1` and
+`K31_JOIN_EXIT=1`. The path requires TP8, DCP1, eight verification rows
+and no auxiliary snapshot after layer 1 or 2. Check for layer 3 in
+`K31_JOIN_EXIT compiled DSA projection layers` at startup. Layer 3 keeps
+its local projection on every rank. Its top-k and K2 stay in the next
+group. Eager calls, missing score rows and failed compilation retain
+the separate projection launch.
+
 `K31_SHARE_EXIT=1` lets eight ranks divide the replicated QKV_A projection
 at eligible C1 DSA exits. Enable it on every rank with `K31_TILE_BF16=dsa`,
 `K31_JOIN_EXIT=1` and the [inline Pair4 settings](../compact_topk/README.md).

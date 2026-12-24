@@ -1760,6 +1760,27 @@ def dsa_row(
     return row
 
 
+def can_start_exit(key):
+    """Dense delta -> two packed KDA layers -> unshared DSA projection."""
+    return (
+        key.join == 0
+        and key.handoff == key.reorder == key.dma_in == 1
+        and key.tokens == key.qlen == 8
+        and key.nblocks == 1
+        and key.state_len == 10
+        and key.packed_input
+        and key.group_heads
+        and key.route_wave
+        and key.tab
+        and key.omap
+        and not (key.bw or key.share_off or key.inline_top or key.snapshot)
+        and not (key.ent or key.timeline or key.cflag or key.dbg or key.tail)
+        and bool(key.opt & k2.OPT_PRELOAD)
+        and bool(key.opt & k2.OPT_WAITS)
+        and bool(key.opt & k2.OPT_FIN_ONE)
+    )
+
+
 def exit_build(key):
     return dsa_pre.DsaPreBuild(
         tokens=8,
@@ -2022,7 +2043,7 @@ def build(key: RunBuild):
     assert key.late in (0, 1, 2)
     assert key.snapshot == 0 or (key.join and key.snapshot == 1)
     if key.exit_pre:
-        assert key.exit_pre > 0 and key.join == 2
+        assert key.exit_pre > 0 and (key.join == 2 or can_start_exit(key))
         assert key.reorder and key.nblocks <= 8 and not key.dbg
         assert len(dsa_pre.EXIT_FIELDS) <= ROW_WORDS
         assert dsa_pre.uk_tpad(s) <= 16 and kda.vals_all(s, ns, s * COLS * 4)
@@ -2895,6 +2916,7 @@ def run_launch(
     assert 1 <= nlayers <= MAX_LAYERS
     assert not key.join or nlayers in (3, 4)
     assert not key.exit_pre or nlayers < MAX_LAYERS
+    assert not key.exit_pre or key.join or nlayers == 2
     assert k2.SENT_READY and k2.TAG_READY, "the runner's peer / tag regions"
     assert k1s.numel() * k1s.element_size() >= k1s_bytes(key)
     f = build(key)
