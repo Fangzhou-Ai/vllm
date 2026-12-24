@@ -123,6 +123,7 @@ def test_build_overrides(monkeypatch):
         "join=2",
         "snapshot=1",
         "inline_top=1",
+        "share_off=16384",
         "packed_input=1",
     ):
         monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", shape)
@@ -138,6 +139,7 @@ def test_build_overrides(monkeypatch):
                     "join",
                     "snapshot",
                     "inline_top",
+                    "share_off",
                     "packed_input",
                 }
             )
@@ -644,6 +646,28 @@ def _check_dsa_join():
             assert runs_mod.joined_key(base, other, 2) is None
             with pytest.raises(RuntimeError, match="build changed"):
                 runs_mod.DsaEntry.prepare(key, other, {})
+
+
+def test_shared_exit_qkv_ownership():
+    """Each complete 16-row task has one TP owner, including the short tail."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre
+
+    tasks = [
+        dsa_pre.shared_task(cta, rank) for cta in range(56, 73) for rank in range(8)
+    ]
+    assert [task for task in tasks if task < dsa_pre.A_TASKS] == list(range(132))
+    assert dsa_pre.SHARE_BYTES == 8 * (2112 + 128) * 4
+
+
+def test_shared_exit_requires_a_replicated_projection_layout():
+    """Reject non-DSA slots, transposed tiles, rank shards and wrong precision."""
+    w = torch.empty((2112, 7168), device="meta", dtype=torch.bfloat16)
+    for i in range(93):
+        assert runs_mod._can_share(i, w, w.device) == (i in range(7, 92, 4))
+    assert not runs_mod._can_share(7, w, torch.device("cpu"))
+    transposed = torch.empty((7168, 2112), device="meta", dtype=w.dtype).t()
+    for other in (None, transposed, w[:264], w.half()):
+        assert not runs_mod._can_share(7, other, w.device)
 
 
 def test_join_exit_descriptor(monkeypatch):

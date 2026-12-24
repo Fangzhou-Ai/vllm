@@ -67,6 +67,7 @@ _NOT_OVERRIDABLE = frozenset(
         "join",
         "snapshot",
         "exit_pre",
+        "share_off",
         "inline_top",
         "packed_input",
     )
@@ -325,6 +326,15 @@ class PendingExit(NamedTuple):
         if (
             key is None
             or run.exit_build(key) != pre
+            or (
+                key.share_off
+                and (
+                    params["layer"] not in dsa_pre.SHARE_LAYERS
+                    or params["score_row"] != self.head.runner.rank
+                    or key.share_off != self.head.runner.share_off
+                    or params["w_qkv"] != self.consumer.tiled_pre["w_qkv"].data_ptr()
+                )
+            )
             or params["layer"] != last["slot"] + 1
             or params["scratch"] != self.head.exit_scratch.data_ptr()
             or any(
@@ -866,12 +876,25 @@ def joined_key(base, entry, count: int):
     return candidate
 
 
+def _can_share(layer, weight, device):
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre
+
+    return (
+        layer in dsa_pre.SHARE_LAYERS
+        and weight is not None
+        and weight.device == device
+        and weight.dtype == torch.bfloat16
+        and weight.shape == (2112, 7168)
+        and weight.is_contiguous()
+    )
+
+
 def configure_exits(runner, by, cpu, aux):
     """Append one scored DSA projection to each compatible joined group."""
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
     from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.dsa import DsaM1Layer
-    from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_agree
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_agree, tp_min
 
     if not tp_agree(os.getenv("K31_JOIN_EXIT") == "1" and runner.pull is not None, cpu):
         return
@@ -886,6 +909,7 @@ def configure_exits(runner, by, cpu, aux):
     )
     compiled = {}
     linked: list[int] = []
+    shared: list[int] = []
     for i in sorted(by):
         head = by[i]
         if not isinstance(head, KdaRun) or head.join_key is None:
@@ -909,21 +933,47 @@ def configure_exits(runner, by, cpu, aux):
             key = replace(head.join_key, exit_pre=pre.iw_scale)
             if pre.iw_scale > 0 and run.exit_build(key) == pre:
                 candidate = key
-        if not tp_agree(candidate is not None, cpu):
+        # One CPU collective, including when sharing is disabled. A
+        # missing reservation or unsuitable matrix keeps the ordinary exit.
+        offset = getattr(runner, "share_off", 0)
+        level = int(candidate is not None)
+        if (
+            candidate is not None
+            and candidate.inline_top
+            and offset
+            and runner.world == 8
+            and runner.dcp == 1
+            and dsa.tiled_pre is not None
+            and _can_share(j, dsa.tiled_pre.get("w_qkv"), runner.scratch.device)
+        ):
+            level = 2
+        level = tp_min(level, cpu)
+        if not level:
             continue
-        if candidate not in compiled:
-            try:
-                compile_run(run, candidate)
-                compiled[candidate] = True
-            except Exception as err:
-                logger.warning("Kimi projection join failed at layer %d (%s)", j, err)
-                compiled[candidate] = False
-        if tp_agree(compiled[candidate], cpu):
-            head.exit_key = candidate
-            head.exit_layer = dsa
-            head.exit_scratch = scratch
-            linked.append(j)
+        options = [candidate]
+        if level == 2:
+            options.insert(0, replace(candidate, share_off=offset))
+        for option in options:
+            if option not in compiled:
+                try:
+                    compile_run(run, option)
+                    compiled[option] = True
+                except Exception as err:
+                    logger.warning(
+                        "Kimi projection join failed at layer %d (%s)", j, err
+                    )
+                    compiled[option] = False
+            if tp_agree(compiled[option], cpu):
+                head.exit_key = option
+                head.exit_layer = dsa
+                head.exit_scratch = scratch
+                linked.append(j)
+                if option.share_off:
+                    shared.append(j)
+                break
     logger.info("K31_JOIN_EXIT compiled DSA projection layers %s", linked)
+    if shared:
+        logger.info("K31_SHARE_EXIT shared DSA projection layers %s", shared)
 
 
 def configure_joins(runner, by, cpu, aux=()):

@@ -134,6 +134,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.sync import (
     Mailbox,
     publish,
+    rearm_sent4,
     sreg,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import gemv
@@ -471,7 +472,12 @@ def stage_proj(c, task, ops, t0, n):
     v1 = bf16r(row_sum(red, 2 * r2 + 1, fx.min(tt, n - 1)))
     t = t0 + tt
     if live & (task < IK0):
-        c["put_bf"](c["qa"], t * QKV_A + task * ROWS + 2 * r2, [v0, v1])
+        at = t * QKV_A + task * ROWS + 2 * r2
+        if const_expr("qa_all" in c):
+            for p in range_constexpr(8):
+                c["put_bf"](c["qa_all"][p], at, [v0, v1])
+        else:
+            c["put_bf"](c["qa"], at, [v0, v1])
     if live & (task >= IK0) & (task < IV0):
         c["put_bf"](c["ikr"], t * IKD + (task - IK0) * ROWS + 2 * r2, [v0, v1])
     if live & (task >= IV0) & (task < G0):
@@ -1201,6 +1207,61 @@ def stage_uk(c, task, ws=None):
 
 # ---------------------------------------------------------------- kernel
 _BUILDS: dict = {}
+
+
+# Eight tokens. Each pair of BF16 outputs travels with a 32-bit tag.
+# Keep the local index key at the same scope for stage_norm's combined poll.
+SHARE_IKR = 8 * QKV_A * 4
+SHARE_BYTES = SHARE_IKR + 8 * IKD * 4
+SHARE_LAYERS = range(7, 92, 4)
+
+
+def shared_task(bid, rank):
+    return (bid - NA) * 8 + rank
+
+
+@traced
+def shared_projections(c, rank):
+    """One complete 16-row QKV_A task per worker and no cross-rank sums."""
+    tid, bid = c["tid"], c["bid"]
+    # 132 tasks interleaved over eight ranks. All other projections stay
+    # local. The remaining 106 front tasks fit without a second GEMV round.
+    if (bid >= NA) & (bid < NA + 17):
+        task = shared_task(bid, rank)
+        if task < A_TASKS:
+            gemv_tasks(c, task)
+    if (bid >= NA + 17) & (bid < NA + 17 + GEMV_TASKS - IK0):
+        gemv_tasks(c, IK0 + bid - NA - 17)
+    if bid < 8:
+        stage_norm(c, bid)
+        # Only this CTA reads the token. The poll precedes block_sum2's
+        # barriers, including lanes that reuse the RoPE or index key words.
+        # Clear every tag even if a graph later skips a full epoch cycle.
+        rearm_sent4(c["qa"], [bid * QKV_A + tid * 4])
+        if tid < ROPE // 4:
+            rearm_sent4(c["qa"], [bid * QKV_A + QL + KVL + tid * 4])
+        if tid < IKD // 4:
+            rearm_sent4(c["ikr"], [bid * IKD + tid * 4])
+    # Pairs 0..127 on 192..255 and 0..63. Only the first 16 share Q_B,
+    # avoiding the busy front workers. Every CTA publishes IDR once.
+    pair = first_task(bid, 192)
+    if (bid >= 192) & (bid < UK0):
+        qbo = qb_loads(c, bid - QB0)
+        left = iq_loads(c, pair * 2)
+        right = iq_loads(c, pair * 2 + 1)
+        stage_qb(c, bid - QB0, qbo)
+        paired_iq(c, pair, left, right, lds_qc=True)
+    if bid < QB0:
+        paired_iq(c, pair, iq_loads(c, pair * 2), iq_loads(c, pair * 2 + 1))
+    if bid >= UK0:
+        left = iq_loads(c, pair * 2)
+        right = iq_loads(c, pair * 2 + 1)
+        ws = uk_loads(c, bid - UK0)
+        paired_iq(c, pair, left, right)
+        stage_uk(c, bid - UK0, ws)
+    if (bid >= QB0) & (bid < 192):
+        publish(c["put"], c["idr"], bid, fx.Int32(1), tid == 0)
+        stage_qb(c, bid - QB0, qb_loads(c, bid - QB0))
 
 
 @traced

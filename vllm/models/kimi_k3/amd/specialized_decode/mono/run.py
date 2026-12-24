@@ -377,6 +377,8 @@ class RunBuild:
     packed_input: bool = False
     # Positive index-head multiplier appends a paired D1a and score row.
     exit_pre: float = 0.0
+    # Offset in each peer buffer after the pull rows. Zero disables sharing.
+    share_off: int = 0
     # K2's tail on chip (1): every shared-down task (448, 11 MB) runs on the
     # stream CTAs (56 ..) behind their early work, in the window the route is
     # made in (h at once: no ``OPT_H_LATE``), not behind the routed experts.
@@ -1691,7 +1693,7 @@ def exit_fields(env, row):
 
 
 @traced
-def dsa_exit(env, key, cp, row):
+def dsa_exit(env, key, cp, row, share_off):
     """Finish the last K2 in the following DSA projection.
 
     Keep the KDA prefix ownership (same CTA, thread, source count and
@@ -1760,16 +1762,36 @@ def dsa_exit(env, key, cp, row):
         kda.stage_gates(c, bid)
         kda.stage_mix(c, bid)
         rearm_final(cp, bid)
-    dsa_pre.projections(
-        c,
-        key,
-        fields["score_logits"],
-        fields["score_table"],
-        fields["score_end"],
-        fields["score_last"],
-        fields["score_row"],
-        fields["score_pitch"],
-    )
+    if const_expr(share_off):
+        # Unique layer slot on each rank. The intervening K2 reductions
+        # prevent next-step stores until all receivers finish this step.
+        at = fx.Int64(share_off) + fx.Int64((layer - 7) // 4) * dsa_pre.SHARE_BYTES
+        z = env["z_end"]
+        own = peer64(env, env["rank"], z) + at
+        c["qa"] = preg(own, 0, "qa")
+        c["ikr"] = preg(own, dsa_pre.SHARE_IKR, "ikr")
+        c["qa_all"] = [preg(peer64(env, p, z) + at, 0, "qa") for p in range(TP_)]
+        dsa_pre.shared_projections(c, env["rank"])
+        dsa_pre.score_stage(
+            c,
+            fields["score_logits"],
+            fields["score_table"],
+            fields["score_end"],
+            fields["score_last"],
+            fields["score_row"],
+            fields["score_pitch"],
+        )
+    else:
+        dsa_pre.projections(
+            c,
+            key,
+            fields["score_logits"],
+            fields["score_table"],
+            fields["score_end"],
+            fields["score_last"],
+            fields["score_row"],
+            fields["score_pitch"],
+        )
 
 
 @traced
@@ -1915,6 +1937,12 @@ def build(key: RunBuild):
         assert key.reorder and key.nblocks <= 8 and not key.dbg
         assert len(dsa_pre.EXIT_FIELDS) <= ROW_WORDS
         assert dsa_pre.uk_tpad(s) <= 16 and kda.vals_all(s, ns, s * COLS * 4)
+    if key.share_off:
+        assert key.share_off == (k2.extra_peer_end() + 255) // 256 * 256 + 16384
+        assert key.inline_top and key.exit_pre > 0 and key.join == 2
+        assert (TP_, BLOCKS, THREADS) == (8, 256, 512)
+        assert (dsa_pre.A_TASKS, dsa_pre.GEMV_TASKS, NA) == (132, 238, 56)
+        assert (dsa_pre.QB0, dsa_pre.UK0, dsa_pre.SHARE_BYTES) == (64, 208, 71680)
     select = None
     if key.inline_top:
         assert key.join == 2 and (BLOCKS, THREADS) == (256, 512)
@@ -2115,6 +2143,7 @@ def build(key: RunBuild):
         + ("_gh1" if key.group_heads else "")
         + ("_bf13" if key.packed_input else "")
         + ("_xpre1" if key.exit_pre else "")
+        + ("_dshare1" if key.share_off else "")
         + (f"_join{key.join}" if key.join else "")
         + ("_aux" if key.snapshot else "")
         + (f"_en{key.ent}" if key.ent else "")
@@ -2451,7 +2480,7 @@ def build(key: RunBuild):
             "tls": env["tls"] + (n - 1) * TL_POINTS + TL_K2,
         }
         if const_expr(key.exit_pre):
-            dsa_exit(env, exit_build(key), c, n * ROW_WORDS)
+            dsa_exit(env, exit_build(key), c, n * ROW_WORDS, key.share_off)
         else:
             if (bid >= k2b.RED0) & (bid < k2b.RED0 + k2b.RED_TASKS):
                 k2b.stage_reduce(c, bid - k2b.RED0)

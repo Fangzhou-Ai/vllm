@@ -12,6 +12,7 @@ word a rank (``alarm``): a rank whose wait gives up sets its word there before i
 stores anything else. The kernels see the buffer past the head.
 """
 
+import os
 from typing import Any
 
 import torch
@@ -104,11 +105,24 @@ class MonoRunner:
         # inherit the runner's zeroing, startup barrier and mapping lifetime.
         self.pull = None
         self.pull_offset = None
+        self.share_off = 0
         if self.world == 8 and self.dcp == 1:
             from .pull import ROW_BYTES
 
             self.pull_offset = (nbytes + 255) // 256 * 256
             nbytes = self.pull_offset + ROW_BYTES
+            # Reservation is local. configure_exits agrees on a common
+            # offset and variant before any launch can access this suffix.
+            if (
+                os.getenv("K31_SHARE_EXIT") == "1"
+                and os.getenv("K31_JOIN_EXIT") == "1"
+                and os.getenv("K31_INLINE_PAIR4") == "1"
+                and ROW_BYTES == 16384
+                and nbytes - PEER_HEAD
+                == (layer.extra_peer_end() + 255) // 256 * 256 + ROW_BYTES
+            ):
+                self.share_off = nbytes - PEER_HEAD
+                nbytes += len(dsa_pre.SHARE_LAYERS) * dsa_pre.SHARE_BYTES
         self.peers = PeerBuffer(nbytes, tp.cpu_group, self.rank, tp.world_size, device)
         self.peers.bytes.zero_()
         self.peers.bytes[sent_lo : sent_lo + layer.sent_bytes()].fill_(0xFF)

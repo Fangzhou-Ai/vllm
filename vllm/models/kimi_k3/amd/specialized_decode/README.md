@@ -225,6 +225,18 @@ all ranks keep the original group. Check `K31_KDA_BF16_PACK enabled on layers`
 for the list. Packed runs restore the original BF16 bits before the matrix
 instructions. Restart the engine to change weights.
 
+`K31_SHARE_EXIT=1` lets eight ranks divide the replicated QKV_A projection
+at eligible C1 DSA exits. Enable it on every rank with `K31_TILE_BF16=dsa`,
+`K31_JOIN_EXIT=1` and the [inline Pair4 settings](../compact_topk/README.md).
+It requires TP8, DCP1, eight verification rows, identical residual inputs
+and the original replicated BF16 projection on all ranks. Each rank computes
+whole rows and sends the rounded BF16 pairs to its peers. The extension
+reserves 1,576,960 bytes of peer memory per rank. It is off by default.
+Check `K31_SHARE_EXIT shared DSA projection layers` at startup. If a rank
+lacks a compatible layout or fails compilation, all ranks retain the
+ordinary exit for that layer. Prefill and standalone DSA stay unchanged.
+Restart the engine after changing weights or graph settings.
+
 With `K31_INDEX_TP8=1`, also set `K31_INDEX_DIRECT=1` to gather straight
 into the top-k buffer. This requires the AITER sampled top-k path and
 its registered or staged IPC all-gather. The ordinary gather followed by
