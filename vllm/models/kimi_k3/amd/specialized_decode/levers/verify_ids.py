@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Use the verifier inputs prepared by Kimi's delayed C1 combine."""
 
+import os
+
 import torch
 
 from vllm.logger import init_logger
@@ -39,6 +41,78 @@ def _combine_verify_ids(ids, last, drafts, lens, prefill, indices, samples):
     tl.store(samples + row, tl.where(valid, proposed, held))
 
 
+@triton.jit
+def _combine_verify_ids_commit(
+    ids,
+    last,
+    drafts,
+    lens,
+    prefill,
+    indices,
+    samples,
+    src,
+    dst,
+    size,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if pid == 0:
+        _combine_verify_ids(ids, last, drafts, lens, prefill, indices, samples)
+    else:
+        off = (pid - 1) * BLOCK + tl.arange(0, BLOCK)
+        valid = off < size
+        words = tl.load(src + off, mask=valid, other=0)
+        tl.store(dst + off, words, mask=valid)
+
+
+def _commit_plan(runner, ids):
+    """Only after the FULL replay path has joined prep back to main."""
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+        DRAFTMETA,
+        preparation_on,
+    )
+
+    p = getattr(runner, "_sd_prep", None)
+    if (
+        not p
+        or not p.active
+        or p.pending is not None
+        or not preparation_on(DRAFTMETA)
+        or not p.rejoin
+        or not p.serial
+        or not p.on_main
+        or not p.staged
+        or p.rows != 1
+        or len(p.draft) != 1
+        or len(p.staging) != 1
+        or p.bt is not runner.block_tables
+        or p.draft[0] != p.gt
+        or p.draft != runner.speculator.draft_kv_cache_group_ids
+        or p.gt + 1 != len(p.bt.input_block_tables)
+        or p.forward != torch.cuda.current_stream()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    src = p.staging[0]
+    dst = p.bt.input_block_tables[p.gt]
+    if (
+        src.shape != dst.shape
+        or dst.ndim != 2
+        or dst.shape[0] != 1
+        or not 0 < dst.numel() <= 262144
+        or src.dtype != torch.int32
+        or dst.dtype != torch.int32
+        or not src.is_contiguous()
+        or not dst.is_contiguous()
+        or src.device != ids.device
+        or dst.device != ids.device
+        or not src.is_cuda
+        or abs(src.data_ptr() - dst.data_ptr()) < dst.numel() * 4
+    ):
+        return None
+    return p, src, dst
+
+
 def prepare(runner, ids, last, drafts, lens, prefix, indices, steps, num_logits, nnew):
     # Only called during same-request C1 pure decode on sideprep's full graph.
     # This fixes query_start_loc and cu_num_logits to [0, 8] and the single
@@ -70,6 +144,31 @@ def prepare(runner, ids, last, drafts, lens, prefix, indices, steps, num_logits,
     indices._sd_verify_ids = samples
 
     def launch():
+        if os.getenv("K31_VERIFY_TABLE") == "1":
+            plan = _commit_plan(runner, ids)
+            if plan is not None:
+                # Main has finished the previous draft and waited on prep's
+                # gather. The FULL target uses only the other cache groups.
+                # Both table tensors persist through every dependent graph.
+                p, src, dst = plan
+                block = 256
+                _combine_verify_ids_commit[(1 + triton.cdiv(dst.numel(), block),)](
+                    ids,
+                    last,
+                    drafts,
+                    lens,
+                    prefix,
+                    indices,
+                    samples,
+                    src,
+                    dst,
+                    dst.numel(),
+                    BLOCK=block,
+                    num_warps=1,
+                )
+                p.staged = False
+                logger.info_once("K31_VERIFY_TABLE copied the draft block table")
+                return
         _combine_verify_ids[(1,)](
             ids, last, drafts, lens, prefix, indices, samples, num_warps=1
         )

@@ -167,10 +167,9 @@ def test_verify_ids_guards():
 )
 @torch.inference_mode()
 def test_verify_ids_replay():
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import verify_ids as vi
     from vllm.v1.worker.gpu.input_batch import combine_sampled_and_draft_tokens
     from vllm.v1.worker.gpu.spec_decode.rejection_sampler import gather_draft_sampled
-
-    from vllm.models.kimi_k3.amd.specialized_decode.levers import verify_ids as vi
 
     args = _inputs("cuda")
     ids, last, drafts, lens, prefix, indices, *_ = args
@@ -202,3 +201,141 @@ def test_verify_ids_replay():
         assert torch.equal(indices, stock_indices)
         assert torch.equal(indices._sd_verify_ids, sampled)
         assert torch.equal(positions, pos)
+
+
+def _staging(runner, stream, src, dst):
+    bt = NS(input_block_tables=[None, dst])
+    runner.speculator = NS(draft_kv_cache_group_ids=[1])
+    runner.block_tables = bt
+    runner._sd_prep = NS(
+        active=True,
+        rejoin=True,
+        serial=True,
+        on_main=True,
+        pending=None,
+        staged=False,
+        bt=bt,
+        gt=1,
+        draft=[1],
+        rows=1,
+        staging=[src],
+        forward=stream,
+    )
+    return runner._sd_prep
+
+
+def test_verify_table_guards(monkeypatch):
+    from vllm.models.kimi_k3.amd.specialized_decode import levers
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import verify_ids as vi
+
+    def row(addr):
+        return NS(
+            shape=(1, 820),
+            ndim=2,
+            dtype=torch.int32,
+            device=torch.device("cpu"),
+            is_cuda=True,
+            data_ptr=lambda: addr,
+            numel=lambda: 820,
+            is_contiguous=lambda: True,
+        )
+
+    runner, stream = _runner(), object()
+    monkeypatch.setattr(vi, "triton", NS(cdiv=lambda a, b: -(-a // b)))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(levers, "preparation_on", lambda name: name == levers.DRAFTMETA)
+    src, dst = row(4096), row(8192)
+    p = _staging(runner, stream, src, dst)
+    launch = vi.prepare(runner, *_inputs("cpu"))
+    assert launch is not None
+    # Staging happens after the closure was formed. Only FULL rejoin
+    # consumes the staging row before the target.
+    p.staged = True
+    monkeypatch.delenv("K31_VERIFY_TABLE", raising=False)
+    with (
+        patch.object(vi, "_combine_verify_ids") as plain,
+        patch.object(vi, "_combine_verify_ids_commit") as commit,
+    ):
+        launch()
+        plain[(1,)].assert_called_once()
+        assert p.staged
+        monkeypatch.setenv("K31_VERIFY_TABLE", "1")
+        for obj, name, value in [
+            (p, "active", False),
+            (p, "pending", launch),
+            (p, "serial", False),
+            (p, "on_main", False),
+            (p, "rejoin", False),
+            (p, "forward", object()),
+            (p, "rows", 2),
+            (p, "draft", [1, 2]),
+            (p, "staging", [dst]),
+            (p, "gt", 0),
+            (runner, "block_tables", object()),
+            (runner.speculator, "draft_kv_cache_group_ids", []),
+            (levers, "preparation_on", lambda name: False),
+            (src, "is_contiguous", lambda: False),
+            (src, "shape", (1, 256)),
+            (src, "data_ptr", lambda: 8188),
+            (dst, "dtype", torch.int64),
+            (torch.cuda, "is_current_stream_capturing", lambda: True),
+        ]:
+            with patch.object(obj, name, value):
+                plain[(1,)].reset_mock()
+                launch()
+                plain[(1,)].assert_called_once()
+                assert p.staged
+        commit.__getitem__.assert_not_called()
+        call = commit[(5,)]
+        call.side_effect = RuntimeError("launch failed")
+        with pytest.raises(RuntimeError, match="launch failed"):
+            launch()
+        assert p.staged
+        call.side_effect = None
+        launch()
+        assert call.call_count == 2 and not p.staged
+        assert call.call_args.args[-3:] == (src, dst, 820)
+        launch()
+        assert call.call_count == 2
+
+
+@pytest.mark.skipif(
+    not torch.version.hip or not torch.cuda.is_available(), reason="requires ROCm"
+)
+@torch.inference_mode()
+def test_verify_table_after_prep(monkeypatch):
+    from vllm.models.kimi_k3.amd.specialized_decode import levers
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import verify_ids as vi
+
+    monkeypatch.setenv("K31_VERIFY_TABLE", "1")
+    monkeypatch.setattr(levers, "preparation_on", lambda name: name == levers.DRAFTMETA)
+    main, prep = torch.cuda.current_stream(), torch.cuda.Stream()
+    runner = _runner()
+    src = torch.empty((1, 820), dtype=torch.int32, device="cuda")
+    dst = torch.empty_like(src)
+    p = _staging(runner, main, src, dst)
+    args = _inputs("cuda")
+    ids, last, drafts, lens, prefix, indices, *_ = args
+    launch = vi.prepare(runner, *args)
+    for step in range(6):
+        ids.random_(0, 163840)
+        drafts.random_(0, 163840)
+        lens.fill_(471509 + step * 2)
+        expected = ids.clone()
+        ref_i = torch.empty_like(indices)
+        ref_s = torch.empty_like(indices._sd_verify_ids)
+        vi._combine_verify_ids[(1,)](
+            expected, last, drafts, lens, prefix, ref_i, ref_s, num_warps=1
+        )
+        dst.fill_(-1)
+        prep.wait_stream(main)
+        with torch.cuda.stream(prep):
+            src.random_(0, 8192)
+        p.staged = True
+        main.wait_stream(prep)
+        launch()
+        assert not p.staged and torch.equal(src, dst)
+        assert torch.equal(ids, expected)
+        assert torch.equal(indices, ref_i)
+        assert torch.equal(indices._sd_verify_ids, ref_s)
