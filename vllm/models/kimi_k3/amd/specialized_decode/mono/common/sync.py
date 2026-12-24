@@ -314,6 +314,42 @@ def put_sent(a, i, word):
     )
 
 
+def poll_sent4(mb, a, starts):
+    """System-scope sentinel polling for eight groups of four adjacent words."""
+    base = _noted(a, "poll")
+    cm = _SCOPE_CM[a.space]
+
+    def load_all():
+        words = []
+        for i in starts:
+            v = fx.Vector(
+                bo.buffer_load(
+                    rsrc(base), fx.Int32(i), vec_width=4, dtype=T.i32, cache_modifier=cm
+                )
+            )
+            words.extend([v[0], v[1], v[2], v[3]])
+        return fx.Vector.from_elements(words, fx.Int32)
+
+    def pending(v):
+        bad = v[0] == fx.Int32(SENT)
+        for i in range(1, len(starts) * 4):
+            bad = bad | (v[i] == fx.Int32(SENT))
+        return bad
+
+    rid = mb.region_ids.get(a.region, -1)
+    return _spin(load_all, pending, mb.health, mb.alarm, rid, fx.Int32(starts[0]), SENT)
+
+
+def rearm_sent4(a, starts):
+    """Re-arm exactly the aligned dwords this lane consumed with poll_sent4."""
+    base = _noted(a, "put")
+    zero = fx.Vector.filled(4, SENT, fx.Int32)
+    for i in starts:
+        bo.buffer_store(
+            zero, rsrc(base), fx.Int32(i), cache_modifier=_SCOPE_CM[a.space]
+        )
+
+
 def poll_sent(mb, a, idxs, lives=None, rearm=True):
     """Poll words ``idxs`` of this rank's sentinel region ``a`` until none is
     the sentinel (with fail-stop), then re-arm them. ``lives``: dead indices

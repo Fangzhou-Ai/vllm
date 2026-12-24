@@ -1419,8 +1419,9 @@ def _kda_run_opt_worker(
     # First row self-primes, middle row consumes and replenishes, last
     # row consumes without reading a fourth descriptor.
     opt = base | layer.K2_OPT_EXPERIMENTAL
-    # Compare the packed INTER replay against the original layout.
-    want = launch(opt & ~layer.OPT_DOWN_PACK, kfast=3, ugp=6, nlayers=3)
+    # Compare the packed INTER and vector LATR replay to the scalar path.
+    ref = opt & ~(layer.OPT_DOWN_PACK | layer.OPT_LATR4)
+    want = launch(ref, kfast=3, ugp=6, nlayers=3)
     got = launch(opt, kfast=3, ugp=6, nlayers=3, dma_in=1)
     for i, (a, b) in enumerate(zip(got, want)):
         assert torch.equal(a, b), i

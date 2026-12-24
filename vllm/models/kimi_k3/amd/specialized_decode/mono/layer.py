@@ -209,10 +209,20 @@ OPT_ROUTE_BOUND = 262144
 # S=8 only. Pack activation scales in the padded INTER row and select
 # the E8M0 bytes of both operands directly in the three down MFMAs.
 OPT_DOWN_PACK = 1048576
+# Eight rows only. Each lane reduces four adjacent bf16 pairs of LATR.
+OPT_LATR4 = 2097152
 K2_OPT_MORE = OPT_SD_NODRAIN | OPT_LEAN | OPT_WAITS
 # Separate from the measured conc 1 defaults. Explicitly enable for q <= 8.
-K2_OPT_EXPERIMENTAL = OPT_DOWN_STREAM | OPT_UG_WAVE | OPT_ROUTE_BOUND | OPT_DOWN_PACK
+K2_OPT_EXPERIMENTAL = (
+    OPT_DOWN_STREAM | OPT_UG_WAVE | OPT_ROUTE_BOUND | OPT_DOWN_PACK | OPT_LATR4
+)
 SENT_ROWS = 16  # the served widths (runtime.MAX_ROWS)
+
+
+def latr4_enabled(s: int, opt: int) -> bool:
+    """The vector reader requires the compact LATR sentinel region."""
+    need = OPT_LATR4 | OPT_SENT_LATR
+    return s == 8 and opt & need == need
 
 
 def pack_down_enabled(s: int, opt: int) -> bool:
@@ -976,6 +986,7 @@ def build(key: K2Build):
             sl = sent_layout()
             c["sent_ar"] = bool(key.opt & OPT_SENT)
             c["sent_latr"] = bool(key.opt & OPT_SENT_LATR)
+            c["latr4"] = latr4_enabled(s, key.opt)
             c["sent_final"] = bool(key.opt & OPT_SENT_FINAL)
             c["mb"] = mb
             for region in ("ars", "latrs", "finals"):

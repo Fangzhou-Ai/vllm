@@ -171,8 +171,12 @@ def test_k2_opt_takes_the_deployment_default(gate, conc1):
     mask = every | k2.K2_OPT_EXPERIMENTAL
     gate.setenv("VLLM_KIMI_SD_K2_OPT_BITS", str(mask))
     opt = layers.k2_opt()
+    assert k2.latr4_enabled(8, opt)
+    assert not k2.latr4_enabled(8, opt & ~k2.OPT_SENT_LATR)
+    assert not k2.latr4_enabled(8, opt & ~k2.OPT_LATR4)
     assert k2.pack_down_enabled(8, opt)
     for width in (4, 7, 9, 16):
+        assert not k2.latr4_enabled(width, opt)
         assert not k2.pack_down_enabled(width, opt)
     for bit in (k2.OPT_DOWN_PACK, k2.OPT_DOWN_STREAM, k2.OPT_UG_WAVE, k2.OPT_LDS_PAD):
         assert not k2.pack_down_enabled(8, opt & ~bit)

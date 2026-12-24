@@ -1713,6 +1713,7 @@ def build(key: RunBuild):
             sl = k2.sent_layout()
             c["sent_ar"] = bool(key.opt & k2.OPT_SENT)
             c["sent_latr"] = bool(key.opt & k2.OPT_SENT_LATR)
+            c["latr4"] = k2.latr4_enabled(s, key.opt)
             c["sent_final"] = bool(key.opt & k2.OPT_SENT_FINAL)
             c["mb"] = mb
             for region in ("ars", "latrs", "finals"):

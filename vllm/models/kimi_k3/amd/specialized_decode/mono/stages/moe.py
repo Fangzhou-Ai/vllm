@@ -95,9 +95,11 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ranks import sum_partials
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.sync import (
     poll_sent,
+    poll_sent4,
     publish,
     put_sent,
     rearm_sent,
+    rearm_sent4,
     sent_word,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import gemv as gemv
@@ -1999,6 +2001,76 @@ def run_sdown_plain(c, bid, w_sd):
 
 
 # ---------------------------------------------------------------- lnorm / up / reduce
+def _latr4_values(c, starts):
+    raw = poll_sent4(c["mb"], c["latrs_own"], starts)
+    vals, sq = [], []
+    for i in range(4):
+        lo, hi = bf2_f32(raw[i])
+        for src in range(1, TP):
+            a, b = bf2_f32(raw[src * 4 + i])
+            lo, hi = lo + a, hi + b
+        lo, hi = bf16_round(lo), bf16_round(hi)
+        vals.extend([lo, hi])
+        # Removing the two low pair-index bits maps 32,16,8,4 to 8,4,2,1.
+        sq.append(butterfly(lo * lo + hi * hi, (8, 4, 2, 1)))
+    # Original XORs 2 and 1 within each lane.
+    total = (sq[0] + sq[2]) + (sq[1] + sq[3])
+    return fx.Vector.from_elements(vals, fx.Float32), total
+
+
+@traced
+def stage_lnorm4(c, t):
+    """Read the existing LATR layout in aligned groups of four words.
+
+    Assign four 128-column chunks to each of seven waves. A lane owns
+    eight columns. Preserve rank order, all six sum-of-squares butterfly
+    levels and the final left-to-right fold across all 28 chunks. The
+    eighth wave joins the barriers but never polls or clears a sentinel.
+    """
+    assert c["S"] == 8 and TP == WAVES == 8 and LAT == 3584 and LN_TASKS == 28
+    lane, wave, red = c["lane"], c["wave"], c["red"]
+    chunk = fx.min(wave, 6) * 4 + (lane >> 4)
+    col = chunk * 128 + (lane & 15) * 8
+    first = sent_ix(0, col, t, 8, LAT)
+    starts = [first + src * (LAT * 4) for src in range(TP)]
+    vals = fx.Vector.filled(8, 0.0, fx.Float32)
+    w = fx.Vector(
+        bo.buffer_load(rsrc(c["args"]["ln_w"]), col >> 1, vec_width=4, dtype=T.i32)
+    )
+    if wave < 7:
+        vals, total = _latr4_values(c, starts)
+        tl_stamp(c, 21)
+        if (lane & 15) == 0:
+            fx.ptr_store(total, red + chunk)
+    gpu.barrier()
+    partials = [
+        fx.Vector(
+            fx.ptr_load(red + 4 * j, result_type=fx.Vector.make_type(4, fx.Float32))
+        )
+        for j in range(7)
+    ]
+    tot = partials[0][0]
+    for q in range_constexpr(1, LN_TASKS):
+        tot = tot + partials[q // 4][q % 4]
+    r = hw_rsq(tot * fx.Float32(1.0 / LAT) + fx.Float32(c["ln_eps"]))
+    if wave < 7:
+        weights = w.bitcast(fx.BFloat16)
+        y = fx.Vector.from_elements(
+            [vals[j] * r * fx.Float32(weights[j]) for j in range(8)], fx.Float32
+        )
+        bo.buffer_store(
+            y.to(fx.BFloat16).bitcast(fx.Int32),
+            rsrc(c["ln"]),
+            (t * LAT + col) // 2,
+            cache_modifier=CM_DEV,
+        )
+    publish(c["put"], c["lnrdy"], t, fx.Int32(1), c["tid"] == 0)
+    tl_stamp(c, 22)
+    if wave < 7:
+        rearm_sent4(c["latrs_own"], starts)
+    gpu.barrier()
+
+
 @traced
 def stage_lnorm(c, t):
     """Token t's latent row: the ranks' LATR (rank order, fp32 -> bf16; wave w
@@ -2079,10 +2151,14 @@ def run_lnorm(c, bid):
     """The S latent rows on lnorm CTA bid (LN0 .. LN0 + LN_TASKS), a row a
     round."""
     s = c["S"]
+    latr4 = c.get("latr4", False)
     for rr in range_constexpr((s + LN_TASKS - 1) // LN_TASKS):
         t = bid - LN0 + LN_TASKS * rr
         if t < s:
-            stage_lnorm(c, t)
+            if const_expr(latr4):
+                stage_lnorm4(c, t)
+            else:
+                stage_lnorm(c, t)
 
 
 def up_splits(s):
