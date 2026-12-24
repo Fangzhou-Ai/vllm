@@ -44,43 +44,16 @@ def _generate(src: Path, tmp: Path) -> None:
             header = header.replace(old, "const int s = 0;")
         (sampled / path.name).write_text(header)
 
-    # Stop before AITER's generic C++ binding and launch only the specializations
-    # used by compact.hip. The threshold controls admission, never final rank.
+    # Only the exact final selector and its helpers are needed. The pilot
+    # and compaction kernels are implemented directly in compact.hip.
     text = (src / "kernels/topk_per_row_sampled_kernels.cu").read_text()
-    kernels, marker, _ = text.partition("struct Bufs")
-    old = (
-        "const int rank_row = RAGGED && len != pitch ? "
-        "max(1, (int)((double)rank * pitch / len)) : rank;"
+    kernels, marker, _ = text.partition(
+        '#include "topk_sampled/topk_generalize.hip.hpp"'
     )
-    if not marker or kernels.count(old) != 1:
+    if not marker:
         raise RuntimeError("Unsupported AITER sampled selector")
-    # Estimate the number of top-k hits in a sample of S elements. Extra
-    # headroom reduces full-row rescans when the sample overestimates the tail.
-    new = """const float expected = (float)(K * S) / len;
-    const int rank_row = min(S, int(expected + 6.5f * sqrtf(expected) + 2.0f));"""
-    kernels = kernels.replace("__restrict__ s_scan", "s_scan").replace(old, new)
-    # Sampling a long run at column zero can overweight attention sinks.
-    # Pick the middle 16 scores of each of 512 equal-width regions instead.
-    # AITER already bypasses sampling for len < S, so each region has room
-    # for at least four float4 vectors. Ignore any trailing partial vector.
-    old_load = (
-        "        const int chunk = u / v4_per_chunk;\n"
-        "        const int off4  = u % v4_per_chunk;\n"
-        "        return *(reinterpret_cast<const vfloat4*>(ri + "
-        "(size_t)chunk * chunk_stride) + off4);"
-    )
-    if kernels.count(old_load) != 1:
-        raise RuntimeError("Unsupported AITER pilot load")
-    new_load = """        constexpr unsigned runs = KPT * 1024 / 16;
-        constexpr unsigned width = 16 / 4;
-        const unsigned run = unsigned(u) / width;
-        const unsigned n4 = unsigned(len) / 4;
-        const unsigned begin = (run * n4) / runs;
-        const unsigned end = ((run + 1) * n4) / runs;
-        const unsigned phase = (end - begin - width + 1) / 2;
-        const unsigned idx = begin + phase + unsigned(u) % width;
-        return reinterpret_cast<const vfloat4*>(ri)[idx];"""
-    (tmp / "pilot.hpp").write_text(kernels.replace(old_load, new_load))
+    kernels = kernels.replace("__restrict__ s_scan", "s_scan")
+    (tmp / "exact.hpp").write_text(kernels + marker + "\n")
 
 
 def main() -> None:

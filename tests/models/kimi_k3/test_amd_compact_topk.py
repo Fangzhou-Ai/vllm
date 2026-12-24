@@ -40,8 +40,12 @@ def test_compact_topk_replay(pitch):
 
         gen = torch.Generator(device=device).manual_seed(17)
         lengths = (0, 1, 2047, 2048, 2049, 8191, 8192, 300663, 524288, 1048576, 65537)
-        for n in lengths:
+        # Exercise each of the four saturated edge bins as well.
+        edge_cases = {65536: -1e9, 65538: 1e9, 65539: -1e-9, 65540: 1e-9}
+        for n in (*lengths, *edge_cases):
             scores.normal_(generator=gen)
+            if n in edge_cases:
+                scores[0, :n].abs_().add_(1.0).mul_(edge_cases[n])
             if n == 524288:
                 # Each of the 512 strata is 1,024 scores wide. Put a single
                 # large value in each sampled run. Only 512 pass the pilot,

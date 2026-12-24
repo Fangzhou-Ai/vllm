@@ -18,13 +18,13 @@ def _library() -> ctypes.CDLL | None:
     # library from the working directory or the process-wide search path.
     try:
         lib = ctypes.CDLL(str(_LIBRARY))
-        lib.k31_mid16_workspace_size.argtypes = []
-        lib.k31_mid16_workspace_size.restype = ctypes.c_size_t
-        lib.k31_mid16.argtypes = [ctypes.c_void_p] * 5
-        lib.k31_mid16.restype = ctypes.c_int
+        lib.k31_mid16h8_workspace_size.argtypes = []
+        lib.k31_mid16h8_workspace_size.restype = ctypes.c_size_t
+        lib.k31_mid16h8.argtypes = [ctypes.c_void_p] * 5
+        lib.k31_mid16h8.restype = ctypes.c_int
     except (OSError, AttributeError):
         return None
-    if lib.k31_mid16_workspace_size() != _WORKSPACE_BYTES:
+    if lib.k31_mid16h8_workspace_size() != _WORKSPACE_BYTES:
         return None
     return lib
 
@@ -81,7 +81,7 @@ def try_select(logits: torch.Tensor, lengths: torch.Tensor, out: torch.Tensor) -
     scratch = _workspace(logits.device, stream)
     if scratch.data_ptr() % 256 != 0:
         return False
-    status = lib.k31_mid16(
+    status = lib.k31_mid16h8(
         logits.data_ptr(),
         lengths.data_ptr(),
         out.data_ptr(),
@@ -89,5 +89,5 @@ def try_select(logits: torch.Tensor, lengths: torch.Tensor, out: torch.Tensor) -
         stream,
     )
     if status:
-        raise RuntimeError(f"Kimi-K3.1 mid16 HIP launch failed with error {status}")
+        raise RuntimeError(f"Kimi-K3.1 mid16h8 HIP launch failed with error {status}")
     return True

@@ -309,10 +309,10 @@ def _select(logits, lengths, out, values=None, *, shard_model_len=0):
 
             if try_select(logits, lengths, out):
                 logger.info_once(
-                    "Kimi-K3.1 TP8 mid16 top-k active at pitch %d", logits.stride(0)
+                    "Kimi-K3.1 TP8 mid16h8 top-k active at pitch %d", logits.stride(0)
                 )
                 return
-            logger.warning_once("Kimi-K3.1 mid16 unavailable, using sampled top-k")
+            logger.warning_once("Kimi-K3.1 mid16h8 unavailable, using sampled top-k")
 
         from aiter.ops.topk import top_k_per_row_prefill_sampled
 

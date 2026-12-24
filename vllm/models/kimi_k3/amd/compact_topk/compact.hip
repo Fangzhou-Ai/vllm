@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-// build.py extracts the pilot and final selection from the installed AITER
+// build.py extracts the exact final selection from the installed AITER
 // sources at build time. See AITER-LICENSE for their MIT license and notices.
-#include "pilot.hpp"
+#include "exact.hpp"
 
 namespace {
 constexpr int kWidth = 1 << 20;
@@ -20,6 +20,93 @@ struct alignas(256) Workspace {
 };
 static_assert(sizeof(Workspace) == 98560);
 
+// Fold the sampled scores into descending bins. Saturate extreme
+// exponents while preserving a conservative lower bound for every bin.
+constexpr unsigned kBins = 8192;
+__device__ __forceinline__ unsigned bin_for(float x) {
+  constexpr int half = kBins / 2;
+  constexpr int bias = 112 * 128;
+  const unsigned bits = __float_as_uint(x);
+  const int slot = min(half - 1, max(0, int((bits & 0x7fffffffu) >> 16) - bias));
+  return (bits >> 31) ? half + slot : half - 1 - slot;
+}
+__device__ __forceinline__ unsigned bound(unsigned bin) {
+  constexpr unsigned half = kBins / 2;
+  constexpr unsigned bias = 112 * 128;
+  if (bin == kBins - 1) return 0x007fffffu;  // -inf
+  if (bin == half - 1) return 0x7fffffffu;  // -0
+  if (bin < half) return 0x80000000u + ((bias + half - 1u - bin) << 16);
+  return 0x80000000u - ((bias + bin - half + 1u) << 16);
+}
+
+// Map two aligned float4 reads per lane to the same 512 stratified runs as
+// the staged 6.5-margin pilot. One histogram covers both admission bytes.
+// Scores outside the represented exponent range saturate the edge bins.
+__global__ __launch_bounds__(1024, 1)
+void pilot(const float* logits, const int* ends, Workspace* ws) {
+  constexpr int per = kBins / 1024;
+  const int n = min(kWidth, max(0, *ends));
+  const int tid = threadIdx.x;
+  if (tid == 0) {
+    ws->count = 0;
+    ws->overflow = 0;
+    if (n < kSample) {
+      ws->threshold = 0;
+      ws->cutoff = __builtin_inff();
+    }
+  }
+  if (n < kSample) return;
+  const float expected = float(kTop * kSample) / n;
+  const unsigned rank = min(unsigned(kSample), unsigned(expected + 6.5f * sqrtf(expected) + 2.f));
+  const unsigned n4 = unsigned(n) / 4;
+  const unsigned run = unsigned(tid) / 4;
+  auto sample = [&](unsigned r) {
+    const unsigned start = (r * n4) / 512u;
+    const unsigned end = ((r + 1) * n4) / 512u;
+    const unsigned col = start + (end - start - 3u) / 2 + unsigned(tid % 4);
+    return reinterpret_cast<const vfloat4*>(logits)[col];
+  };
+  const auto x = sample(run);
+  const auto y = sample(run + 256);
+  __shared__ __align__(16) unsigned counts[kBins];
+  __shared__ unsigned totals[16];
+#pragma unroll
+  for (int i = 0; i < per; ++i) counts[i * 1024 + tid] = 0;
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    atomicAdd(&counts[bin_for(x[i])], 1u);
+    atomicAdd(&counts[bin_for(y[i])], 1u);
+  }
+  __syncthreads();
+  unsigned local[per] = {};
+  unsigned group = 0;
+#pragma unroll
+  for (int i = 0; i < per; ++i) {
+    local[i] = counts[tid * per + i];
+    group += local[i];
+  }
+  const int lane = tid & 63;
+  const int wave = tid >> 6;
+  const unsigned sum = aiter::wave_inclusive_sum_dpp(group);
+  if (lane == 63) totals[wave] = sum;
+  __syncthreads();
+  const unsigned subtotal = lane < wave ? totals[lane] : 0u;
+  const unsigned carry = aiter::wave_inclusive_sum_dpp(subtotal);
+  const unsigned before = sum - group + __shfl(carry, 15);
+  if (before < rank && before + group >= rank) {
+    unsigned offset = 0;
+    unsigned prefix = before;
+#pragma unroll
+    for (int i = 0; i < per - 1; ++i) {
+      prefix += local[i];
+      offset += prefix < rank;
+    }
+    const unsigned threshold = bound(tid * per + offset);
+    ws->threshold = threshold;
+    ws->cutoff = key_to_fp32<false>(threshold);
+  }
+}
 // Scan a 4096-element tile with four float4 loads per thread. Store the
 // admitted records in LDS and make one global reservation per nonempty
 // workgroup. The final selector sees an overflow flag if any reservation
@@ -75,17 +162,13 @@ __global__ __launch_bounds__(256) void compact4(const float* __restrict__ in,
 }
 }  // namespace
 
-extern "C" size_t k31_mid16_workspace_size() { return sizeof(Workspace); }
+extern "C" size_t k31_mid16h8_workspace_size() { return sizeof(Workspace); }
 
-extern "C" int k31_mid16(const float* in, const int* ends, int* out,
+extern "C" int k31_mid16h8(const float* in, const int* ends, int* out,
                             Workspace* ws, hipStream_t stream) {
   // build.py specializes RowExtents to start at zero on every invocation.
   const RowExtents<true> ext{nullptr, ends};
-  // Two coarse radix passes estimate the admission threshold. All four
-  // passes are used in final selection, including the exact fallback.
-  phase_a_threshold<true, kSample / 1024, false><<<1, 1024, 0, stream>>>(
-      in, kWidth, ext, 0, kSample, 2, 0, &ws->threshold, &ws->cutoff,
-      &ws->count, &ws->overflow, kTop, 0);
+  pilot<<<1, 1024, 0, stream>>>(in, ends, ws);
   compact4<<<kWidth / 4096, 256, 0, stream>>>(in, ends, ws);
   constexpr size_t dyn = kCapacity * 8 + 2 * WIDE_WORDS * 4;
   phase_c_select_contig<true, false, false, false><<<1, 1024, dyn, stream>>>(
