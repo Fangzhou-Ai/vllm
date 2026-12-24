@@ -50,12 +50,13 @@ def chunks(k):
     return (n + WAVES - 1) // WAVES, n
 
 
-def tiled_loads(lane, wave, w, row0, k, steps=None):
+def tiled_loads(lane, wave, w, row0, k, steps=None, ldk=None, k0=0):
     """BF16 weights from runtime.tiled.pack, in the order consumed by mfmas."""
     per, n = chunks(k)
     r_w = rsrc(w)
     # Dwords. Each chunk of 16 x 128 elements has four 1 KiB tiles.
-    head = row0 * (k // 2) + lane * 4
+    # A K2 part starts k0 columns into a 16-row region of width ldk.
+    head = row0 * ((k if ldk is None else ldk) // 2) + k0 * 8 + lane * 4
     out = []
     for i in range(per) if steps is None else steps:
         ch = wave + WAVES * i

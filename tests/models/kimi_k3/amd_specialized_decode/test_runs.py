@@ -631,6 +631,77 @@ def test_c1_gate_norm_guards(monkeypatch):
         assert [divmod(t, 16) for t in panels] == [(token, q) for q in range(8)]
 
 
+def test_k2_tile_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    key = run.RunBuild(tokens=8, qlen=8, nblocks=4, state_len=10)
+    assert key.k2tile == 0
+    with pytest.raises(ValueError, match="k2tile"):
+        replace(key, k2tile=4)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "k2tile=2")
+    with pytest.raises(ValueError, match="k2tile"):
+        build_overrides(f.name for f in fields(key))
+
+
+def test_k2_tile_layout():
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import _k2_weight
+
+    device = torch.device("cpu")
+    w = torch.arange(896 * 7168, dtype=torch.int16).view(torch.bfloat16)
+    w = w.view(896, 7168)
+    for rank in range(8):
+        src, dst = _k2_weight("w_gate", w, rank, device)
+        assert src.address == w.data_ptr() and dst.shape == (112, 7168)
+        # Invert the MFMA tile layout, including arbitrary BF16 bit patterns.
+        bits = dst.tensor.view(torch.int16).view(7, 224, 4, 16, 8)
+        actual = bits.permute(0, 3, 1, 2, 4).reshape(112, 7168)
+        assert torch.equal(actual, w.narrow(0, 112 * rank, 112).view(torch.int16))
+    for bad in (w[:112], w.t(), w.view(torch.int16), w.t().contiguous().t()):
+        with pytest.raises(ValueError, match="BF16"):
+            _k2_weight("w_gate", bad, 0, device)
+
+
+def test_k2_tile_rows():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import (
+        K2Tiles,
+        _k2_weight,
+    )
+
+    device = torch.device("cpu")
+    w = torch.zeros((3584, 7168), dtype=torch.bfloat16)
+    weights = {
+        name: _k2_weight(name, w[:n], 7, device)
+        for name, n in (("w_gate", 896), ("w_ld", 3584), ("w_sgu", 1536))
+    }
+    group = K2Tiles(3, device, [weights] * 4)
+    assert group.nbytes == 4 * (112 + 448 + 1536) * 7168 * 2
+    at = run.ROW_FIELDS.index
+    rows = [list(range(run.ROW_WORDS)) for _ in range(4)]
+    for i, row in enumerate(rows):
+        row[at("slot")] = i + 3
+        row[at("skip_k1")] = int(i == 0)
+        for name, (src, _) in weights.items():
+            row[at(name)] = src.address
+    ordinary = [r.copy() for r in rows]
+    packed = group.rows(rows)
+    assert rows == ordinary
+    for original, tiled in zip(rows, packed):
+        expected = original.copy()
+        for name, (_, dst) in weights.items():
+            expected[at(name)] = dst.tensor.data_ptr()
+        assert tiled == expected
+    for field in ("slot", "skip_k1", "w_ld"):
+        changed = [r.copy() for r in rows]
+        changed[0][at(field)] += 1
+        with pytest.raises(RuntimeError, match="changed"):
+            group.rows(changed)
+    with pytest.raises(RuntimeError, match="group"):
+        group.rows(rows[1:])
+
+
 def test_c1_exit_regs_guards(monkeypatch):
     from dataclasses import fields, replace
 

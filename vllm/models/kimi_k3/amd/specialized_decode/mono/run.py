@@ -497,6 +497,8 @@ class RunBuild:
     # word), 2 the K1 body's mix (its in-norm weight; not shown to pay).
     # -1 (default): 1 when ``opt`` has ``layer.OPT_WAITS``, else 0
     waits: int = -1
+    # Runtime-only. The associated descriptor rows point to private tiles.
+    k2tile: int = field(default=0, kw_only=True)
     # Wave-local activations for shared C1 DSA exits with sd_pair.
     exit_regs: int = field(default=0, kw_only=True)
     # Pair shared-down jobs on an eligible pulled C1 join. The runtime
@@ -562,6 +564,8 @@ class RunBuild:
             object.__setattr__(self, "lean", on if lean_on else 0)
         if self.dbt < 0:
             object.__setattr__(self, "dbt", k2.LEAN_ON[2] if lean_on else 0)
+        if self.k2tile not in (0, 2):
+            raise ValueError("KDA k2tile must be 0 or 2")
         if self.exit_regs not in (0, 1):
             raise ValueError("KDA exit_regs must be 0 or 1")
         if self.sd_pair not in (0, 1):
@@ -2220,6 +2224,11 @@ def build(key: RunBuild):
         assert key.reorder and key.nblocks <= 8 and not key.dbg
         assert len(dsa_pre.EXIT_FIELDS) <= ROW_WORDS
         assert dsa_pre.uk_tpad(s) <= 16 and kda.vals_all(s, ns, s * COLS * 4)
+    if key.k2tile:
+        assert use_exit_regs(key) and key.omap and not key.dense_first
+        assert (TP_, WAVES, gemv.ROWS, gemv.KCH) == (8, 8, 16, 128)
+        assert (HIDDEN, k2b.E, k2b.LAT, k2b.SI) == (7168, 896, 3584, 768)
+        assert (k2b.R_PARTS, k2b.L_PARTS) == (4, 2)
     if use_exit_regs(key):
         assert (HIDDEN, dsa_pre.QL, WAVES, gemv.KCH) == (7168, 1536, 8, 128)
         assert gemv.token_tiles(s, dsa_pre.XT) == gemv.token_tiles(s) == [(0, 8)]
@@ -2474,6 +2483,7 @@ def build(key: RunBuild):
         + (f"_wt{waits_of(key)}" if waits_of(key) else "")
         + ("_rw1" if key.route_wave else "")
         + ("_dx1" if use_exit_regs(key) else "")
+        + (f"_k2t{key.k2tile}" if key.k2tile else "")
         + ("_gn1" if key.gate_norm else "")
         + ("_dense0compact" if key.dense_first else "")
         + ("_ns" if key.stream_states else "")
@@ -2696,6 +2706,7 @@ def build(key: RunBuild):
             }
             c["ug_wave"] = bool(key.opt & k2.OPT_UG_WAVE) and s <= 8
             c["pack_down"] = k2.pack_down_enabled(s, key.opt)
+            c["k2tile"] = key.k2tile
             c["route_wave"] = key.route_wave
             c["route_bound"] = bool(key.opt & k2.OPT_ROUTE_BOUND) and s <= 8
             c["tag_x"] = bool(key.opt & k2.OPT_TAG_X)

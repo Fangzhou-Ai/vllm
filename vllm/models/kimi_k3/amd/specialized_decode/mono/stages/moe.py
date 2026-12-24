@@ -489,6 +489,11 @@ def early_loads(c, kind, i, q):
         w, row0 = a["w_ld"], c["rank"] * (LAT // TP) + i * ROWS
     else:
         w, row0 = a["w_sgu"], i * ROWS
+    if c.get("k2tile", 0):
+        # All three tiled operands already start at this rank's first row.
+        return gemv.tiled_loads(
+            c["lane"], c["wave"], w, i * ROWS, klen, ldk=HIDDEN, k0=q * klen
+        )
     return gemv.loads(c["lane"], c["wave"], w, row0, klen, ldk=HIDDEN, k0=q * klen)
 
 

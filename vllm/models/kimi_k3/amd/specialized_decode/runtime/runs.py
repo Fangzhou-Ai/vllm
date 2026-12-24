@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.bf16_pack import PackedInput
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.decode import Step
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import WholeLayer
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import K2Tiles
 
 logger = init_logger(__name__)
 
@@ -67,6 +68,7 @@ _NOT_OVERRIDABLE = frozenset(
         "join",
         "snapshot",
         "exit_pre",
+        "k2tile",
         "dense_first",
         "share_off",
         "inline_top",
@@ -441,7 +443,12 @@ class PendingExit(NamedTuple):
                 raise RuntimeError("Kimi dense exit changed during capture")
             self.issue(joined, self.incoming.prepend(self.rows, row))
         else:
-            self.issue(key, [*self.rows, row])
+            rows = self.rows
+            if key.k2tile:
+                if self.head.k2_tiles is None:
+                    raise RuntimeError("Missing K2 tiles for the joined exit")
+                rows = self.head.k2_tiles.rows(rows)
+            self.issue(key, [*rows, row])
 
 
 class KdaRun:
@@ -458,6 +465,7 @@ class KdaRun:
         self.issued = False
         self.packed_inputs: list[PackedInput] | None = None
         self.join_key = None
+        self.k2_tiles: K2Tiles | None = None
         self.exit_key = None
         self.dense_exit = None
         self.exit_layer = None
@@ -1094,6 +1102,7 @@ def configure_exits(runner, by, cpu, aux):
     from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.dsa import DsaM1Layer
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_agree, tp_min
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import K2Tiles
 
     if not tp_agree(os.getenv("K31_JOIN_EXIT") == "1" and runner.pull is not None, cpu):
         return
@@ -1109,6 +1118,9 @@ def configure_exits(runner, by, cpu, aux):
     compiled = {}
     linked: list[int] = []
     shared: list[int] = []
+    # All ranks choose the same layout before any descriptor can reference it.
+    tile = tp_agree(os.getenv("K31_K2_TILE") == "2", cpu)
+    retained = 0
     first_ready = tp_agree(_first_exit_ready(runner, by, aux, run), cpu)
     for i in sorted(by):
         head = by[i]
@@ -1156,8 +1168,28 @@ def configure_exits(runner, by, cpu, aux):
             continue
         assert candidate is not None  # A nonzero minimum requires local support.
         options = [candidate]
+        tiles = None
         if level == 2:
-            options.insert(0, replace(candidate, share_off=offset))
+            shared_key = replace(candidate, share_off=offset)
+            options.insert(0, shared_key)
+            if tile:
+                producer = by.get(i - 1)
+                if (
+                    run.use_exit_regs(shared_key)
+                    and shared_key.omap
+                    and type(producer) is DsaM1Layer
+                    and producer.next_run is head
+                    and len(head.layers) == 3
+                ):
+                    try:
+                        layers = [producer.layer, *(k.layer for k in head.layers)]
+                        tiles = K2Tiles.prepare(
+                            layers, runner.rank, runner.scratch.device
+                        )
+                    except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+                        logger.warning("K2 tile setup failed at layer %d (%s)", i, exc)
+                if tp_agree(tiles is not None, cpu):
+                    options.insert(0, replace(shared_key, k2tile=2))
         for option in options:
             if option not in compiled:
                 try:
@@ -1169,6 +1201,9 @@ def configure_exits(runner, by, cpu, aux):
                     )
                     compiled[option] = False
             if tp_agree(compiled[option], cpu):
+                head.k2_tiles = tiles if option.k2tile else None
+                if head.k2_tiles is not None:
+                    retained += head.k2_tiles.nbytes
                 head.exit_key = option
                 head.exit_layer = dsa
                 head.exit_scratch = scratch
@@ -1178,6 +1213,8 @@ def configure_exits(runner, by, cpu, aux):
                 if option.share_off:
                     shared.append(j)
                 break
+    if tile:
+        logger.info("K31_K2_TILE=2 retained %.3f GiB per rank", retained / 2**30)
     logger.info("K31_JOIN_EXIT compiled DSA projection layers %s", linked)
     if shared:
         logger.info("K31_SHARE_EXIT shared DSA projection layers %s", shared)
