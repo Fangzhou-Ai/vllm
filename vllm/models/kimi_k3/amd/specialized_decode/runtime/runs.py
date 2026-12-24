@@ -70,6 +70,7 @@ _NOT_OVERRIDABLE = frozenset(
         "share_off",
         "inline_top",
         "packed_input",
+        "pack_column",
     )
 )
 
@@ -414,7 +415,7 @@ class KdaRun:
                 d = delta if n == 0 else None
             w_in = kernel.input_weight()
             if self.packed_inputs is not None:
-                w_in = self.packed_inputs[n].for_weight(w_in)
+                w_in = self.packed_inputs[n].for_weight(w_in, self.key.pack_column)
             rows.append(
                 run.row_words(
                     prefix=prefix,
@@ -749,7 +750,7 @@ def configure_input_packing(heads: list[KdaRun], cpu) -> None:
     if not tp_agree(enabled, cpu):
         return
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
-    from vllm.models.kimi_k3.amd.specialized_decode.runtime.bf16_pack import PackedInput
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.bf16_pack import pack_group
 
     compiled = {}
     layers: list[int] = []
@@ -776,9 +777,15 @@ def configure_input_packing(heads: list[KdaRun], cpu) -> None:
         packed = None
         if compiled[candidate]:
             try:
-                packed = [PackedInput.prepare(k.input_weight()) for k in head.layers]
+                packed = pack_group([k.input_weight() for k in head.layers])
+                if packed[0].column >= 0:
+                    candidate = replace(candidate, pack_column=packed[0].column)
+                    compile_run(run, candidate)
             except Exception as exc:
+                packed = None
                 logger.warning("KDA BF16 pack failed at layer %d (%s)", first, exc)
+        # The decoder is rank-local. No peer observes packed data. Every
+        # rank must agree on success before any descriptor is published.
         if tp_agree(packed is not None, cpu):
             head.packed_inputs = packed
             head.key = candidate

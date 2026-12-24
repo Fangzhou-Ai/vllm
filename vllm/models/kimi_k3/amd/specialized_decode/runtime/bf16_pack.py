@@ -7,6 +7,17 @@ from typing import NamedTuple
 import torch
 
 _SHAPE = (6288, 7168)
+# Units of the 15-bit BF16 magnitude field. Together with the 12-bit
+# difference this covers an isolated low outlier up to 4383 counts away.
+COLUMN_OFFSET = 288
+
+
+class ColumnRetry(ValueError):
+    """Retry the group with one biased column per 128-wide K tile."""
+
+    def __init__(self, column: int):
+        super().__init__("KDA BF16 row span exceeds 12 bits")
+        self.column = column
 
 
 def _lanes(x: torch.Tensor) -> torch.Tensor:
@@ -14,7 +25,7 @@ def _lanes(x: torch.Tensor) -> torch.Tensor:
     return x.reshape(-1, 16, 4, 4, 8).permute(0, 3, 1, 2, 4).reshape(-1, 64, 4, 4, 2)
 
 
-def _pack(weight: torch.Tensor) -> torch.Tensor:
+def _pack(weight: torch.Tensor, column: int = -1) -> torch.Tensor:
     """Encode each 16 x 128 BF16 tile in 848 dwords (formerly 1024).
 
     Each row has one unsigned 15-bit base, 128 unsigned 12-bit differences
@@ -27,18 +38,25 @@ def _pack(weight: torch.Tensor) -> torch.Tensor:
         or not weight.is_contiguous()
     ):
         raise ValueError("Expected a contiguous KDA BF16 input projection")
+    if not -1 <= column < 128:
+        raise ValueError("Invalid KDA BF16 pack column")
     tiles = weight.numel() // (16 * 128)
     payload = torch.empty(tiles * 848, dtype=torch.int32, device=weight.device)
     planes, signs, bases = payload.split((tiles * 768, tiles * 64, tiles * 16))
     shifts = torch.arange(15, -1, -1, dtype=torch.int32, device=weight.device)
     spans = []
+    peaks = []
     start = 0
-    # Bound temporary allocations. One synchronization per shard.
-    for rows in weight.view(torch.int16).split(256):
+    # Bound temporary allocations. One synchronization on ordinary shards.
+    chunks = weight.view(torch.int16).split(256)
+    for rows in chunks:
         raw = rows.view(-1, 16, 56, 128).transpose(1, 2).reshape(-1, 16, 128)
         index = slice(start, start + len(raw))
         start += len(raw)
         mag = raw.int() & 0x7FFF
+        if column >= 0:
+            mag[..., column] += COLUMN_OFFSET
+            peaks.append(mag[..., column].max())
         base, limit = torch.aminmax(mag, dim=-1)
         spans.append((limit - base).max())
         lo, hi = _lanes(mag - base[..., None]).unbind(-1)
@@ -52,8 +70,19 @@ def _pack(weight: torch.Tensor) -> torch.Tensor:
         flags = low.int() | (high.int() << 16)
         signs.view(-1, 64)[index] = (flags << shifts).sum(-1, dtype=torch.int32)
         bases.view(-1, 16)[index] = base | (base << 16)
-    if torch.stack(spans).max().item() > 4095:
-        raise ValueError("KDA BF16 row span exceeds 12 bits")
+    if peaks and torch.stack(peaks).max().item() > 0x7FFF:
+        raise ValueError("KDA BF16 biased magnitude exceeds 15 bits")
+    span = torch.stack(spans)
+    if span.max().item() > 4095:
+        if column >= 0:
+            raise ValueError("KDA BF16 biased row span exceeds 12 bits")
+        # Revisit only the failing chunk. The minimum of the widest row
+        # is a candidate, subject to a full validation of the whole run.
+        chunk = chunks[span.argmax().item()]
+        mag = chunk.reshape(-1, 128).int() & 0x7FFF
+        low, high = torch.aminmax(mag, dim=1)
+        row = (high - low).argmax()
+        raise ColumnRetry(int(mag[row].argmin().item()))
     return payload
 
 
@@ -64,13 +93,16 @@ class PackedInput(NamedTuple):
     address: int
     version: int | None
     data: torch.Tensor
+    column: int = -1
 
     @classmethod
-    def prepare(cls, weight: torch.Tensor) -> "PackedInput":
+    def prepare(cls, weight: torch.Tensor, column: int = -1) -> "PackedInput":
         version = None if weight.is_inference() else weight._version
-        return cls(weight, weight.data_ptr(), version, _pack(weight))
+        return cls(weight, weight.data_ptr(), version, _pack(weight, column), column)
 
-    def for_weight(self, weight: torch.Tensor) -> torch.Tensor:
+    def for_weight(self, weight: torch.Tensor, column: int = -1) -> torch.Tensor:
+        if self.column != column:
+            raise RuntimeError("KDA BF16 packed input column mismatch")
         # As elsewhere in specialized decode, weight reload is unsupported.
         # Reject stale sources while writing eager or captured descriptors.
         if (
@@ -83,3 +115,14 @@ class PackedInput(NamedTuple):
         ):
             raise RuntimeError("KDA input projection changed after packing")
         return self.data
+
+
+def pack_group(weights: list[torch.Tensor]) -> list[PackedInput]:
+    """One K1 decoder serves all rows of a run on the local TP rank."""
+    try:
+        return [PackedInput.prepare(w) for w in weights]
+    except ColumnRetry as exc:
+        column = exc.column
+    # Release the failed attempt before packing the complete group again.
+    # A second failure propagates to the caller's collective fallback.
+    return [PackedInput.prepare(w, column) for w in weights]

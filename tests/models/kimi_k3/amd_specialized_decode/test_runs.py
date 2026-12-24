@@ -125,6 +125,7 @@ def test_build_overrides(monkeypatch):
         "inline_top=1",
         "share_off=16384",
         "packed_input=1",
+        "pack_column=74",
     ):
         monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", shape)
         with pytest.raises(ValueError, match="VLLM_KIMI_SD_RUN_BUILD"):
@@ -141,6 +142,7 @@ def test_build_overrides(monkeypatch):
                     "inline_top",
                     "share_off",
                     "packed_input",
+                    "pack_column",
                 }
             )
 
@@ -160,6 +162,32 @@ def test_lossless_input_pack_rejects_overflow_and_stale_sources():
         packed.for_weight(weight)
     with pytest.raises(ValueError, match="span"):
         PackedInput.prepare(weight)
+
+
+def test_lossless_input_pack_retries_the_whole_group():
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.bf16_pack import (
+        pack_group,
+    )
+
+    ordinary = torch.zeros((6288, 7168), dtype=torch.bfloat16)
+    outlier = torch.zeros_like(ordinary)
+    row = outlier.view(torch.int16)[-1, -128:]
+    row.fill_(4383)
+    row[117] = -32768  # negative zero, 4095 counts from the maximum after bias
+    first, last = pack_group([ordinary, outlier])
+    assert first.column == last.column == 117
+    assert first.for_weight(ordinary, 117) is first.data
+    with pytest.raises(RuntimeError, match="column"):
+        last.for_weight(outlier, 116)
+
+    # The first layer fitted before the retry. Biasing it would overflow
+    # a halfword despite a small range, so the whole group must fail.
+    ordinary.view(torch.int16)[0, :128] = 32480
+    with pytest.raises(ValueError, match="15 bits"):
+        pack_group([ordinary, outlier])
+    row[0] = 4384
+    with pytest.raises(ValueError, match="12 bits"):
+        pack_group([outlier])
 
 
 @pytest.fixture
@@ -589,6 +617,11 @@ def test_c1_packed_input_guards():
         group_heads=1,
     )
     assert run.can_pack_input(key)
+    with pytest.raises(ValueError, match="pack_column"):
+        replace(key, pack_column=74)
+    for invalid in (-2, 128):
+        with pytest.raises(ValueError, match="pack_column"):
+            replace(key, packed_input=True, pack_column=invalid)
     assert not run.can_pack_input(replace(key, group_heads=0))
     for nblocks, bw in ((2, 1), (4, 1), (7, 0), (7, 1), (8, 0), (8, 1)):
         base = replace(key, nblocks=nblocks, bw=bw)

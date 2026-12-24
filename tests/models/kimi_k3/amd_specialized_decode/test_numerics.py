@@ -1382,6 +1382,7 @@ def _kda_run_opt_worker(
         reorder=0,
         group_heads=0,
         packed_input=None,
+        pack_column=-1,
         nblocks=4,
         windows=False,
     ):
@@ -1420,8 +1421,17 @@ def _kda_run_opt_worker(
                 bits[0, :4:2] = 11776
                 bits[0, 1:4:2] = 15871
                 bits[-4:] &= -32768
+                if pack_column >= 0:
+                    # Force an exact retry on one selected column across all
+                    # tiles, including the DMA and predecoded K chunks.
+                    chosen = bits[:, pack_column::128]
+                    limit = 15871 - bf16_pack.COLUMN_OFFSET
+                    chosen.copy_((chosen & -32768) | (chosen & 32767).clamp(max=limit))
+                    bits[0, pack_column] = 11776 - bf16_pack.COLUMN_OFFSET
                 if packed_input:
-                    w["w_in"] = bf16_pack.PackedInput.prepare(w["w_in"]).data
+                    w["w_in"] = bf16_pack.PackedInput.prepare(
+                        w["w_in"], pack_column
+                    ).data
             w["prefix"] = prefix
             w["blocks"] = inputs[0]["blocks"]
             if entry is not None:
@@ -1456,6 +1466,7 @@ def _kda_run_opt_worker(
             reorder=reorder,
             group_heads=group_heads,
             packed_input=bool(packed_input),
+            pack_column=pack_column if packed_input else -1,
             bw=int(entry is not None),
         )
         assert key.reorder == reorder
@@ -1575,6 +1586,19 @@ def _kda_run_opt_worker(
             assert torch.equal(
                 a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
             ), (routed, i)
+
+    # Different ranks can use different halves of the corrected dword
+    # while the remaining ranks keep the ordinary packed decoder.
+    column = {2: 74, 7: 117}.get(rank, -1)
+    packed_args = dict(
+        args, reorder=1, group_heads=1, route_wave=True, pack_column=column
+    )
+    want = launch(opt, packed_input=False, **packed_args)
+    got = launch(opt, packed_input=True, **packed_args)
+    for i, (a, b) in enumerate(zip(got, want)):
+        assert torch.equal(
+            a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+        ), i
 
     # Folded DSA at layer 35 precedes a block write. The entry producer
     # reads three blocks, the KDA consumer writes and then uses a fourth.

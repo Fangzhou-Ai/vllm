@@ -222,8 +222,11 @@ support packing with `route_wave=1,std=1,cflag=0,tail=0`.
 Packing is off by default. Keep the KDA weights in their original layout
 (`K31_TILE_BF16=dsa` or `off`). The packed copy adds about 71.2 MiB per
 eligible layer on each GPU. Prefill and separate launches keep the original
-weights. At startup, each TP rank verifies that the differences from the
-smallest BF16 magnitude in every 128-column row fragment fit in 12 bits.
+weights. At startup, each TP rank checks the range of BF16 magnitude bits
+in every 128-column row fragment. If a range exceeds 12 bits, the rank
+tries adding 288 to the magnitude field at one column in each fragment of
+the run. It verifies that all magnitudes fit in 15 bits and all ranges fit
+in 12 bits. The decoder reverses the integer offset before multiplication.
 If any rank cannot encode a group exactly or compile the packed kernel,
 all ranks keep the original group. Check `K31_KDA_BF16_PACK enabled on layers`
 for the list. Packed runs restore the original BF16 bits before the matrix

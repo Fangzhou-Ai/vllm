@@ -105,6 +105,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.sync import (
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import gemv as gemv
 from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe as k2b
+from vllm.models.kimi_k3.amd.specialized_decode.runtime.bf16_pack import COLUMN_OFFSET
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 TP_ = k2b.TP
@@ -506,8 +507,14 @@ class RunBuild:
     inline_top: str = ""
     # At C1, build the sorted expert union on one wave during LATQ4.
     route_wave: int = 0
+    # A rank-local column within each 128-wide tile. -1 keeps plain packing.
+    pack_column: int = -1
 
     def __post_init__(self):
+        if self.pack_column != -1 and not (
+            self.packed_input and 0 <= self.pack_column < 128
+        ):
+            raise ValueError("Invalid KDA pack_column")
         if self.tokens != 8 or self.qlen != 8 or self.state_len != 10:
             object.__setattr__(self, "dma_in", 0)
         if self.reorder not in (0, 1):
@@ -1089,11 +1096,11 @@ def exact_frag(c, group, ops, i):
             )
         else:
             packed.append(raw[p - 1 if i == 5 else p])
-    return packed, sign, base
+    return packed, sign, base, c["pack_column"], c["lane"]
 
 
 def exact_bf(ops, q):
-    packed, sign, base = ops
+    packed, sign, base, column, lane = ops
     a, b, d = [p[q] for p in packed]
     vals = [
         a & 0x0FFF0FFF,
@@ -1105,6 +1112,13 @@ def exact_bf(ops, q):
     # only 12-bit differences and the original magnitudes fit 15 bits.
     si = fx.Int32(-2147450880)  # 0x80008000
     words = [base + (vals[j] | ((sign << (4 * q + j)) & si)) for j in range(4)]
+    if column >= 0 and q == column // 32:
+        # Each lane holds 8 columns per quarter. The encoder checked that
+        # the biased magnitude fits 15 bits, so neither half can borrow.
+        j = (column % 8) // 2
+        bias = COLUMN_OFFSET << (16 * (column % 2))
+        offset = (lane // 16 == (column // 8) % 4).select(fx.Int32(-bias), fx.Int32(0))
+        words[j] = words[j] + offset
     return fx.Vector.from_elements(words, fx.Int32).bitcast(fx.BFloat16)
 
 
@@ -2226,6 +2240,7 @@ def build(key: RunBuild):
         + (f"_sel{key.inline_top[:10]}" if key.inline_top else "")
         + ("_gh1" if key.group_heads else "")
         + ("_bf13" if key.packed_input else "")
+        + (f"_col{key.pack_column}d{COLUMN_OFFSET}" if key.pack_column >= 0 else "")
         + ("_dec5" if predecode else "")
         + ("_xpre1" if key.exit_pre else "")
         + ("_dshare1" if key.share_off else "")
@@ -2339,6 +2354,7 @@ def build(key: RunBuild):
             "reorder": key.reorder,
             "group_heads": key.group_heads,
             "packed_input": key.packed_input,
+            "pack_column": key.pack_column,
             "predecode": predecode,
             "dma": env["xl"] + DMA_BASE // 4 if key.dma_in else None,
             "st_defer": bool(key.std),
