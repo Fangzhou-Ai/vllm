@@ -417,7 +417,9 @@ def swa_supported(s, layer, md, kv):
 class DraftMono:
     """Collective on the TP group: every rank builds it at the same point."""
 
-    def __init__(self, model, device: torch.device, heads: bool) -> None:
+    def __init__(
+        self, model, device: torch.device, heads: bool, *, advance: bool = False
+    ) -> None:
         from vllm.models.kimi_k3.amd.specialized_decode.draft import kernel as dk
 
         self.dk = dk
@@ -484,6 +486,7 @@ class DraftMono:
                 self.key(7, 0, True),
                 self.weights,
                 gather=self.table is not None,
+                advance=advance,
             )
         self.served = 0
         self._why_ops: str | None = None
@@ -684,7 +687,6 @@ class DraftMono:
         if not self.serves(s):
             self.mono_fwd = False
             return type(m).forward(m, input_ids, positions, input_embeds)
-        self.runner.step_begin()
         self.mono_fwd = True
         ctxs, why = self.contexts(s) if self.heads else (None, "off")
         if ctxs is None:
@@ -693,6 +695,7 @@ class DraftMono:
                 self._why_ops = why
             if input_embeds is None:
                 input_embeds = m.embed_input_ids(input_ids)
+            self.runner.step_begin()
             x = self._forward_ops(positions, input_embeds)
         else:
             if input_embeds is None and (
@@ -767,7 +770,10 @@ class DraftMono:
             lookup = (self.table, input_ids) if gather else None
             if gather:
                 logger.info_once("DSpark draft stack gathers replicated embeddings")
+            if not self.stack.advance:
+                self.runner.step_begin()
             return self.stack.forward(rows, w0["in_w"], heads, metadata, lookup=lookup)
+        self.runner.step_begin()
         head0 = self.head_args(0, positions, ctxs[0])
         if input_embeds is None:
             residual = self.emb[:s]
@@ -892,7 +898,8 @@ def setup(spec) -> None:
         return
     why_heads = head_reason(model)
     heads = tp_agree(why_heads is None, group)
-    mono = DraftMono(model, spec.device, heads)
+    advance = tp_agree(os_flag("K31_DRAFT_EPOCH", "0") == "1", group)
+    mono = DraftMono(model, spec.device, heads, advance=advance)
     if not tp_agree(mono.table is not None, group):
         mono.table = None
         if mono.stack is not None:

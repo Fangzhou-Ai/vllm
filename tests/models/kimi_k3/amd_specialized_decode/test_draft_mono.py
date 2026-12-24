@@ -490,6 +490,21 @@ def test_draft_post_tp8_matches_vllm_ops_and_replays(
 @ray.remote(num_gpus=1, max_calls=1)
 @torch.inference_mode()
 def _stack_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    _stack_case(monkeypatch, tp_size, pp_size, rank, distributed_init_port, False)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+@torch.inference_mode()
+def _stack_epoch_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    _stack_case(monkeypatch, tp_size, pp_size, rank, distributed_init_port, True)
+
+
+def _stack_case(monkeypatch, tp_size, pp_size, rank, distributed_init_port, advance):
+    from vllm.models.kimi_k3.amd.specialized_decode.draft.stack import (
+        BLOCKS,
+        EPOCH_BYTES_OFFSET,
+    )
+
     device = _init_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
 
     from vllm.models.kimi_k3.amd.ops import flydsl_swa_gqa as swa
@@ -544,8 +559,15 @@ def _stack_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
         middle,
         [dict(w, w_qkv=h["w_qkv"]) for w, h in zip(weights, head)],
         gather=True,
+        advance=advance,
     )
     stack.compile()
+    private = stack.workspace[
+        EPOCH_BYTES_OFFSET : EPOCH_BYTES_OFFSET + 4 * BLOCKS
+    ].view(torch.int32)
+    first_step = (1 << 22) - 4
+    if advance:
+        private.fill_(first_step)
     # Keep JIT time outside every inter-rank device wait.
     with monkeypatch.context() as mp:
         mp.setenv("COMPILE_ONLY", "1")
@@ -594,7 +616,8 @@ def _stack_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
             )
 
     def forward():
-        runner.step_begin()
+        if not advance:
+            runner.step_begin()
         return stack.forward(embedding, first_norm, head, metadata)
 
     def check_runner():
@@ -613,7 +636,8 @@ def _stack_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
     gathered = torch.empty_like(embedding)
 
     def lookup():
-        runner.step_begin()
+        if not advance:
+            runner.step_begin()
         return stack.forward(gathered, first_norm, head, metadata, lookup=(table, ids))
 
     for case, length in enumerate((3555, 7, 65, 2048, 2051, 2055, 4096, 19)):
@@ -635,6 +659,7 @@ def _stack_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
         dist.barrier()
         reference()
         check_runner()
+        before = runner.epoch.item()
         if case == 0:
             got = forward()
         else:
@@ -672,6 +697,9 @@ def _stack_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
                     got = lookup()
             lookup_graph.replay()
         check_runner()
+        assert runner.epoch.item() == before + 2
+        if advance:
+            assert torch.all(private == first_step + 2 * (case + 1))
         assert torch.equal(gathered, embedding), (rank, length, "embedding")
         assert torch.equal(got, out), (rank, length, "lookup output")
         assert torch.equal(cache.view(torch.uint8), ref_cache.view(torch.uint8))
@@ -760,6 +788,13 @@ def test_draft_embedding_admission(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_draft_stack_tp8_fp8_swa_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     """The five-layer stack matches stock heads, SWA and tails exactly."""
     multi_process_parallel(monkeypatch, 8, 1, _stack_worker)
+
+
+@needs_gfx950
+@multi_gpu_test(num_gpus=8)
+def test_draft_stack_tp8_fused_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Alternate lookup, plain and standalone launches across a tag wrap."""
+    multi_process_parallel(monkeypatch, 8, 1, _stack_epoch_worker)
 
 
 # ---------------------------------------------------------------- Markov

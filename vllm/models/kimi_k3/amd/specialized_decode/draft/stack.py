@@ -60,7 +60,10 @@ from vllm.models.kimi_k3.amd.specialized_decode.draft.kernel import (
     wait_flags,
     wait_rstd,
 )
-from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.kda import step_tag
+from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.kda import (
+    TAG_SLOTS,
+    step_tag,
+)
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.debug import (
     region_ids,
     stamp,
@@ -337,6 +340,10 @@ def swa_front(c, key, attn, a):
                 if c["wave"] < 3:
                     sw_tile(c, a, q0, nq, sl, lo + sp * 4, kvh, sp)
                 publish(c["put"], a["srdy"], bid, fx.Int32(1), c["tid"] == 0)
+            elif c["tid"] == 0:
+                # Refresh idle splits too. Otherwise a tag from a previous
+                # long window could match again after 2**22 short steps.
+                c["put"](a["srdy"], bid, fx.Int32(0))
         else:
             sw_combine(c, a, attn, q0, nq, nact, bid - SW_K)
 
@@ -554,6 +561,9 @@ def push_o_tiles(c, acc, second, task, peers):
 
 _STACK_BUILDS: dict = {}
 STACK_STRIDE = 2 * 1024 * 1024
+# Use only the unused end of the initial workspace, below the final
+# 2048 bytes reserved for the inter-layer QKV handoff.
+EPOCH_BYTES_OFFSET = STACK_STRIDE - 4096
 STACK_COLS = (
     "attn",
     "res_in",
@@ -684,9 +694,9 @@ def stage_native(c, key, a):
     stamp(c["tl_on"], c["tls"], c["tid"], 12)
 
 
-def build_stack(key: DraftPostBuild, gather: bool = False):
-    if (key, gather) in _STACK_BUILDS:
-        return _STACK_BUILDS[key, gather]
+def build_stack(key: DraftPostBuild, gather: bool = False, advance: bool = False):
+    if (key, gather, advance) in _STACK_BUILDS:
+        return _STACK_BUILDS[key, gather, advance]
     check(key)
     assert key.kv_fp8 and key.pre and key.post and not key.embed
     assert not gu_split(key.tokens)
@@ -697,6 +707,9 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
     assert PAIRS == AR_GROUP * 8 and AR_GROUP * AR_PITCH <= THREADS * AR_WIDTH
     assert dk.ar_half_pairs() >= TP * AR_TASKS * AR_PITCH
     assert scratch_bytes(key) <= STACK_STRIDE - 2048
+    if advance:
+        assert scratch_bytes(key) <= EPOCH_BYTES_OFFSET
+        assert dk.LAUNCH_SLOTS % 2 == 0 and BLOCKS * 4 <= 2048
     s, inter = key.tokens, key.inter
     lay = scratch_layout(key)
     play = peer_layout()
@@ -721,7 +734,11 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
     assert lds_bytes(Lds) <= LDS_BYTES, lds_bytes(Lds)
 
     keyed = key_tuple(key, _SOURCES) + (("gather", gather),)
-    name = "k3_dspark_stack_s7_fp8_pair_o" + ("_embed" if gather else "")
+    name = "k3_dspark_stack_s7_fp8_pair_o"
+    if advance:
+        name += "_epoch"
+        keyed += (("epoch", True),)
+    name += "_embed" if gather else ""
 
     @traced
     def iteration(env, slot):
@@ -735,14 +752,19 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
         bid = (env["bid"] + z) & (BLOCKS - 1)
         lane, wave = tid % 64, tid // 64
         peers, rank = env["peers"] + z64, env["rank"] + z
-        epoch, health, alarm = (
-            env["epoch"] + z64,
+        health, alarm = (
             env["health"] + z64,
             env["alarm"] + z64,
         )
         scratch = env["workspace"] + z64 + fx.Int64(slot) * STACK_STRIDE
-        mb = Mailbox(step_tag(epoch, slot) - 1, health, alarm, region_ids(REGIONS))
-        par = launch_parity(epoch, slot)
+        if const_expr(advance):
+            tag = (env["step"] % (1 << 22)) * TAG_SLOTS + slot
+            par = slot % 2
+        else:
+            epoch = env["epoch"] + z64
+            tag = step_tag(epoch, slot) - 1
+            par = launch_parity(epoch, slot)
+        mb = Mailbox(tag, health, alarm, region_ids(REGIONS))
         bases = peer_bases(peers, TP)
         own = load_ptr64(peers, rank)
         peer = {}
@@ -1054,9 +1076,7 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
             )
 
             if bid >= HEAD0:
-                notify = Mailbox(
-                    step_tag(epoch, slot + 1) - 1, health, alarm, region_ids(REGIONS)
-                )
+                notify = Mailbox(tag + 1, health, alarm, region_ids(REGIONS))
                 signal = sreg(scratch, 2 * STACK_STRIDE - 2048, "qkvrdy")
                 publish(notify.put, signal, bid - HEAD0, fx.Int32(1), tid == 0)
         gpu.barrier()
@@ -1077,12 +1097,31 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
         alloc = fx.SharedAllocator()
         lds = alloc.allocate(Lds).peek()
         tab = lds.tab.ptr
-        if tid < STACK_WORDS:
-            x = fx.Vector(
-                bo.buffer_load(rsrc(table), 2 * tid, vec_width=2, dtype=T.i32)
-            )
-            fx.ptr_store(x[0], tab + 2 * tid)
-            fx.ptr_store(x[1], tab + 2 * tid + 1)
+        if const_expr(advance):
+            # Own one private step counter per workgroup. Slot zero
+            # forms the first QKV and never uses O projection weights,
+            # so its w_o entry can broadcast the step at the table barrier.
+            # The Markov sampler reads the public scalar after this launch.
+            if tid == 0:
+                step = (
+                    ld_i32(workspace + fx.Int64(EPOCH_BYTES_OFFSET), fx.block_idx.x) + 1
+                )
+                fx.ptr_store(step, tab + 2 * COLUMN["w_o"])
+            if (tid == 1) & (fx.block_idx.x == 0):
+                bo.buffer_store(ld_i32(epoch, 0) + 1, rsrc(epoch), 0)
+            if (tid < STACK_WORDS) & (tid != COLUMN["w_o"]):
+                x = fx.Vector(
+                    bo.buffer_load(rsrc(table), 2 * tid, vec_width=2, dtype=T.i32)
+                )
+                fx.ptr_store(x[0], tab + 2 * tid)
+                fx.ptr_store(x[1], tab + 2 * tid + 1)
+        else:
+            if tid < STACK_WORDS:
+                x = fx.Vector(
+                    bo.buffer_load(rsrc(table), 2 * tid, vec_width=2, dtype=T.i32)
+                )
+                fx.ptr_store(x[0], tab + 2 * tid)
+                fx.ptr_store(x[1], tab + 2 * tid + 1)
         gpu.barrier()
         env = {
             "w64": uniform(tid),
@@ -1100,10 +1139,19 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
             "xl": lds.xl.ptr,
             "tls": lds.tls.ptr,
         }
+        if const_expr(advance):
+            env["step"] = uniform(fx.ptr_load(tab + 2 * COLUMN["w_o"]))
         slot = fx.Int32(0)
         while slot <= layers:
             iteration(env, slot)
             slot = slot + 1
+        if const_expr(advance):  # noqa: SIM102 - compile-time guard
+            if tid == 0:
+                bo.buffer_store(
+                    fx.ptr_load(tab + 2 * COLUMN["w_o"]),
+                    rsrc(workspace + fx.Int64(EPOCH_BYTES_OFFSET)),
+                    fx.block_idx.x,
+                )
 
     @flyc.jit
     def launch_stack(
@@ -1122,19 +1170,24 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
             table, workspace, peers, rank, epoch, health, alarm, layers
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
-    _STACK_BUILDS[key, gather] = launch_stack
+    _STACK_BUILDS[key, gather, advance] = launch_stack
     return launch_stack
 
 
 class DraftStack:
     """Static packed weights and private scratch for one serial TP8 runner."""
 
-    def __init__(self, runner, key: DraftPostBuild, weights, *, gather=False):
+    def __init__(
+        self, runner, key: DraftPostBuild, weights, *, gather=False, advance=False
+    ):
         assert len(weights) == 5
         self.key = key
         self.runner = runner
-        self.fn = build_stack(key)
-        self.embed_fn = build_stack(key, gather=True) if gather else None
+        self.advance = advance
+        self.fn = build_stack(key, advance=advance)
+        self.embed_fn = (
+            build_stack(key, gather=True, advance=advance) if gather else None
+        )
         self.weights = []
         self.qkv = []
         for w in weights:
