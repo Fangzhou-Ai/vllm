@@ -126,6 +126,7 @@ SW_NS = 33
 SW_NP = 48
 SW_K = KV_HEADS * SW_NS
 SW_N = Q_HEADS * 8
+GU_EARLY_STEPS = 7
 
 
 def sw_vec(addr, off):
@@ -371,13 +372,13 @@ def scratch_bytes(key: DraftPostBuild) -> int:
     return max(o + n for o, n in scratch_layout(key).values())
 
 
-def native(lane, wave, w, nbytes, row0, k, live):
-    """Read MFMA tiles. The reducers issue out-of-bounds loads."""
+def native(lane, wave, w, nbytes, row0, k, live, *, start=0, stop=None):
+    """Read MFMA tiles for steps [start, stop). Reducers issue out-of-bounds loads."""
     per, n = gemv.chunks(k)
     r_w = rsrc(w, nbytes)
     head = live.select(row0 * (k // 2) + lane * 4, fx.Int32(nbytes // 4))
     out = []
-    for i in range(per):
+    for i in range(start, per if stop is None else stop):
         ch = fx.min(wave + WAVES * i, n - 1)
         base = head + ch * 1024
         out.append(
@@ -579,9 +580,8 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
 
         if slot > 0:
             # Issue O projection reads ahead of attention.
-            # the gate_up weights only after them (every CU's loads share the
-            # memory, an earlier gate_up issue holds o_proj back); the
-            # reducers issue none (their AR polls would wait behind them)
+            # Issue the first gate/up loads after local attention work so
+            # they do not compete with the initial O reads.
             o_n = HIDDEN * OK * 2
             g_n = 2 * inter * HIDDEN * 2
             d_n = HIDDEN * inter * 2
@@ -636,6 +636,21 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
                 "pml": scratch + fx.Int64(lay["pml"][0]),
             }
             swa_front(c, key, stack_word(table, idx + COLUMN["attn"]), sa)
+            # Most workers do no local SWA. Use their wait for the
+            # combined attention rows to start loading gate/up weights.
+            # Preserve the chunk order consumed by the gate/up MFMAs.
+            rocdl.sched_barrier(0)
+            gu_early = native(
+                lane,
+                wave,
+                stack_word(table, idx + COLUMN["w_gu"]),
+                g_n,
+                bid * ROWS,
+                HIDDEN,
+                is_w,
+                stop=GU_EARLY_STEPS,
+            )
+            rocdl.sched_barrier(0)
             if is_w:
                 wait_flags(c, sa["ardy"], s * KV_HEADS)
                 rows_store(
@@ -663,18 +678,35 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
             stamp(on, tls, tid, 2)
 
             # ---- workers: the gate_up weights in flight over the MSQ1 wait,
-            # the normed rows, gate_up -> ACT; the down weights in flight
-            # from right after the gate_up MFMAs
+            # then the normed rows, gate_up -> ACT and down projection.
             if is_w:
-                gops = native(
-                    lane,
-                    wave,
-                    stack_word(table, idx + COLUMN["w_gu"]),
-                    g_n,
-                    bid * ROWS,
-                    HIDDEN,
-                    is_w,
+                gops = gu_early
+                rocdl.sched_barrier(0)
+                # The other half issues after the ACT store. The vmcnt
+                # allowance below counts only these later reads.
+                down_first, down_second = (
+                    native(
+                        lane,
+                        wave,
+                        stack_word(table, idx + COLUMN["w_d"]),
+                        d_n,
+                        bid * ROWS,
+                        inter,
+                        is_w,
+                        stop=1,
+                    ),
+                    native(
+                        lane,
+                        wave,
+                        stack_word(table, idx + COLUMN["w_d"]),
+                        d_n,
+                        (bid + NW) * ROWS,
+                        inter,
+                        is_w,
+                        stop=1,
+                    ),
                 )
+                rocdl.sched_barrier(0)
                 wait_rstd(c, msq1, key.eps)
                 stamp(on, tls, tid, 3)
                 build_x(c, res, stack_word(table, idx + COLUMN["w_pn"]))
@@ -687,7 +719,8 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
                     bid,
                     inter,
                     lambda: (
-                        native(
+                        down_first
+                        + native(
                             lane,
                             wave,
                             stack_word(table, idx + COLUMN["w_d"]),
@@ -695,8 +728,10 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
                             bid * ROWS,
                             inter,
                             is_w,
+                            start=1,
                         ),
-                        native(
+                        down_second
+                        + native(
                             lane,
                             wave,
                             stack_word(table, idx + COLUMN["w_d"]),
@@ -704,9 +739,10 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
                             (bid + NW) * ROWS,
                             inter,
                             is_w,
+                            start=1,
                         ),
                     ),
-                    2 * 4 * gemv.chunks(inter)[0],
+                    2 * 4 * (gemv.chunks(inter)[0] - 1),
                 )
                 stamp(on, tls, tid, 5)
 
