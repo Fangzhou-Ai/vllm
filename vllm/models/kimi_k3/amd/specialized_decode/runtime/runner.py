@@ -100,6 +100,15 @@ class MonoRunner:
             self.dsa_sg_off = -(-layer.extra_peer_end() // 4096) * 4096
             sg = dsa_front.sg_peer_bytes(dsa_front.QG_MAX_ROWS)
             nbytes = max(nbytes, PEER_HEAD + self.dsa_sg_off + sg)
+        # Reserve distinct uncached rows for folded TP8 graph replay. They
+        # inherit the runner's zeroing, startup barrier and mapping lifetime.
+        self.pull = None
+        self.pull_offset = None
+        if self.world == 8 and self.dcp == 1:
+            from .pull import ROW_BYTES
+
+            self.pull_offset = (nbytes + 255) // 256 * 256
+            nbytes = self.pull_offset + ROW_BYTES
         self.peers = PeerBuffer(nbytes, tp.cpu_group, self.rank, tp.world_size, device)
         self.peers.bytes.zero_()
         self.peers.bytes[sent_lo : sent_lo + layer.sent_bytes()].fill_(0xFF)

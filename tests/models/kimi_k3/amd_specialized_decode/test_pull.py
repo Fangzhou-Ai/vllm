@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Admission and handoff for TP8 rank-local DSA rows."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+
+def test_k2_pull_admission():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_attn
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.dsa import DsaM1Layer
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.pull import supports
+
+    runner = SimpleNamespace(world=8, dcp=1, num_spec=7)
+    layer = DsaM1Layer.__new__(DsaM1Layer)
+    layer.key = dsa_attn.DsaAttnBuild(standalone=False, fold=True, ibatch=3)
+    layer.width = layer.q = 8
+    layer.pre = layer.idx = True
+    layer.front = None
+    layer.chunks = [(0, 8, 3)]
+    buf = torch.empty((8, 2048), dtype=torch.int32)
+    impl = SimpleNamespace(topk_indices_buffer=buf)
+    layer.wrapper = SimpleNamespace(
+        skip_topk=False,
+        indexer=SimpleNamespace(topk_indices_buffer=buf),
+        mla_attn=SimpleNamespace(impl=impl),
+    )
+    assert supports(layer, runner)
+    for field, value in [("world", 4), ("dcp", 8), ("num_spec", 3)]:
+        changed = SimpleNamespace(**(vars(runner) | {field: value}))
+        assert not supports(layer, changed)
+    layer.wrapper.skip_topk = True
+    assert not supports(layer, runner)
+    layer.wrapper.skip_topk = False
+    default = layer.key
+    for changes in (
+        dict(standalone=True),
+        dict(fold=False),
+        dict(has_invalid=True),
+        dict(part_fp32=True),
+        dict(splits=32, chunk=64),
+        dict(ibatch=1),
+    ):
+        layer.key = replace(default, **changes)
+        assert not supports(layer, runner)
+
+
+def test_k2_pull_binds_exactly_one_row(monkeypatch):
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import pull
+
+    stream = SimpleNamespace(cuda_stream=11)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    state = SimpleNamespace(
+        rank=4,
+        local=123,
+        words=torch.zeros(17, dtype=torch.int32),
+        workspace=torch.empty(98560, dtype=torch.uint8),
+        publish=Mock(return_value=0),
+    )
+    group = SimpleNamespace(world_size=8, rank_in_group=4)
+    scores = torch.empty(1, 1049600, dtype=torch.float32)
+    ends = torch.tensor([17], dtype=torch.int32)
+    dest = torch.empty(8, 2048, dtype=torch.int32)
+    args = (group, scores, ends, dest, 1048576)
+    assert not pull.try_publish(*args)
+    with pull.capture(state, dest) as call:
+        assert not pull.try_publish(group, scores, ends, dest, 1048575)
+        assert not pull.try_publish(group, scores[:, :65536], ends, dest, 1048576)
+        assert not pull.try_publish(group, scores, ends, dest.clone(), 1048576)
+        assert not call.published
+        assert pull.try_publish(*args) and call.published
+        with pytest.raises(RuntimeError):
+            pull.try_publish(*args)
+    assert not pull.try_publish(*args)
+    state.publish.assert_called_once_with(
+        scores.data_ptr(),
+        ends.data_ptr(),
+        state.local,
+        state.words.data_ptr() + 64,
+        state.workspace.data_ptr(),
+        stream.cuda_stream,
+    )
+    state.publish.return_value = 1
+    with pytest.raises(RuntimeError, match="HIP error"), pull.capture(state, dest):
+        pull.try_publish(*args)
+    assert not pull.try_publish(*args)

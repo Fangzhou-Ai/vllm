@@ -42,6 +42,17 @@ def _generate(src: Path, tmp: Path) -> None:
             if header.count(old) != 1:
                 raise RuntimeError("Unsupported AITER RowExtents implementation")
             header = header.replace(old, "const int s = 0;")
+        if path.name == "topk_generalize.hip.hpp":
+            # Keep the normal entry point and also inline the final selector
+            # into a single-CTA publisher. Preserve the exact rescan paths.
+            sig = "__global__ PHASE_C_OCCUPANCY void\nphase_c_select_contig("
+            if header.count(sig) != 1:
+                raise RuntimeError("Unsupported AITER phase C signature")
+            start = header.rindex("template <", 0, header.index(sig))
+            body = header[start:].replace(
+                sig, "__device__ __forceinline__ void\nk31_select_lds("
+            )
+            header += "\n" + body
         (sampled / path.name).write_text(header)
 
     # Only the exact final selector and its helpers are needed. The pilot

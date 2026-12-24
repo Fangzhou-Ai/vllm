@@ -176,3 +176,49 @@ extern "C" int k31_mid16h8(const float* in, const int* ends, int* out,
       TopkOut<false>{out}, RADIX_PASSES, false, 2, &ws->threshold);
   return static_cast<int>(hipPeekAtLastError());
 }
+
+// In the TP8 K2 variant each rank publishes just its selected row. The
+// simultaneous tag and payload use one relaxed atomic per aligned word.
+// Signed 21-bit payloads encode -1 and every index up to 1,048,575.
+namespace {
+constexpr unsigned kLastTag = 2046;
+static_assert(kWidth <= 1 << 20);
+
+__global__ __launch_bounds__(1024, 1)
+void publish_indices(const float* in, const int* ends, Workspace* ws,
+                     unsigned* rows, unsigned* seq) {
+  const int tid = threadIdx.x;
+  __shared__ __align__(16) int indices[kTop];
+  __shared__ unsigned current;
+  if (tid == 0) {
+    const unsigned old = *seq;
+    const unsigned next = old == kLastTag ? 1u : old + 1u;
+    current = next;
+    *seq = next;
+  }
+  const RowExtents<true> ext{nullptr, ends};
+  k31_select_lds<true, false, false, false>(
+      in, kWidth, ext, ws->records, &ws->count, &ws->overflow, kCapacity, kTop,
+      TopkOut<false>{indices}, RADIX_PASSES, false, 2, &ws->threshold);
+  __syncthreads();
+  const unsigned tag = current;
+  unsigned* dst = rows + (tag & 1u) * kTop;
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int col = tid + 1024 * i;
+    const unsigned word = (tag << 21) | (unsigned(indices[col]) & 0x1fffffu);
+    __scoped_atomic_store_n(dst + col, word, __ATOMIC_RELAXED,
+                            __MEMORY_SCOPE_SYSTEM);
+  }
+}
+}  // namespace
+
+extern "C" int k31_mid16h8_publish(const float* in, const int* ends,
+                                    unsigned* rows, unsigned* seq,
+                                    Workspace* ws, hipStream_t stream) {
+  pilot<<<1, 1024, 0, stream>>>(in, ends, ws);
+  compact4<<<kWidth / 4096, 256, 0, stream>>>(in, ends, ws);
+  constexpr size_t dyn = kCapacity * 8 + 2 * WIDE_WORDS * 4;
+  publish_indices<<<1, 1024, dyn, stream>>>(in, ends, ws, rows, seq);
+  return static_cast<int>(hipPeekAtLastError());
+}

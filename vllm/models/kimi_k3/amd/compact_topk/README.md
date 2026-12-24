@@ -57,3 +57,36 @@ The build extracts AITER's exact final selector from the installed sources into
 a temporary directory. The original notices are retained. See
 [AITER-LICENSE](AITER-LICENSE) for the MIT license and copyright notice.
 Include this notice with any distribution of the compiled library.
+
+## Read the selected rows in K2
+
+For TP8, DCP1 and a single request with seven speculative tokens, set
+`K31_K2_PULL=1` alongside all three flags above. Rebuild the library to
+include the publisher and restart all ranks together. Use D1a indexer
+preparation, folded attention with 16 splits, ibatch 3 and K2's OPT_WAITS.
+Each layer must produce its own top-k. At setup, check for
+`TP8 K2 index pull prepared`. During graph capture check for
+`TP8 folded K2 reads tagged top-k rows from peers`. The usual gather
+remains available for eager execution, other shapes and unavailable
+builds. Set `K31_K2_PULL=0` and restart to disable direct reads.
+
+The publisher fuses the exact selector's last stage with a write to a
+16 KiB region in each runner's uncached peer allocation. K2 reads the
+indices directly, with no separate gather kernel. Each aligned 32-bit
+atomic holds a signed 21-bit index and a generation cycling through
+1–2,046. Two slots alternate. A rank must consume its peers' next
+generation before overwriting a slot. Every peer must have finished
+reading that slot before it could publish the next generation.
+
+Keep the runner alive for every captured graph. Serialize all replays
+using that runner and submit matching work in the same order on all
+eight ranks. After publication a timeout traps instead of consuming
+partial data. Restart all ranks on a failed collective.
+
+Run the guard tests and the optional eight-GPU graph replay from the
+repository root after rebuilding the library.
+
+```sh
+python -m pytest -q tests/models/kimi_k3/amd_specialized_decode/test_pull.py
+python -m pytest -q tests/models/kimi_k3/amd_specialized_decode/test_dsa_numerics.py -k tp8_pull_replay
+```

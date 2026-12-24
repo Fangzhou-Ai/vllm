@@ -269,6 +269,7 @@ class K2Build:
     dsa_qlen: int = 0
     # the DSA stage's index loads (``DsaAttnBuild.ibatch``; ``dsa`` 2)
     dsa_ib: int = 0
+    dsa_pull: bool = False
     dsa_tile: int = 128
     uv_bf16: bool = False  # M1b's W_UV bf16 (``MlaPostBuild.uv``)
     part_fp32: bool = False  # the splits' o f32 (``MlaPostBuild.part_fp32``)
@@ -510,6 +511,7 @@ def dsa_build(key: K2Build) -> dsa.DsaAttnBuild:
         groups=key.dsa_groups,
         # (OPT_WAITS) + the stage's first loads issued before their first use
         ibatch=key.dsa_ib | (4 if key.opt & OPT_WAITS else 0),
+        pull=key.dsa_pull,
     )
 
 
@@ -605,7 +607,8 @@ def build(key: K2Build):
     if key.dsa == 2:
         dsa.check(dsa_build(key))
     assert key.dsa or not (key.dsa_p or key.dsa_fold or key.dsa_qlen or key.part_fp32)
-    assert key.dsa == 2 or not key.dsa_ib
+    assert key.dsa == 2 or not (key.dsa_ib or key.dsa_pull)
+    assert not key.dsa_pull or key.m1b_ranks == 1
     assert key.dsa or key.dsa_groups == 1
     # the front only past the sentinel rows: no sentinel / RLOGP words to re-arm
     assert key.experts or (key.reduce and not (k2_sent(key) or k2_rlogp(key)))
@@ -750,6 +753,7 @@ def build(key: K2Build):
         name += "f" if key.dsa_fold else ""
         name += f"q{key.dsa_qlen}" if key.dsa_qlen else ""
         name += f"i{key.dsa_ib}" if key.dsa_ib else ""
+        name += "_pull" if key.dsa_pull else ""
         name += f"g{key.dsa_groups}" if key.dsa_groups > 1 else ""
         name += m1b.suffix(m1b_post(key))
     if not key.experts:

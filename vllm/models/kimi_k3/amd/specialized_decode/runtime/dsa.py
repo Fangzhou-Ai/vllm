@@ -1162,6 +1162,7 @@ class DsaM1Layer(MlaOpsLayer):
         hidden_states = None
         im = None
         q_all = sg_scores = None
+        pull = None
         if self.front is not None:
             im = step.attn_metadata.get(w.indexer.k_cache.prefix)
             why = self.front.step_reasons(w.indexer, im, kv_cache, s)
@@ -1179,6 +1180,20 @@ class DsaM1Layer(MlaOpsLayer):
                 layer, runner, prefix_sum, block_residual, prefix_delta,
                 sd_q, gate, kv_cache, slots, im,
             )  # fmt: skip
+        elif (
+            self.pre
+            and s == self.width == self.q == 8
+            and runner.pull is not None
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            from .pull import capture
+
+            with capture(runner.pull, a.impl.topk_indices_buffer) as call:
+                self.launch_pre(prefix_sum, block_residual, prefix_delta, sd_q, gate,
+                                md, kv_cache, slots)  # fmt: skip
+            if call.published:
+                pull = call.state.words
+                logger.info_once("TP8 folded K2 reads tagged top-k rows from peers")
         elif self.pre:
             self.launch_pre(prefix_sum, block_residual, prefix_delta, sd_q, gate,
                             md, kv_cache, slots)  # fmt: skip
@@ -1203,6 +1218,8 @@ class DsaM1Layer(MlaOpsLayer):
             else:
                 idx = None if self.key.fold else convert_indices(a, md, kv_cache, s)
                 dsa_in, po, pl = dsa_inputs(w, self.key, sd_q, kv_cache, md, idx)
+                if pull is not None:
+                    dsa_in["pull_metadata"] = pull
                 if self.key.standalone:
                     dsa_attn.dsa_attn_launch(self.key, part_o=po, part_lse=pl, **dsa_in)
                     dsa_in = None

@@ -77,6 +77,7 @@ from .ops.fp4_indexer_prefill import (
 
 _COMPACT_TOPK = os.getenv("K31_COMPACT_TOPK") == "1"
 _DIRECT_INDEX = os.getenv("K31_INDEX_DIRECT") == "1"
+_PULL_INDEX = os.getenv("K31_K2_PULL") == "1"
 _SHARD_INDEXER = os.environ.get("K31_INDEX_TP8") == "1"
 logger = init_logger(__name__)
 
@@ -437,6 +438,11 @@ def _select_shard(
     rank = group.rank_in_group
     payload, scales = quantized
     logits = _score_shard(payload, scales, cache, weights, table, starts, ends, rank)
+    if _PULL_INDEX and _DIRECT_INDEX and _COMPACT_TOPK:
+        from .specialized_decode.runtime.pull import try_publish
+
+        if try_publish(group, logits, ends[rank : rank + 1], selected, max_model_len):
+            return True
     if _DIRECT_INDEX and _gather_selected(
         group, logits, ends[rank : rank + 1], selected, max_model_len
     ):

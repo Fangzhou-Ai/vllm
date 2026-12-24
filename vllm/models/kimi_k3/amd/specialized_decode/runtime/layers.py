@@ -210,6 +210,11 @@ def _k2(
         front is None,
         uv_bf16,
     )
+    if dsa_in is not None and "pull_metadata" in dsa_in:
+        from dataclasses import replace
+
+        assert runner.pull is not None and dsa_in["pull_metadata"] is runner.pull.words
+        key = replace(key, dsa_pull=True)
     if defer_final:
         from dataclasses import replace
 

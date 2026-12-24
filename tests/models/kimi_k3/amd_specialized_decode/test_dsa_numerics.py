@@ -1021,3 +1021,123 @@ def test_dsa_k2_tp8_opt_bits_are_bit_exact(monkeypatch: pytest.MonkeyPatch) -> N
     and without the fold), on both layer parities, and again after their
     regions were re-armed."""
     multi_process_parallel(monkeypatch, 8, 1, _dsa_k2_opt_worker)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def _dsa_pull_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    from dataclasses import replace
+
+    from vllm.distributed import get_tp_group
+
+    from tests.models.kimi_k3.amd_specialized_decode.test_numerics import (
+        _init_worker,
+        _k2_inputs,
+        _moe_args,
+        _moe_weights,
+    )
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_attn
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.mla import GROWS
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import pull
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import compile_build
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.runner import MonoRunner
+
+    device = _init_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
+    runner = MonoRunner(device)
+    tp = get_tp_group()
+    state = pull.PullRows(runner)
+    assert runner.pull_offset is not None
+    state.words[16] = 2044
+    opt = k2.K2_OPT | k2.OPT_WAITS
+    direct = replace(_dsa_k2(runner, 16, 2, True, opt), dsa_ib=3)
+    fused = replace(direct, dsa_pull=True)
+    for key in (direct, fused):
+        compile_build(key)
+    g = torch.Generator().manual_seed(700 + rank)
+    rec, bt, topk, iptr = _paged(80, 80, [TOPK] * S, g)
+    topk = topk[:S]
+    inputs = dict(
+        q=_q(g), kv=rec, topk=topk, iptr=iptr, scale=_scale(), bt=bt, bsr=80, bs=BS
+    )
+    mw = _moe_args(_moe_weights(rank, device))
+    w = _k2_inputs(rank, device)
+    gate = torch.sigmoid(torch.randn(S, GROWS, generator=g)).to(device, bf)
+    uv = _w_uv(g).transpose(1, 2)
+    qsl = torch.tensor([0, S], dtype=torch.int32, device=device)
+    scores = torch.empty(1, 1049600, device=device)
+    ends = torch.zeros(1, dtype=torch.int32, device=device)
+    so, sl = dsa_attn.partial_shapes(k2.dsa_build(direct))
+
+    def run(key):
+        runner.step_begin()
+        args = dict(inputs)
+        if key.dsa_pull:
+            with pull.capture(state, topk) as call:
+                assert pull.try_publish(tp, scores, ends, topk, 1048576)
+            assert call.published
+            args["pull_metadata"] = state.words
+        po = torch.empty(so, dtype=bf, device=device)
+        pl = torch.empty(sl, dtype=torch.float32, device=device)
+        core = torch.empty(S, GROWS, dtype=bf, device=device)
+        prefix = w["prefix"].clone()
+        out = torch.empty_like(prefix)
+        m1b = dict(
+            o=po[0], lse=pl[0], seq_lens=qsl, qsl=qsl, w_v=uv, w_v_scale=None, gate=gate
+        )
+        k2.k2_launch(
+            key,
+            core=core,
+            w_o=w["w_o"],
+            prefix=prefix,
+            blocks=w["blocks"],
+            ares_nw=w["ares_nw"],
+            ares_qk=w["ares_qk"],
+            in_nw=w["in_nw"],
+            out=out,
+            layer=131,
+            m1b_in=m1b,
+            dsa_in=args,
+            **mw,
+            **runner.launch_args(),
+            **runner.peer_args(),
+        )
+        return po, pl, core, prefix, out
+
+    torch.distributed.barrier(group=tp.cpu_group)
+    run(direct)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        got = run(fused)
+    for tag, n in ((2045, 4096), (2046, 2048), (1, 5000), (2, 3073)):
+        scores.normal_()
+        scores[:, n:].fill_(float("inf"))
+        ends.fill_(n)
+        graph.replay()
+        torch.accelerator.synchronize()
+        assert state.words[16].item() == tag
+        # Read the exact published order. Compaction can return valid
+        # permutations, which would change the FP8 reduction order.
+        off = runner.pull_offset + (tag & 1) * TOPK * 4
+        words = runner.peers.bytes[off : off + TOPK * 4].view(torch.int32).cpu()
+        assert (((words >> 21) & 2047) == tag).all()
+        row = (words << 11) >> 11
+        assert row.unique().numel() == TOPK and row.min() >= 0 and row.max() < n
+        values = scores[0, row.long().to(device)].sort(descending=True).values
+        assert torch.equal(values, scores[0, :n].topk(TOPK).values)
+        rows = [torch.empty_like(row) for _ in range(S)]
+        torch.distributed.all_gather(rows, row, group=tp.cpu_group)
+        topk.copy_(torch.stack(rows))
+        want = run(direct)
+        for a, b in zip(got, want):
+            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+        assert not runner.health.any() and not runner.flags.any()
+
+
+@needs_gfx950
+@multi_gpu_test(num_gpus=8)
+def test_dsa_k2_tp8_pull_replay(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.models.kimi_k3.amd import compact_topk
+
+    if not hasattr(compact_topk._library(), "k31_mid16h8_publish"):
+        pytest.skip("Rebuild the optional gfx950 compact_topk library")
+    multi_process_parallel(monkeypatch, 8, 1, _dsa_pull_worker)

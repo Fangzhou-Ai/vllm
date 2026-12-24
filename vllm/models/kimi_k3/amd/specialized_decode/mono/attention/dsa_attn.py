@@ -99,6 +99,9 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.dsa_fold import (
     LG_POS,
     fold_word,
 )
+from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.pull import (
+    read as pull_indices,
+)
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import CM_DEV, traced
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
     BLOCKS,
@@ -143,6 +146,7 @@ class DsaAttnBuild:
     # them, the q row quantized behind the first tile's DMA (the prologue's
     # memory round trips 5 -> 3; the same loads and arithmetic)
     ibatch: int = 0
+    pull: bool = False  # TP8 rank-local tagged rows in peer memory
 
 
 ABI = KernelAbi(
@@ -172,6 +176,11 @@ BARRIERS = {"pre": 0, "tile": 3, "end": 1}
 
 
 def check(key: DsaAttnBuild) -> None:
+    if key.pull:
+        assert key.ibatch == 7 and key.fold and not key.has_invalid
+        assert key.tokens == 8 and key.groups == 1 and key.tile == key.chunk == 128
+        assert key.splits == 16 and key.qlen == 0 and not key.standalone
+        assert not key.part_fp32 and key.heads == NH
     assert 1 <= key.heads <= MAX_HEADS and RECORD_BYTES == 656
     assert key.tokens * key.groups * key.splits <= BLOCKS and key.groups >= 1
     assert key.chunk * key.splits >= TOPK and key.tile == _TILE
@@ -339,7 +348,10 @@ def _body(c, key: DsaAttnBuild, v):
             ]
             ps = [w * 32 + t + 16 * s for s in range(2)]
             ps += [lane + 64 * hh for hh in range(2)]
-            pre["ix"] = [fx.Int32(src[r_beg + p]) for p in ps]
+            if const_expr(key.pull):
+                pre["ix"] = pull_indices(a["topk"], qi, r_beg, w, lane, t)
+            else:
+                pre["ix"] = [fx.Int32(src[r_beg + p]) for p in ps]
 
         qi, gi, sj, src, r_beg, r_len, nt = _slice(c, key, v, early)
     else:
@@ -759,6 +771,7 @@ def build(key: DsaAttnBuild):
     name += f"_g{key.groups}" if key.groups > 1 else ""
     name += "" if key.standalone else "_stage"
     name += f"_ib{key.ibatch}" if key.ibatch else ""
+    name += "_pull" if key.pull else ""
 
     @flyc.kernel(name=name, known_block_size=[threads, 1, 1])
     def dsa_attn(
@@ -884,6 +897,7 @@ def host_args(
     scale,
     idx=None,
     topk=None,
+    pull_metadata=None,
     bt=None,
     bsr=0,
     bs=0,
@@ -898,6 +912,11 @@ def host_args(
     2-D table, a request a row), ``bsr`` the flat rows a block
     (``flat_kv_row_view``'s pitch) and ``bs`` the block size (any, < 2^26:
     ``bsm`` its ``fold_word``)."""
+    assert key.pull == (pull_metadata is not None)
+    if key.pull:
+        assert pull_metadata.dtype == torch.int32 and pull_metadata.shape == (17,)
+        assert pull_metadata.is_contiguous() and pull_metadata.device == q.device
+        assert pull_metadata.data_ptr() % 8 == 0
     assert q.dtype == torch.bfloat16 and q.stride(-1) == 1
     assert q.shape[1:] == (key.groups * key.heads, ENTRY)
     assert q.size(0) >= key.tokens
@@ -937,7 +956,7 @@ def host_args(
             st, words = 0, bt.numel()
         assert words < 1 << 29
         out.update(
-            topk=topk.data_ptr(),
+            topk=(pull_metadata if key.pull else topk).data_ptr(),
             topk_st=topk.stride(0),
             bt=bt.data_ptr(),
             bt_st=st,
