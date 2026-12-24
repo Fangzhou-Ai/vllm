@@ -5,7 +5,8 @@
 The first iteration prepares layer zero's Q and KV. Each following
 iteration consumes them in a 2048-key sliding window, executes the dense
 tail and starts the next head. The last iteration ends with RMSNorm.
-The two all-reduces per layer reuse the single-layer peer protocol.
+The two all-reduces per layer reuse the single-layer peer regions and
+sentinel protocol, with one contiguous packet per 16-column task.
 Separate tagged scratch regions permit CTAs to overlap adjacent layers.
 All 256 workgroups must be resident, as for the target decoder.
 """
@@ -53,7 +54,6 @@ from vllm.models.kimi_k3.amd.specialized_decode.draft.kernel import (
     norm_parts,
     peer_half_bytes,
     peer_layout,
-    reduce_add,
     row_loads,
     rows_store,
     store_act,
@@ -98,7 +98,10 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ranks import peer_bases
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.sync import (
+    SENT,
     Mailbox,
+    _noted,
+    _spin,
     preg,
     publish,
     sent_word,
@@ -398,6 +401,111 @@ def native(lane, wave, w, nbytes, row0, k, live, *, start=0, stop=None):
     return out
 
 
+# A sender has exactly 56 live lanes, one word per lane. A 64-word
+# pitch keeps a 224-byte send in two aligned cache lines. Padding remains
+# sentinel. This consumes the footprint of eight of the sixteen reserved rows.
+AR_PITCH = 64
+AR_TASKS = HIDDEN // ROWS
+AR_GROUP = AR_TASKS // NR
+AR_WIDTH = 2
+
+
+def ar_word(src, task, pair):
+    return (src * AR_TASKS + task) * AR_PITCH + pair
+
+
+def ar_item(tid):
+    # Each half wave takes one task, with 7 tokens of 8 pairs each.
+    # Skip row 7 in each task and the last two task slots in the CTA.
+    item = tid * AR_WIDTH
+    task = item // AR_PITCH
+    row = item // 8 % 8
+    live = (task < AR_GROUP) & (row < 7)
+    return task, row, item % 8, live
+
+
+def ar_load(mb, a, starts, live):
+    """Poll every source word together with the standard fail-stop timeout."""
+    base = _noted(a, "poll")
+
+    def load_all():
+        words = []
+        for i in starts:
+            v = fx.Vector(
+                bo.buffer_load(
+                    rsrc(base),
+                    fx.Int32(i),
+                    vec_width=AR_WIDTH,
+                    dtype=T.i32,
+                    cache_modifier=CM_SYS,
+                )
+            )
+            words.extend([v[j] for j in range(AR_WIDTH)])
+        return fx.Vector.from_elements(words, fx.Int32)
+
+    def pending(v):
+        bad = v[0] == fx.Int32(SENT)
+        for i in range(1, len(starts) * AR_WIDTH):
+            bad = bad | (v[i] == fx.Int32(SENT))
+        return bad & live
+
+    rid = mb.region_ids.get(a.region, -1)
+    return _spin(load_all, pending, mb.health, mb.alarm, rid, fx.Int32(starts[0]), SENT)
+
+
+@traced
+def ar_reduce(c, r, own, res_in, res_cm, res_dst, msq):
+    """Consume two adjacent BF16 pairs per live lane, then publish the MSQ."""
+    tid = c["tid"]
+    task, row, pair, live = ar_item(tid)
+    # Inactive lanes read reserved untouched padding. In particular no
+    # inactive lane may re-arm a neighbor's live word.
+    safe_task = fx.min(task, AR_GROUP - 1)
+    t = fx.min(row, 6)
+    at = (r * AR_GROUP + safe_task) * AR_PITCH
+    offset = at + live.select(row * 8 + pair, fx.Int32(56))
+    starts = [src * AR_TASKS * AR_PITCH + offset for src in range(TP)]
+    local = safe_task * 8 + pair
+    col = r * dk.COLS + local * 2
+    loc = (t * HIDDEN + col) // 2
+    residual = fx.Vector(
+        bo.buffer_load(
+            rsrc(res_in), loc, vec_width=AR_WIDTH, dtype=T.i32, cache_modifier=res_cm
+        )
+    )
+    words = ar_load(c["mb"], own, starts, live)
+    if live:
+        empty = fx.Vector.filled(AR_WIDTH, SENT, fx.Int32)
+        for src in range_constexpr(TP):
+            bo.buffer_store(empty, rsrc(own.value), starts[src], cache_modifier=CM_SYS)
+
+    # Preserve rank order, both BF16 rounds, FMA order and the original
+    # column position of every contribution to the sum of squares.
+    out, packed = [], []
+    for j in range_constexpr(AR_WIDTH):
+        lo, hi = bf2_f32(words[j])
+        for src in range_constexpr(1, TP):
+            a0, a1 = bf2_f32(words[src * AR_WIDTH + j])
+            lo = lo + a0
+            hi = hi + a1
+        r0, r1 = bf2_f32(residual[j])
+        n0 = bf16_round(bf16_round(lo) + r0)
+        n1 = bf16_round(bf16_round(hi) + r1)
+        if live:
+            fx.ptr_store(n0 * n0 + n1 * n1, c["sq"] + (t * PAIRS + local + j))
+        packed.append(bf16_pair(n0, n1).bitcast(fx.Int32))
+        out.append((live, t, col + 2 * j, n0, n1))
+    if live:
+        bo.buffer_store(
+            fx.Vector.from_elements(packed, fx.Int32),
+            rsrc(res_dst),
+            loc,
+            cache_modifier=CM_DEV,
+        )
+    dk.row_squares(c, r, msq)
+    return out
+
+
 @traced
 def push_pair(c, acc, task, peers):
     """Send a single BF16 pair per lane, with the usual sentinel encoding."""
@@ -410,7 +518,7 @@ def push_pair(c, acc, task, peers):
         v0 = bf16_round(row_sum(red, r0, tt))
         v1 = bf16_round(row_sum(red, r0 + 1, tt))
         word = sent_word(bf16_pair(v0, v1))
-        at = ((c["rank"] * s + tt) * HIDDEN + task * ROWS + r0) // 2
+        at = ar_word(c["rank"], task, tid)
         for p in range_constexpr(TP):
             bo.buffer_store(word, rsrc(peers[p].value), at, cache_modifier=CM_SYS)
     gpu.barrier()
@@ -492,6 +600,9 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
     assert key.kv_fp8 and key.pre and key.post and not key.embed
     assert not gu_split(key.tokens)
     assert not key.timeline and key.tokens == 7 and key.inter == 1792
+    assert TP == 8 and ROWS == 16 and AR_TASKS == NR * AR_GROUP == 448
+    assert PAIRS == AR_GROUP * 8 and AR_GROUP * AR_PITCH <= THREADS * AR_WIDTH
+    assert dk.ar_half_pairs() >= TP * AR_TASKS * AR_PITCH
     assert scratch_bytes(key) <= STACK_STRIDE - 2048
     s, inter = key.tokens, key.inter
     lay = scratch_layout(key)
@@ -666,7 +777,7 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
 
             # ---- reducers: AR1 + residual -> RES, MSQ1
             if is_red:
-                reduce_add(
+                ar_reduce(
                     c,
                     rb,
                     peer["ar1_own"],
@@ -773,7 +884,7 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
 
             # Add the residual and publish the second mean square.
             if is_red:
-                items = reduce_add(
+                items = ar_reduce(
                     c,
                     rb,
                     peer["ar2_own"],
