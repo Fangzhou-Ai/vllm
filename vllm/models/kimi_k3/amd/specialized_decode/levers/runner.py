@@ -40,9 +40,19 @@ def install() -> None:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     wrap(ModelCudaGraphManager, "capture", _wrap_target_capture)
+    wrap(ModelCudaGraphManager, "release_graphs", _wrap_release_graphs)
     wrap(GPUModelRunner, "execute_model", _wrap_execute_model)
     wrap(GPUModelRunner, "prepare_inputs", _wrap_prepare_inputs)
     wrap(GPUModelRunner, "sample", _wrap_sample)
+
+
+def _wrap_release_graphs(stock):
+    @functools.wraps(stock)
+    def release_graphs(self):
+        self._sd_target_head = None
+        return stock(self)
+
+    return release_graphs
 
 
 def _wrap_target_capture(stock):
@@ -50,6 +60,7 @@ def _wrap_target_capture(stock):
 
     @functools.wraps(stock)
     def capture(self, *args, **kwargs):
+        self._sd_target_head = None
         if (
             not is_active()
             or os.getenv("K31_TARGET_OUTPUTS", "0") != "1"
@@ -60,7 +71,20 @@ def _wrap_target_capture(stock):
         _local.capture = self
         _local.output_count = 0
         try:
-            result = stock(self, *args, **kwargs)
+            model = kwargs.get("model", args[0] if args else None)
+            context: contextlib.AbstractContextManager = contextlib.nullcontext()
+            if os.getenv("K31_TARGET_HEAD_INLINE", "0") == "1" and model is not None:
+                from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+                    target_head,
+                )
+
+                has_lora = kwargs.get("has_lora", args[8] if len(args) > 8 else False)
+                has_aux = kwargs.get(
+                    "use_aux_hidden_state_outputs", args[9] if len(args) > 9 else False
+                )
+                context = target_head.capture(self, model, has_lora, has_aux)
+            with context:
+                result = stock(self, *args, **kwargs)
             if _local.output_count:
                 from vllm.logger import init_logger
 
@@ -211,6 +235,15 @@ def _wrap_prepare_inputs(stock):
                 input_batch.num_reqs,
             ),
         )
+        manager = getattr(self, "cudagraph_manager", None)
+        if getattr(manager, "_sd_target_head", None) is not None:
+            from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+                target_head,
+            )
+
+            input_batch._sd_head_token = target_head.select(
+                manager, input_batch, batch_desc
+            )
         return input_batch
 
     return prepare_inputs
@@ -238,7 +271,15 @@ def _sample_identity(self, hidden_states, input_batch, grammar_output):
     sample_hidden_states = select_logits_rows(
         hidden_states, input_batch.logits_indices, True
     )
-    logits = self.model.compute_logits(sample_hidden_states)
+    head = None
+    if grammar_output is None and getattr(input_batch, "_sd_head_token", None):
+        from vllm.models.kimi_k3.amd.specialized_decode.levers import target_head
+
+        head = target_head.for_batch(self.cudagraph_manager, input_batch)
+    if head is not None:
+        logits = head.run(self.model, sample_hidden_states)
+    else:
+        logits = self.model.compute_logits(sample_hidden_states)
 
     invalid_drafts = None
     # A diffusion prefill has no logit rows even when a bitmask row arrived for

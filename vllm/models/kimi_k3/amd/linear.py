@@ -1731,6 +1731,10 @@ class KimiLinearForCausalLM(
     ) -> torch.Tensor | None:
         # The model's final norm is applied here, not at the end of forward.
         self.after_specialized_decode_step()
+        return self._project_target_logits(hidden_states)
+
+    def _project_target_logits(self, hidden_states: torch.Tensor):
+        """The GPU work of compute_logits, without the per-step host hook."""
         if not akr_final.applied(self.model):
             hidden_states = self.model.norm(hidden_states, None)
         logits = akr_target.compute_logits(self, hidden_states)
