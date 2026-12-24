@@ -499,3 +499,14 @@ mono/            kernel source
 step counter update on eight-row C1 dense-prefix and dense-tail steps
 with a replicated BF16 embedding. Leave this disabled for models with
 embedding hooks or a custom embedding implementation.
+
+`K31_CONTEXT_FC=1` captures the DSpark local context projection in
+the single full eight-row target graph before the output head. Use
+`K31_TARGET_HEAD_INLINE=1` and `K31_TARGET_OUTPUTS=1` with the
+seven-proposal DSpark setup. Reuse requires a matching graph replay,
+the same FC parameters and the same five auxiliary output buffers.
+Otherwise DSpark computes the projection on its context stream.
+
+`K31_SHARED_PREP_STREAM=1` permits context work on the idle target
+preparation stream on eligible `K31_DRAFT_REJOIN=1` steps. Both
+options default off.

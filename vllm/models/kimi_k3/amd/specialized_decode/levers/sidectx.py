@@ -144,6 +144,32 @@ def _fc(spec, x: torch.Tensor) -> torch.Tensor:
     return spec.model.combine_hidden_states(x)
 
 
+def _context_stream(runner, side, main):
+    # Only reuse the prep stream after this very target step rejoined main.
+    # Its combine and target replay are already queued there. The context
+    # work waits for both, and main waits for side.done before recording
+    # the ready event that lets the next input preparation begin.
+    prep = getattr(runner, "_sd_prep", None)
+    if (
+        os.getenv("K31_SHARED_PREP_STREAM") == "1"
+        and prep
+        and prep.rejoin
+        and getattr(prep, "on_main", False)
+        and not prep.active
+        and prep.kept is runner.execute_model_state
+        and prep.kept.num_spec_tokens_to_schedule == 7
+        and runner.speculator.max_num_reqs == 1
+        and runner.speculator.dp_size == 1
+        and runner.speculator.num_query_per_req == 7
+        and runner.speculator.num_speculative_steps == 7
+        and prep.forward == main
+        and prep.stream != main
+    ):
+        logger.info_once("K31_SHARED_PREP_STREAM reuses the idle input prep stream")
+        return prep.stream
+    return side.stream
+
+
 def launch(runner) -> None:
     """After the target forward is queued: the drafter's context work for this
     step on the side stream (or nothing; ``_prepare_graph_replay`` then does
@@ -163,12 +189,22 @@ def launch(runner) -> None:
     if int(ib.num_scheduled_tokens[0]) != n:
         return
     main = torch.cuda.current_stream()
-    side.stream.wait_stream(main)
-    with torch.cuda.stream(side.stream):
-        torch.cat(
-            [h[:n] for h in st.aux_hidden_states], dim=-1, out=spec._aux_staging[:n]
-        )
-        spec.hidden_states[:n].copy_(_fc(spec, spec._aux_staging[:n]))
+    stream = _context_stream(runner, side, main)
+    stream.wait_stream(main)
+    with torch.cuda.stream(stream):
+        projected = None
+        if n == 8 and getattr(ib, "_sd_head_token", None) is not None:
+            from vllm.models.kimi_k3.amd.specialized_decode.levers import context_fc
+
+            projected = context_fc.consume(runner, st, side)
+        if projected is None:
+            torch.cat(
+                [h[:n] for h in st.aux_hidden_states],
+                dim=-1,
+                out=spec._aux_staging[:n],
+            )
+            projected = _fc(spec, spec._aux_staging[:n])
+        spec.hidden_states[:n].copy_(projected)
         from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
             prepare_dflash_inputs,
         )
@@ -221,7 +257,7 @@ def launch(runner) -> None:
         spec.model.precompute_and_store_context_kv(
             spec.hidden_states[:n], side.ctx_pos[:n], ctx_slots
         )
-        side.done.record(side.stream)
+        side.done.record(stream)
     side.ready = True
 
 

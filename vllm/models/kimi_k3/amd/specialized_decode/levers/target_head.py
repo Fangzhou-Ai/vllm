@@ -9,6 +9,7 @@ from typing import Any
 import torch
 
 from vllm.logger import init_logger
+from vllm.models.kimi_k3.amd.specialized_decode.levers import context_fc
 
 logger = init_logger(__name__)
 
@@ -22,6 +23,7 @@ class TargetHead:
     logits: torch.Tensor
     target_graph: torch.cuda.CUDAGraph
     token: object = field(default_factory=object)
+    context: context_fc.LocalContext | None = None
 
     def run(self, model, hidden: torch.Tensor) -> torch.Tensor:
         # The target graph already projected its own final hidden states.
@@ -53,17 +55,21 @@ def _linear(model):
 @contextmanager
 def _append(manager, model, linear, desc):
     captured = None
+    context = None
+    fc = getattr(manager, "_sd_context_fc", None)
 
     def project(module, args, output):
-        nonlocal captured
+        nonlocal captured, context
         # Both the FULL warmup and capture use the same module forward.
         # Do not replace its outputs, which include the drafter's aux rows.
         hidden = output[0]
         assert hidden.shape == (8, 7168) and hidden.dtype == torch.bfloat16
+        local = context_fc.project(fc, output) if fc is not None else None
         logits = linear._project_target_logits(hidden)
         if torch.cuda.is_current_stream_capturing():
             assert captured is None and logits.shape == (8, 163840)
             captured = logits
+            context = local
 
     # The hook also compiles the projection during warmup. It exists only
     # during the one target capture, never on dynamic, draft, or eager calls.
@@ -75,8 +81,16 @@ def _append(manager, model, linear, desc):
     # Retain the output, so later graphs sharing the pool cannot reuse its
     # allocation. Sampling consumes it before the next target graph replay.
     manager._sd_target_head = TargetHead(
-        model, linear, desc, manager.hidden_states[:8], captured, manager.graphs[desc]
+        model,
+        linear,
+        desc,
+        manager.hidden_states[:8],
+        captured,
+        manager.graphs[desc],
+        context=context,
     )
+    if context is not None:
+        logger.info("K31_CONTEXT_FC captured the local DSpark projection")
     logger.info("Kimi target graph includes the TP8 vocabulary head")
 
 

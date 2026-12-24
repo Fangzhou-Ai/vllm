@@ -41,10 +41,34 @@ def install() -> None:
 
     wrap(ModelCudaGraphManager, "capture", _wrap_target_capture)
     wrap(ModelCudaGraphManager, "release_graphs", _wrap_release_graphs)
+    wrap(GPUModelRunner, "capture_model", _wrap_capture_model)
     wrap(GPUModelRunner, "execute_model", _wrap_execute_model)
     wrap(GPUModelRunner, "prepare_inputs", _wrap_prepare_inputs)
     wrap(GPUModelRunner, "sample", _wrap_sample)
     wrap(GPUModelRunner, "postprocess_sampled", _wrap_postprocess_sampled)
+
+
+def _wrap_capture_model(stock):
+    @functools.wraps(stock)
+    def capture_model(self, *args, **kwargs):
+        if (
+            not is_active()
+            or os.getenv("K31_CONTEXT_FC") != "1"
+            or kwargs.get("profile_only", False)
+            or self.cudagraph_manager is None
+        ):
+            return stock(self, *args, **kwargs)
+        from vllm.models.kimi_k3.amd.specialized_decode.levers import context_fc
+
+        manager = self.cudagraph_manager
+        previous = getattr(manager, "_sd_context_fc", None)
+        manager._sd_context_fc = context_fc.projection(self.speculator)
+        try:
+            return stock(self, *args, **kwargs)
+        finally:
+            manager._sd_context_fc = previous
+
+    return capture_model
 
 
 def _wrap_release_graphs(stock):
