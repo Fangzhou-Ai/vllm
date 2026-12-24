@@ -631,6 +631,90 @@ def test_c1_gate_norm_guards(monkeypatch):
         assert [divmod(t, 16) for t in panels] == [(token, q) for q in range(8)]
 
 
+def test_ar_ahead_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer, run
+
+    k = run.RunBuild(
+        tokens=8, qlen=8, nblocks=4, state_len=10, kfast=3, reorder=1, dma_in=1,
+        gate_norm=1, handoff=1, group_heads=1, route_wave=1, sd_pair=1,
+        opt=layer.K2_OPT | layer.K2_OPT_MORE | layer.OPT_LATR4,
+        packed_input=True, join=2, inline_top="a" * 64, exit_regs=1, k2tile=2,
+        exit_pre=0.125, share_off=(layer.extra_peer_end()+255)//256*256+16384,
+    )  # fmt: skip
+    assert k.ar_ahead == 0 and run.can_ar_ahead(k)
+    with pytest.raises(ValueError, match="ar_ahead"):
+        replace(k, ar_ahead=2)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "ar_ahead=1")
+    with pytest.raises(ValueError, match="ar_ahead"):
+        build_overrides(f.name for f in fields(k))
+    for args in (
+        {"k2tile": 0},
+        {"exit_regs": 0},
+        {"share_off": 0},
+        {"exit_pre": 0},
+        {"bw": 1},
+        {"dense_first": True},
+        {"nblocks": 9},
+        {"packed_input": False},
+        {"tokens": 16},
+        {"qlen": 4},
+        {"handoff": 0},
+        {"join": 1},
+        {"tab": 0},
+        {"omap": 0},
+        {"eps": 1.0e-4},
+        {"m_eps": 1.0e-4},
+        {"timeline": True},
+        {"opt": k.opt & ~layer.OPT_TAG_X},
+    ):
+        assert not run.can_ar_ahead(replace(k, **args)), args
+    for nb in range(1, 9):
+        old = replace(k, nblocks=nb, snapshot=int(nb >= 7))
+        new = replace(old, ar_ahead=1)
+        assert run.can_ar_ahead(new)
+        assert run.k1s_layout(old) == run.k1s_layout(new)
+        assert run.exit_build(old) == run.exit_build(new)
+        start, size = run.k1s_layout(new)["part"]
+        assert start == 0 and run.AR_START >= 8 * 56 * 8 * 2
+        assert size >= run.AR_START + 8 * run.AR_STRIDE
+
+
+def test_ar_ahead_layout():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    # A helper's two 4-column quads interleave the last butterfly bit.
+    cols = [
+        run.kda.ar8_col(wave, lane, it)
+        for wave in range(7)
+        for lane in range(64)
+        for it in range(2)
+    ]
+    assert sorted(cols) == list(range(0, 7168, 8))
+    assert run.AR_STRIDE == 8 * 8 * 8
+    addresses = [
+        run.AR_START + ((bid - 56) // 8) * run.AR_STRIDE + (bid % 8 * 8 + src) * 8
+        for bid in range(56, 120)
+        for src in range(8)
+    ]
+    assert addresses == list(range(run.AR_START, run.AR_START + 8 * run.AR_STRIDE, 8))
+    rows = [list(range(run.ROW_WORDS)) for _ in range(4)]
+    at = run.ROW_FIELDS.index
+    for i, row in enumerate(rows):
+        row[at("bw")] = 0
+        row[at("slot")] = 39 + i
+        row[at("m_ares_qk")] += i
+    runs_mod._check_ar_rows(rows, at)
+    for field in ("prefix", "blocks", "blk_sm", "blk_sr", "bw"):
+        wrong = [r.copy() for r in rows]
+        wrong[2][at(field)] += 1
+        with pytest.raises(RuntimeError, match="nonwriting"):
+            runs_mod._check_ar_rows(wrong, at)
+    with pytest.raises(RuntimeError, match="nonwriting"):
+        runs_mod._check_ar_rows(rows[:3], at)
+
+
 def test_k2_tile_guards(monkeypatch):
     from dataclasses import fields, replace
 

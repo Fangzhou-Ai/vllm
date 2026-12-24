@@ -59,6 +59,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     butterfly,
     hw_exp2,
     hw_rsq,
+    lane_gather,
     ld_i32,
     mfma_bf16,
     row_sum,
@@ -486,7 +487,7 @@ def native_odd(x):
 
 
 @traced
-def stage_mix(c, task):
+def stage_mix(c, task, hold=None):
     """Columns 128 task ..: the softmax mix of the sources (4 columns a thread,
     16 tokens a round), its sum of squares (MSQ), every slice's -> rstd, then
     bf16 x = mixed rstd w -> the plain x rows, and the slice's XRDY flag."""
@@ -513,16 +514,19 @@ def stage_mix(c, task):
     # a run's block-write row (``run.RunBuild.bw``): its last source is none
     bw = c.get("bw")
     assert bw is None or c["vals_all"]
-    for i in range_constexpr((nw + THREADS - 1) // THREADS):
-        w = tid + THREADS * i
-        if w < nw:
-            if const_expr(wst != ns + 1):
-                v = c["poll"]([(c["wgt"], (w // (ns + 1)) * wst + w % (ns + 1), 1)])[0][
-                    0
-                ]
-            else:
-                v = c["poll"]([(c["wgt"], w, 1)])[0][0]
-            fx.ptr_store(f32_of(v), red + w)
+    # The ahead path keeps all source words in registers and computes
+    # the full gate locally. Its weights already occupy these LDS words.
+    if const_expr(hold is None):
+        for i in range_constexpr((nw + THREADS - 1) // THREADS):
+            w = tid + THREADS * i
+            if w < nw:
+                if const_expr(wst != ns + 1):
+                    v = c["poll"](
+                        [(c["wgt"], (w // (ns + 1)) * wst + w % (ns + 1), 1)]
+                    )[0][0]
+                else:
+                    v = c["poll"]([(c["wgt"], w, 1)])[0][0]
+                fx.ptr_store(f32_of(v), red + w)
     gpu.barrier()
     tpr = THREADS // QC  # tokens a round
     cc = (tid % QC) * 4
@@ -534,7 +538,10 @@ def stage_mix(c, task):
         mixed = [fx.Float32(0.0) for _ in range(4)]
         for src in range_constexpr(ns):
             wt = fx.ptr_load(red + (t * (ns + 1) + src))
-            v = mix_src(c, t, src, cc, c0)
+            if const_expr(hold is None):
+                v = mix_src(c, t, src, cc, c0)
+            else:
+                v = f4(hold[src])
             if const_expr(bw is not None and src == ns - 1):
                 # (a select, not a zero weight: -0 + 0 is not -0)
                 more = [mixed[j] + wt * v[j] for j in range(4)]
@@ -1155,6 +1162,194 @@ def stage_smix(c, t, mm):
             bo.buffer_store(xw, rsrc(c["xbuf"]), at, cache_modifier=CM_DEV)
     publish(c["put"], c["xrdy"], c["bid"] * xp, fx.Int32(1), tid == 0)
     gpu.barrier()
+
+
+# Shared nonwriting TP8 joins. One helper per token per seam.
+# A lane handles two adjacent four-column quads. The two butterflies
+# cover the original offsets 16,8,4,2. Add the two results for offset 1.
+def ar8_col(wave, lane, it):
+    return (wave * 8 + it * 4 + lane // 16) * COLS + (lane % 16) * 8
+
+
+def ar8_raw(p, col):
+    return fx.Vector(bo.buffer_load(rsrc(p), col // 2, vec_width=4, dtype=T.i32))
+
+
+def ar8_val(x, k):
+    return bf_hi(x[k // 2]) if k % 2 else bf_lo(x[k // 2])
+
+
+def ar8_sq(x):
+    sums = []
+    for j in (0, 4):
+        sq = (
+            x[j] * x[j]
+            + x[j + 1] * x[j + 1]
+            + x[j + 2] * x[j + 2]
+            + x[j + 3] * x[j + 3]
+        )
+        sums.append(butterfly(sq, (8, 4, 2, 1)))
+    return sums[0] + sums[1]
+
+
+def ar8_dt(x, w, q):
+    dots = []
+    for j in (0, 4):
+        z = [x[k] * (ar8_val(w, k) * ar8_val(q, k)) for k in range(j, j + 4)]
+        dots.append(butterfly(z[0] + z[1] + z[2] + z[3], (8, 4, 2, 1)))
+    return dots[0] + dots[1]
+
+
+def ahead_all(x, lane):
+    """Fold the eight groups in order. Only lanes 0..7 consume results."""
+    acc = x
+    for g in range_constexpr(1, 8):
+        acc = acc + f32_of(lane_gather(x.bitcast(fx.Int32), g * 8 + lane % 8))
+    return acc
+
+
+def ahead_logit(ss, dt, eps):
+    r = hw_rsq(ss * fx.Float32(1.0 / HIDDEN) + fx.Float32(eps))
+    return dt * r * fx.Float32(LOG2E)
+
+
+@traced
+def ahead_static(a, red, ahead, put, t, lane, wave, nb):
+    if wave < 7:
+        cols = [ar8_col(wave, lane, it) for it in range(2)]
+        norm = [ar8_raw(a["ares_nw"], col) for col in cols]
+        query = [ar8_raw(a["ares_qk"], col) for col in cols]
+        vals = [
+            [
+                ar8_raw(a["blocks"], t * a["blk_sm"] + s * a["blk_sr"] + col)
+                for col in cols
+            ]
+            for s in range(nb)
+        ]
+        for src in range_constexpr(nb):
+            for it in range_constexpr(2):
+                v = [ar8_val(vals[src][it], k) for k in range(8)]
+                ss = ar8_sq(v)
+                dt = ar8_dt(v, norm[it], query[it])
+                if lane % 16 == 0:
+                    at = ((cols[it] // 128) * nb + src) * 2
+                    fx.ptr_store(ss, red + at)
+                    fx.ptr_store(dt, red + at + 1)
+    gpu.barrier()
+    if wave == 7:
+        base = (lane // 8 * 7 * nb + fx.min(lane % 8, nb - 1)) * 2
+        s0 = fx.ptr_load(red + base)
+        d0 = fx.ptr_load(red + base + 1)
+        for k in range_constexpr(1, 7):
+            s0 = s0 + fx.ptr_load(red + base + k * nb * 2)
+            d0 = d0 + fx.ptr_load(red + base + k * nb * 2 + 1)
+        z = ahead_logit(ahead_all(s0, lane), ahead_all(d0, lane), 1.0e-5)
+        if lane < nb:
+            put(ahead, t * 8 + lane, z)
+    gpu.barrier()
+
+
+@traced
+def ahead_loads(c, task):
+    a, nb, tid = c["args"], c["NB"], c["tid"]
+    t = tid // 32
+    col = task * 128 + tid % 32 * 4
+    carry = fx.Vector.filled(2 * (nb + 3), 0, fx.Int32)
+    if tid < 256:
+        blocks = [
+            raw4(a["blocks"], t * a["blk_sm"] + src * a["blk_sr"] + col)
+            for src in range(nb)
+        ]
+        pre = raw4(a["prefix"], t * HIDDEN + col)
+        nw = raw4(a["ares_nw"], col)
+        qk = raw4(a["ares_qk"], col)
+        carry = fx.Vector.from_elements(
+            [x[k] for x in blocks + [pre, nw, qk] for k in range(2)], fx.Int32
+        )
+    return carry
+
+
+def ahead_pair(ld, k):
+    return [ld[2 * k], ld[2 * k + 1]]
+
+
+def ahead_part(c, g, t):
+    got = c["poll"]([(c["part"], ((g * 7 + k) * 8 + t) * 2, 2) for k in range(7)])
+    ss = sum_polled(got)
+    dt = f32_of(got[0][1])
+    for k in range(1, 7):
+        dt = dt + f32_of(got[k][1])
+    return ss, dt
+
+
+@traced
+def ahead_local(c):
+    # Wave 4 receives immutable logits. Wave 5 folds only the prefix
+    # partials. Producer waves 0..3 need no gate before publishing them.
+    # The 8 x 16 logit rows fit in the 2048-word reduction buffer.
+    wave, lane, ns, nb = c["wave"], c["lane"], c["NS"], c["NB"]
+    red, tid = c["red"], c["tid"]
+    if (wave == 4) & (lane % 8 < nb):
+        early = f32_of(c["poll"]([(c["ahead"], lane, 1)])[0][0])
+        fx.ptr_store(early, red + (1536 + lane // 8 * 16 + lane % 8))
+    if wave == 5:
+        ss, dt = ahead_part(c, lane // 8, lane % 8)
+        last = ahead_logit(ahead_all(ss, lane), ahead_all(dt, lane), c["eps"])
+        if lane < 8:
+            fx.ptr_store(last, red + (1536 + lane * 16 + nb))
+    gpu.barrier()
+    if tid < 128:
+        t, src = tid // 16, lane % 16
+        z = fx.ptr_load(red + (1536 + t * 16 + fx.min(src, nb)))
+        logit = (src < ns).select(z, fx.Float32(-3.0e38))
+        # At most nine sources. The original 32 and 16 exchanges
+        # compare with -3e38 or add zero, so these four offsets suffice.
+        peak = butterfly(logit, (8, 4, 2, 1), fx.max)
+        ex = (src < ns).select(hw_exp2(logit - peak), fx.Float32(0.0))
+        den = butterfly(ex, (8, 4, 2, 1))
+        if src < ns:
+            fx.ptr_store(ex, red + (t * (ns + 1) + src))
+        if src == 0:
+            fx.ptr_store(den, red + (t * (ns + 1) + ns))
+
+
+@traced
+def ahead_finish(c, task, ld):
+    """The same thread loads and stores its prefix word at every seam."""
+    tid, nb, a = c["tid"], c["NB"], c["args"]
+    snap = c.get("snapshot")
+    packed = fx.Vector.filled(2, 0, fx.Int32)
+    if tid < 256:
+        t, cc = tid // 32, (tid % 32) * 4
+        col = task * 128 + cc
+        pre = f4(ahead_pair(ld, nb))
+        w = f4(ahead_pair(ld, nb + 1))
+        q = f4(ahead_pair(ld, nb + 2))
+        v = [
+            bf16r(pre[j] + fx.ptr_load(c["delta_lds"] + (t * 128 + cc + j)))
+            for j in range(4)
+        ]
+        packed = bf4_words(v)
+        bo.buffer_store(packed, rsrc(a["prefix"]), (t * HIDDEN + col) // 2)
+        if const_expr(snap is not None):  # noqa: SIM102 - compile-time guard
+            if snap:
+                bo.buffer_store(packed, rsrc(a["delta"]), (t * HIDDEN + col) // 2)
+        ss = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]
+        dt = (
+            v[0] * (w[0] * q[0])
+            + v[1] * (w[1] * q[1])
+            + v[2] * (w[2] * q[2])
+            + v[3] * (w[3] * q[3])
+        )
+        ss = butterfly(ss, (16, 8, 4, 2, 1))
+        dt = butterfly(dt, (16, 8, 4, 2, 1))
+        if cc == 0:
+            at = (task * 8 + t) * 2
+            c["put"](c["part"], at, ss)
+            c["put"](c["part"], at + 1, dt)
+    ahead_local(c)
+    hold = [ahead_pair(ld, src) for src in range(nb)] + [packed]
+    stage_mix(c, task, hold)
 
 
 @traced

@@ -504,6 +504,8 @@ class RunBuild:
     # Pair shared-down jobs on an eligible pulled C1 join. The runtime
     # may add the packed inputs and join only after building the base key.
     sd_pair: int = field(default=0, kw_only=True)
+    # Runtime-only. The entry computes all immutable AttnRes logits.
+    ar_ahead: int = field(default=0, kw_only=True)
     # C1: pair the K1 projections and prefetch the last BF16 chunks
     # during the preceding layer's K2 routing window.
     dma_in: int = 0
@@ -564,6 +566,8 @@ class RunBuild:
             object.__setattr__(self, "lean", on if lean_on else 0)
         if self.dbt < 0:
             object.__setattr__(self, "dbt", k2.LEAN_ON[2] if lean_on else 0)
+        if self.ar_ahead not in (0, 1):
+            raise ValueError("KDA ar_ahead must be 0 or 1")
         if self.k2tile not in (0, 2):
             raise ValueError("KDA k2tile must be 0 or 2")
         if self.exit_regs not in (0, 1):
@@ -631,6 +635,35 @@ def use_sd_pair(key: RunBuild) -> bool:
         and waits_of(key) & 1
         and key.opt & need == need
         and k2.latr4_enabled(key.tokens, key.opt)
+    )
+
+
+# The entry's ARDY occupies the first 128 pairs until split attention
+# completes. The first K1 depends on that attention. Its dynamic PART
+# takes 56 slices x 8 tokens x 2 pairs. The remaining logit rows persist
+# through the scored exit, even at NB1 where PART has just 1792 pairs.
+AR_START = NA * 8 * 2 * 8
+AR_STRIDE = 8 * 8 * 8
+
+
+def can_ar_ahead(key: RunBuild) -> bool:
+    """A scored DSA, three KDA layers and the following DSA pre descriptor."""
+    return bool(
+        key.k2tile == 2
+        and use_exit_regs(key)
+        and key.tokens == key.qlen == 8
+        and 1 <= key.nblocks <= 8
+        and key.dma_in
+        and key.reorder
+        and key.handoff
+        and key.tab
+        and key.omap == 1
+        and not (key.bw or key.dense_first)
+        and key.eps == key.m_eps == exit_build(key).eps == 1.0e-5
+        and key.opt & k2.OPT_SENT
+        and key.opt & k2.OPT_TAG_X
+        and key.opt & k2.OPT_SENT_FINAL
+        and key.opt & k2.OPT_FIN_ONE
     )
 
 
@@ -1558,24 +1591,30 @@ def k1_body(c, c2, cp, key, li):
         # thread of the right CTA races the seam's load and store. Across
         # launches there is no such constraint.
         # the slice's loads first: in flight under the hand-off's poll
-        sld = k2a.slice_loads(c, bid)
-        stamp(on, rtl, tid, 4)
-        if li > 0:
-            reduce_keep(cp, bid, hand, cp["out_dbg"])
-        if li == 0:
-            delta_to_lds(c, bid, hand)
-        stamp(on, rtl, tid, 0)
-        if const_expr(key.late == 2):
-            if tid == 0:
-                c["put"](c["hrdy"], bid, fx.Int32(1))
-        k2a.stage_slice_pre(c, bid, sld)
-        stamp(on, tls, tid, 1)
-        kda.stage_gates(c, bid)
-        stamp(on, tls, tid, 2)
-        kda.stage_mix(c, bid)
-        stamp(on, tls, tid, 3)
-        if li > 0:
+        if const_expr(key.ar_ahead):
+            ld = kda.ahead_loads(c, bid)
+            reduce_keep(cp, bid, hand, None)
+            kda.ahead_finish(c, bid, ld)
             rearm_final(cp, bid)
+        else:
+            sld = k2a.slice_loads(c, bid)
+            stamp(on, rtl, tid, 4)
+            if li > 0:
+                reduce_keep(cp, bid, hand, cp["out_dbg"])
+            if li == 0:
+                delta_to_lds(c, bid, hand)
+            stamp(on, rtl, tid, 0)
+            if const_expr(key.late == 2):
+                if tid == 0:
+                    c["put"](c["hrdy"], bid, fx.Int32(1))
+            k2a.stage_slice_pre(c, bid, sld)
+            stamp(on, tls, tid, 1)
+            kda.stage_gates(c, bid)
+            stamp(on, tls, tid, 2)
+            kda.stage_mix(c, bid)
+            stamp(on, tls, tid, 3)
+            if li > 0:
+                rearm_final(cp, bid)
     if bid >= NA:
         gi = bid - NA
         rg0 = 2 * gi
@@ -1680,21 +1719,27 @@ def k2_body(c, key):
     if bid < NA:
         stage_oproj_run(c, bid + BLOCKS - NA, on, rtl)
         stamp(on, tls, tid, 18)
-        if const_expr(key.opt & k2.OPT_PRELOAD):
-            sld = k2a.slice_loads(c, bid)
+        if const_expr(key.ar_ahead):
+            ld = kda.ahead_loads(c, bid)
             k2a.stage_reduce(c, bid)
-            stamp(on, tls, tid, 1)
-            k2a.stage_slice_pre(c, bid, sld)
-        else:
-            k2a.stage_reduce(c, bid)
-            stamp(on, tls, tid, 1)
-            kda.stage_slice(c, bid)
-        stamp(on, tls, tid, 2)
-        kda.stage_gates(c, bid)
-        stamp(on, tls, tid, 8)
-        kda.stage_mix(c, bid)
-        if const_expr(sent and (key.opt & k2.OPT_SENT)):
+            kda.ahead_finish(c, bid, ld)
             k2a.rearm_ar(c, bid)
+        else:
+            if const_expr(key.opt & k2.OPT_PRELOAD):
+                sld = k2a.slice_loads(c, bid)
+                k2a.stage_reduce(c, bid)
+                stamp(on, tls, tid, 1)
+                k2a.stage_slice_pre(c, bid, sld)
+            else:
+                k2a.stage_reduce(c, bid)
+                stamp(on, tls, tid, 1)
+                kda.stage_slice(c, bid)
+            stamp(on, tls, tid, 2)
+            kda.stage_gates(c, bid)
+            stamp(on, tls, tid, 8)
+            kda.stage_mix(c, bid)
+            if const_expr(sent and (key.opt & k2.OPT_SENT)):
+                k2a.rearm_ar(c, bid)
         stamp(on, tls, tid, 9)
         hb = (bid + NA - h0) % NA
         if const_expr(not h_late):
@@ -1979,7 +2024,7 @@ def exit_fields(env, row):
 
 
 @traced
-def dsa_exit(env, key, cp, row, share_off, native_x):
+def dsa_exit(env, key, cp, row, share_off, native_x, ahead):
     """Finish the last K2 in the following DSA projection.
 
     Keep the KDA prefix ownership (same CTA, thread, source count and
@@ -2041,14 +2086,24 @@ def dsa_exit(env, key, cp, row, share_off, native_x):
     }
     for region in dsa_pre.REGIONS:
         c[region] = dsa_pre.sreg(scratch, lay[region][0], region)
+    if const_expr(ahead):
+        c["ahead"] = sreg(
+            env["k1s"], AR_START + (2 * env["nlayers"] - 1) * AR_STRIDE, "part"
+        )
     c["on"], c["tls"] = False, env["tls"]
     if bid < NA:
-        sld = k2a.slice_loads(c, bid)
-        reduce_keep(cp, bid, env["hand"], None)
-        k2a.stage_slice_pre(c, bid, sld)
-        kda.stage_gates(c, bid)
-        kda.stage_mix(c, bid)
-        rearm_final(cp, bid)
+        if const_expr(ahead):
+            ld = kda.ahead_loads(c, bid)
+            reduce_keep(cp, bid, env["hand"], None)
+            kda.ahead_finish(c, bid, ld)
+            rearm_final(cp, bid)
+        else:
+            sld = k2a.slice_loads(c, bid)
+            reduce_keep(cp, bid, env["hand"], None)
+            k2a.stage_slice_pre(c, bid, sld)
+            kda.stage_gates(c, bid)
+            kda.stage_mix(c, bid)
+            rearm_final(cp, bid)
     if const_expr(share_off):
         # Unique layer slot on each rank. The intervening K2 reductions
         # prevent next-step stores until all receivers finish this step.
@@ -2079,6 +2134,37 @@ def dsa_exit(env, key, cp, row, share_off, native_x):
             fields["score_row"],
             fields["score_pitch"],
         )
+
+
+def ahead_field(env, seam, name):
+    """K2 row 0, alternating K1/K2 rows 1..3, then DSA exit row 4."""
+    row = (seam + 1) // 2
+    m = _AT[_K2_NAMES.get(name, name)] // 8
+    offset = (seam % 2 == 0).select(fx.Int32(m), fx.Int32(_AT[name] // 8))
+    out = dsa_pre.EXIT_FIELDS.index("layer" if name == "slot" else name)
+    off = (row == env["nlayers"]).select(fx.Int32(out), offset)
+    return (ent32 if name in ROW_INTS else ent64)(env, row * ROW_WORDS + off)
+
+
+@traced
+def ahead_entry(env, key, bid, tid):
+    # One CTA per seam and token. K2 uses slot + 128, the exit its
+    # actual DSA layer. Publish using the precise tag of the later poll.
+    seam = (bid - 56) // 8
+    a = {
+        name: ahead_field(env, seam, name)
+        for name in ("blocks", "blk_sm", "blk_sr", "ares_nw", "ares_qk")
+    }
+    slot = ahead_field(env, seam, "slot") + (seam % 2 == 0).select(
+        fx.Int32(128), fx.Int32(0)
+    )
+    mb = Mailbox(
+        env["tagbase"] + slot, env["health"], env["alarm"], region_ids(REGIONS)
+    )
+    ahead = sreg(env["k1s"], AR_START + seam * AR_STRIDE, "part")
+    kda.ahead_static(
+        a, env["red"], ahead, mb.put, bid % 8, tid % 64, tid // 64, key.nblocks
+    )
 
 
 @traced
@@ -2123,6 +2209,11 @@ def dsa_entry(env, key):
             )
         )
         gpu.barrier()
+    if const_expr(key.ar_ahead):  # noqa: SIM102 - compile-time guard
+        # No DSA merge or split task uses this range. The selector has
+        # returned and its LDS is free. Resume the usual O schedule below.
+        if (bid >= 56) & (bid < 120):
+            ahead_entry(env, key, bid, tid)
     if bid >= cta0:
         dargs = {
             "q": p(6),
@@ -2325,6 +2416,12 @@ def build(key: RunBuild):
         f: RedF
         i: RedI
 
+    if key.ar_ahead:
+        assert can_ar_ahead(key)
+        assert (kda.GSL, kda.COLS, kda.HIDDEN, NA) == (7, 128, 7168, 56)
+        assert (WAVES, THREADS, BLOCKS) == (8, 512, 256)
+        assert k1s_layout(key)["part"][0] == 0
+        assert k1s_layout(key)["part"][1] >= AR_START + 8 * AR_STRIDE
     if use_sd_pair(key):
         # The eight LN workers finish before the paired SD worker range.
         assert s == L == 8 and key.dma_in and key.reorder
@@ -2483,6 +2580,7 @@ def build(key: RunBuild):
         + (f"_wt{waits_of(key)}" if waits_of(key) else "")
         + ("_rw1" if key.route_wave else "")
         + ("_dx1" if use_exit_regs(key) else "")
+        + ("_ar2" if key.ar_ahead else "")
         + (f"_k2t{key.k2tile}" if key.k2tile else "")
         + ("_gn1" if key.gate_norm else "")
         + ("_dense0compact" if key.dense_first else "")
@@ -2597,6 +2695,10 @@ def build(key: RunBuild):
         }
         for region in kda.REGIONS + ("hrdy",):
             c1[region] = sreg(k1s, lay1[region][0], region)
+        if key.ar_ahead:
+            c1["ahead"] = sreg(
+                k1s, AR_START + fx.max(2 * li - 1, 0) * AR_STRIDE, "part"
+            )
         if key.xpad & 1:
             c1["xrdy"] = sreg(k1s, lay1["xr1"][0], "xr1")
             c1["xpad"] = 8
@@ -2760,6 +2862,8 @@ def build(key: RunBuild):
                 "shrdy",
             ):
                 c[region] = sreg(scratch, lay2[region][0], region)
+            if key.ar_ahead:
+                c["ahead"] = sreg(k1s, AR_START + 2 * li * AR_STRIDE, "part")
             if key.xpad & 2:
                 c["xrdy"] = sreg(k1s, lay1["xr2"][0], "xr2")
                 c["xpad"] = 8
@@ -2839,6 +2943,7 @@ def build(key: RunBuild):
                 n * ROW_WORDS,
                 key.share_off,
                 use_exit_regs(key),
+                key.ar_ahead,
             )
         else:
             if (bid >= k2b.RED0) & (bid < k2b.RED0 + k2b.RED_TASKS):
@@ -3151,6 +3256,7 @@ def run_launch(
     [BLOCKS, MAX_LAYERS * TL_POINTS] int64 record."""
     assert 1 <= nlayers <= MAX_LAYERS
     assert not key.join or nlayers in (3, 4)
+    assert not key.ar_ahead or nlayers == 4
     assert not key.exit_pre or nlayers < MAX_LAYERS
     assert not key.exit_pre or key.join or nlayers == 2 + key.dense_first
     assert k2.SENT_READY and k2.TAG_READY, "the runner's peer / tag regions"

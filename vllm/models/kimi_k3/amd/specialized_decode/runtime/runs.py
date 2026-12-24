@@ -69,6 +69,7 @@ _NOT_OVERRIDABLE = frozenset(
         "snapshot",
         "exit_pre",
         "k2tile",
+        "ar_ahead",
         "dense_first",
         "share_off",
         "inline_top",
@@ -369,6 +370,16 @@ class DenseEntry(NamedTuple):
         return [first, *kda, reader(exit_row, dsa_pre.EXIT_FIELDS)]
 
 
+def _check_ar_rows(rows, at):
+    common = [at(name) for name in ("prefix", "blocks", "blk_sm", "blk_sr")]
+    if len(rows) != 4 or any(
+        row[at("bw")] or any(row[i] != rows[0][i] for i in common) for row in rows
+    ):
+        raise RuntimeError(
+            "Kimi early AttnRes requires one fixed nonwriting block bank"
+        )
+
+
 class PendingExit(NamedTuple):
     """Delay a captured KDA run until the following DSA allocates its outputs.
 
@@ -448,6 +459,10 @@ class PendingExit(NamedTuple):
                 if self.head.k2_tiles is None:
                     raise RuntimeError("Missing K2 tiles for the joined exit")
                 rows = self.head.k2_tiles.rows(rows)
+                if key.ar_ahead:
+                    # The helper may read the last row at kernel entry.
+                    # Recheck immutability before capturing any descriptor.
+                    _check_ar_rows(rows, run.ROW_FIELDS.index)
             self.issue(key, [*rows, row])
 
 
@@ -1120,6 +1135,8 @@ def configure_exits(runner, by, cpu, aux):
     shared: list[int] = []
     # All ranks choose the same layout before any descriptor can reference it.
     tile = tp_agree(os.getenv("K31_K2_TILE") == "2", cpu)
+    ahead = tile and tp_agree(os.getenv("K31_AR_AHEAD") == "1", cpu)
+    early: list[int] = []
     retained = 0
     first_ready = tp_agree(_first_exit_ready(runner, by, aux, run), cpu)
     for i in sorted(by):
@@ -1189,7 +1206,10 @@ def configure_exits(runner, by, cpu, aux):
                     except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
                         logger.warning("K2 tile setup failed at layer %d (%s)", i, exc)
                 if tp_agree(tiles is not None, cpu):
-                    options.insert(0, replace(shared_key, k2tile=2))
+                    tiled = replace(shared_key, k2tile=2)
+                    options.insert(0, tiled)
+                    if ahead and tp_agree(run.can_ar_ahead(tiled), cpu):
+                        options.insert(0, replace(tiled, ar_ahead=1))
         for option in options:
             if option not in compiled:
                 try:
@@ -1204,6 +1224,8 @@ def configure_exits(runner, by, cpu, aux):
                 head.k2_tiles = tiles if option.k2tile else None
                 if head.k2_tiles is not None:
                     retained += head.k2_tiles.nbytes
+                if option.ar_ahead:
+                    early.append(i - 1)
                 head.exit_key = option
                 head.exit_layer = dsa
                 head.exit_scratch = scratch
@@ -1213,6 +1235,8 @@ def configure_exits(runner, by, cpu, aux):
                 if option.share_off:
                     shared.append(j)
                 break
+    if ahead:
+        logger.info("K31_AR_AHEAD precomputed AttnRes for DSA groups %s", early)
     if tile:
         logger.info("K31_K2_TILE=2 retained %.3f GiB per rank", retained / 2**30)
     logger.info("K31_JOIN_EXIT compiled DSA projection layers %s", linked)
