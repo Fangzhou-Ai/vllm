@@ -225,6 +225,10 @@ and TP8 on gfx950, the following switches are opt-in.
   Markov sampling. The final biased logits and token maxima are gathered.
 - `K31_FUSED_TOPP=1` enables the AMD top-p mask on up to eight rows for
   vocabulary size 163,840, independently of the other AKR switches.
+- Add `K31_TOPP_WAVE=1` to `K31_FUSED_TOPP=1` for four-wave reduction
+  over 32 slices. The 256-CU gfx950 path uses the AMD mask's arithmetic
+  helpers from the [C1 image](c1_mi355x.md). Other revisions keep the
+  installed mask. Both paths require serialized launches on one device.
 - `K31_DRAFT_FP8_MONO=1` enables per-tensor E4M3FN cache writes in the
   fused draft projection. `K31_DRAFT_FP8_CTX=1` enables scaled FP8 writes
   for the draft's context tokens. To use these two options, set
