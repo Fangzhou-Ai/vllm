@@ -1374,6 +1374,7 @@ def _kda_run_opt_worker(
         ugp=1,
         *,
         nlayers=1,
+        route_wave=None,
         dma_in=0,
         entry=None,
         join=False,
@@ -1441,6 +1442,7 @@ def _kda_run_opt_worker(
             nblocks=4,
             state_len=10,
             stream_states=True,
+            route_wave=int(bool(route_wave)),
             opt=opt,
             kfast=kfast,
             ugp=ugp,
@@ -1525,6 +1527,12 @@ def _kda_run_opt_worker(
                 if not key.inline_top:
                     for i, (a, b) in enumerate(zip(result, eager)):
                         assert torch.equal(a, b), i
+        if route_wave is not None:
+            assert key.route_wave == route_wave
+            # The 32-bit payloads are comparable. Tags vary by launch.
+            off, nbytes = layer.scratch_layout(run.k2_key(key))["route"]
+            data = runner.scratch[off : off + nbytes].view(torch.int32)
+            result += (data[::2].reshape(8, 32).clone(),)
         return result
 
     base = layer.K2_OPT | layer.K2_OPT_MORE
@@ -1664,6 +1672,24 @@ def _kda_run_opt_worker(
         want = launch(opt, entry=(producer, m1b, feed), join=True, reorder=1, **args)
         for i, (a, b) in enumerate(zip(got, want)):
             assert torch.equal(a, b), i
+
+    # Check random routes, then 25 tied winners from distinct lanes.
+    # The latter requires an incomplete final rank round and makes all
+    # eight tokens pick the same sixteen experts.
+    args = dict(kfast=3, ugp=6, nlayers=3, dma_in=1, windows=True)
+    for ties in (False, True):
+        if ties:
+            mw["w_gate"].zero_()
+            mw["bias"].zero_()
+            mw["bias"][::37] = 1
+        want = launch(opt, reorder=1, group_heads=1, route_wave=False, **args)
+        got = launch(opt, reorder=1, group_heads=1, route_wave=True, **args)
+        for i, (a, b) in enumerate(zip(got, want)):
+            assert torch.equal(
+                a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+            ), (ties, i)
+        if ties:
+            assert (got[-1][:, :16] == torch.arange(16, device=device) * 37).all()
 
 
 @needs_gfx950

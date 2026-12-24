@@ -192,6 +192,14 @@ projection, wave shuffles for gate/up packing and bounded top-16 routing
 to the concurrency-one defaults. The down pipeline adapts
 [sgl-amd-mono PR 283](https://github.com/sgl-project/sgl-amd-mono/pull/283).
 
+To overlap expert routing with the latent reads, append `route_wave=1`
+to `VLLM_KIMI_SD_RUN_BUILD`. This is off by default. It applies to eight-row
+KDA runs for one request, including a folded DSA row in the same launch.
+One wave builds the sorted union of selected experts while seven waves
+read the MXFP4 latent rows. The ranker uses the candidates' ascending
+expert order to break ties. The full top-16 fallback and the order of
+floating-point operations are unchanged.
+
 Option 253 assigns residual work by token, preloads the norm weights
 and publishes the normalized query before the KV writes finish. The
 cache consumers run in later launches. Set the option to 29 for the

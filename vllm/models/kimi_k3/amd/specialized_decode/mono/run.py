@@ -502,6 +502,8 @@ class RunBuild:
     snapshot: int = 0
     # Full bitcode digest, set only for an admitted K2 pull join.
     inline_top: str = ""
+    # At C1, build the sorted expert union on one wave during LATQ4.
+    route_wave: int = 0
 
     def __post_init__(self):
         if self.tokens != 8 or self.qlen != 8 or self.state_len != 10:
@@ -520,6 +522,10 @@ class RunBuild:
             or self.nblocks > 6
         ):
             object.__setattr__(self, "group_heads", 0)
+        if self.route_wave not in (0, 1):
+            raise ValueError("KDA route_wave must be 0 or 1")
+        if self.tokens != 8 or self.qlen != 8:
+            object.__setattr__(self, "route_wave", 0)
         wide = self.tokens > XB_ALL
         if self.xbn < 0:
             object.__setattr__(self, "xbn", 7 if wide else 0)
@@ -1463,13 +1469,16 @@ def k2_body(c, key):
         # Read the descriptor inside the guard, including at MAX_LAYERS.
         if c["more_layers"]:
             dma_prime(c, key, c["next_w_in"](), c["xl"] + DMA_BASE // 4)
-    if const_expr(k2b.few_rows(s)):
+    if const_expr(key.route_wave):
+        nt = k2b.gather_latq4_and_routes(c)
+    elif const_expr(k2b.few_rows(s)):
         k2b.load_latq4(c)
     else:
         k2b.load_latq(c)
     stamp(on, tls, tid, 12)
     latent = k2b.ug_latent(c, key.ugp)
-    nt = k2b.load_route(c)
+    if const_expr(not key.route_wave):
+        nt = k2b.load_route(c)
     stamp(on, tls, tid, 11)
     total = nt * k2b.UG_GROUPS
     last = total - 1
@@ -2114,6 +2123,7 @@ def build(key: RunBuild):
         + (f"_db{dbt_of(key)}" if dbt_of(key) else "")
         + (f"_xp{key.xpad}" if key.xpad else "")
         + (f"_wt{waits_of(key)}" if waits_of(key) else "")
+        + ("_rw1" if key.route_wave else "")
         + ("_ns" if key.stream_states else "")
         + ("_tile" if key.tiled else "_ln" if key.lines else "")
         + ("_t" if key.timeline else "")
@@ -2330,6 +2340,7 @@ def build(key: RunBuild):
             }
             c["ug_wave"] = bool(key.opt & k2.OPT_UG_WAVE) and s <= 8
             c["pack_down"] = k2.pack_down_enabled(s, key.opt)
+            c["route_wave"] = key.route_wave
             c["route_bound"] = bool(key.opt & k2.OPT_ROUTE_BOUND) and s <= 8
             c["tag_x"] = bool(key.opt & k2.OPT_TAG_X)
             c["batch"] = bool(key.opt & k2.OPT_BATCH)

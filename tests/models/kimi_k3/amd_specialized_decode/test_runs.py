@@ -555,6 +555,22 @@ def test_dsa_final_handoff_requires_matching_consumer(monkeypatch, capturing):
     assert not seen[-1]  # The join is inactive. Materialize the delta.
 
 
+def test_c1_route_wave_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    base = run.RunBuild(tokens=8, qlen=8, nblocks=4, state_len=10)
+    assert base.route_wave == 0
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "route_wave=1")
+    key = replace(base, **build_overrides(f.name for f in fields(base)))
+    assert key.route_wave == 1
+    assert replace(key, tokens=16).route_wave == 0
+    assert replace(key, qlen=4).route_wave == 0
+    with pytest.raises(ValueError, match="route_wave"):
+        replace(base, route_wave=2)
+
+
 def test_c1_group_heads_guards():
     from dataclasses import replace
 

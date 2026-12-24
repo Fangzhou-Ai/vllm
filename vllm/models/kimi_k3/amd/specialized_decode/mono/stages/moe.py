@@ -82,6 +82,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     traced,
     uniform,
     unlikely,
+    wave_incl_scan,
     wave_sum,
     xshfl,
 )
@@ -624,6 +625,26 @@ RANK_UNROLL = 8  # (``plan.k2sync``) candidates compared a round
 
 
 @traced
+def _rank_positions(mki, mk, lane, n_c):
+    """Candidates occupy lanes in ascending expert order. Ties only need
+    a lane comparison. Discarded lanes hold zero and never contribute.
+    """
+    nc = uniform(n_c)
+    x = (lane < nc).select(mki, fx.Int32(0))
+    rank = fx.Int32(0)
+    j0 = fx.Int32(0)
+    # Ordered keys have NaNs sanitized, so all are below uint32 max.
+    while j0 < nc:
+        for u in range_constexpr(RANK_UNROLL):
+            j = j0 + u
+            ok = fx.Uint32(readlane(x, j))
+            before = (ok + fx.Uint32((j < lane).select(fx.Int32(1), fx.Int32(0)))) > mk
+            rank = rank + before.select(fx.Int32(1), fx.Int32(0))
+        j0 = uniform(j0 + RANK_UNROLL)
+    return rank
+
+
+@traced
 def _rank_bounded(mki, mk, me, n_c):
     """(``plan.k2sync``) ``stage_route``'s candidate rank, the candidates read
     lane by lane RANK_UNROLL a round only as far as there are candidates (n_c,
@@ -671,6 +692,7 @@ def stage_route(c, t, bias_v=None):
     lane, wave, red = c["lane"], c["wave"], c["red"]
     a = c["args"]
     coarse = 16 if c.get("route_bound", False) else 0
+    route_wave = c.get("route_wave", 0)
     if wave == 0:
         s = c["S"]
         per = E // 64
@@ -783,7 +805,16 @@ def stage_route(c, t, bias_v=None):
             for i in range_constexpr(per):
                 cb = ballot(keys[i] >= t0)
                 pos = cbefore + lanes_below(cb, lane)
-                if keys[i] >= t0:
+                if const_expr(route_wave):
+                    # Keep the active positions identical. The inactive
+                    # lane's private red words never feed a candidate.
+                    dst = (keys[i] >= t0).select(pos, lane + 256)
+                    fx.ptr_store(keys[i].bitcast(fx.Float32), red + dst)
+                    fx.ptr_store(
+                        fx.Int32(lane + 64 * i).bitcast(fx.Float32), red + (64 + dst)
+                    )
+                    fx.ptr_store(sigs[i], red + (128 + dst))
+                elif keys[i] >= t0:
                     fx.ptr_store(keys[i].bitcast(fx.Float32), red + pos)
                     fx.ptr_store(
                         fx.Int32(lane + 64 * i).bitcast(fx.Float32), red + (64 + pos)
@@ -796,7 +827,9 @@ def stage_route(c, t, bias_v=None):
             mk = fx.Uint32(mki)
             me = fx.ptr_load(red + (64 + q)).bitcast(fx.Int32)
             ms = fx.ptr_load(red + (128 + q))
-            if const_expr(k2sync()):
+            if const_expr(route_wave):
+                rank = _rank_positions(mki, mk, lane, n_c)
+            elif const_expr(k2sync()):
                 rank = _rank_bounded(mki, mk, me, n_c)
             else:
                 rank = fx.Int32(0)
@@ -978,6 +1011,79 @@ def pick_tile(c, tile):
     p0 = first + (tile - fx.ptr_load(rt["tfirst"] + slot)) * PTILE
     n = fx.min(fx.ptr_load(rt["first"] + (slot + 1)) - p0, PTILE)
     return slot, uniform(p0), uniform(n)
+
+
+@traced
+def gather_latq4_and_routes(c):
+    """Seven waves fetch LATQ4. The eighth builds the entire sorted union.
+
+    Each pair is read through the existing tagged mailbox with its own
+    timeout, generation and scope. No consumer touches the table or the
+    activation until all eight waves have reached the common barrier.
+    """
+    s, tid, wave, lane = c["S"], c["tid"], c["wave"], c["lane"]
+    assert s == 8 and TOPK == 16 and LAT == 3584 and E == 896
+    assert WAVES == 8 and THREADS == 512 and max_u(s) == 128
+    rt = c["rt"]
+    mask = rt["eslot"]  # transient for few_rows
+    if wave == 7:
+        # Eight lanes own a token, two consecutive picks per lane.
+        r = c["route"]
+        t = lane // 8
+        k0 = lane % 8 * 2
+        a = t * 32 + k0
+        fx.ptr_store(fx.Int32(0), mask + lane)
+        for i in range_constexpr(4):
+            empty = fx.Vector.filled(4, -1, fx.Int32)
+            fx.ptr_store(empty, rt["kof"] + (lane * 4 + i * 256))
+        got = c["poll"]([(r, a, 2), (r, a + 16, 2)])
+        for i in range_constexpr(2):
+            pair = fx.Vector.from_elements(got[i], fx.Int32)
+            fx.ptr_store(pair, rt["route"] + (a + i * 16))
+
+        # Only this wave reads and writes mask. The lane that first sets
+        # each bit writes its slot's expert. Election order is irrelevant,
+        # because the slot is the popcount below that bit in the union.
+        vals, idxs, bits, olds = [], [], [], []
+        for j in range_constexpr(2):
+            val = fx.max(fx.min(got[0][j], E - 1), 0)
+            idx = val // 32
+            bit = fx.Int32(1) << (val % 32)
+            old = fx.Int32(fx.llvm.atomic_or(mask + idx, bit, syncscope="workgroup"))
+            vals.append(val)
+            bits.append(bit)
+            idxs.append(idx)
+            olds.append(old)
+        w = fx.ptr_load(mask + lane)
+        n = popcount(w)
+        end = wave_incl_scan(n, lane)
+        fx.ptr_store(end - n, mask + (64 + lane))
+        for j in range_constexpr(2):
+            idx = idxs[j]
+            w = fx.ptr_load(mask + idx)
+            slot = fx.ptr_load(mask + (64 + idx)) + popcount(w & (bits[j] - 1))
+            fx.ptr_store(k0 + j, rt["kof"] + (slot * 8 + t))
+            if (olds[j] & bits[j]) == 0:
+                fx.ptr_store(vals[j], rt["expert"] + slot)
+    if wave < 7:
+        bs = [tid + i * 448 for i in range(2)]
+        lq = c["peer"]["latq4_own"]
+        vals = c["poll"](
+            [
+                sp
+                for b in bs
+                for sp in ((lq, 4 * b, 2), (lq, 4 * b + 2, 2), (lq, LAT + b, 1))
+            ],
+            batch=6,
+        )
+        for i in range_constexpr(2):
+            v = fx.Vector.from_elements(vals[3 * i] + vals[3 * i + 1], fx.Int32)
+            t, k = bs[i] // (LAT // 32), bs[i] % (LAT // 32)
+            fx.ptr_store(v, c["latq"] + (t * lq_row(c) + k * 4))
+            fx.ptr_store(vals[3 * i + 2][0], c["latsc"] + (t * ls_row(c) + k))
+    gpu.barrier()
+    # The exclusive prefix for lane 28 counts all 896 experts' bits.
+    return uniform(fx.ptr_load(mask + (64 + E // 32)))
 
 
 @traced
