@@ -1073,6 +1073,7 @@ class DsaM1Layer(MlaOpsLayer):
                 )
         self.idx = self.pre and indexer_prep_on(self.wrapper)
         self.score_ctas = 0
+        self.pair_iq = False
         if self.pre:
             logger.info_once(
                 "Kimi-K3 specialized decode: D1a runs the MXFP4 indexer prep: %s",
@@ -1189,6 +1190,7 @@ class DsaM1Layer(MlaOpsLayer):
             opt=pre_opt(),
             tiled=self.tiled_pre is not None,
             score_ctas=self.score_ctas if score else 0,
+            pair_iq=score and self.pair_iq,
         )
 
     def builds(self) -> list:
@@ -1203,7 +1205,10 @@ class DsaM1Layer(MlaOpsLayer):
         # The tiled views were prepared after layer construction. Freeze
         # this choice together with both the regular and fused prebuilds.
         if _score_enabled(self):
+            import os
+
             self.score_ctas = 256
+            self.pair_iq = os.getenv("K31_DSA_PAIR_IQ") == "1"
             pre.append(self._pre_key(True, score=True))
         return [*pre, *out] if self.pre else out
 
@@ -1455,6 +1460,8 @@ class DsaM1Layer(MlaOpsLayer):
                 w.indexer.max_model_len,
             )
             logger.info_once("K31_DSA_PRE_SCORE fused one TP8 row into D1a")
+            if self.pair_iq:
+                logger.info_once("K31_DSA_PAIR_IQ enabled paired WQ and page prefetch")
         elif not w.skip_topk:
             indexer_tail(w, iq, ik, iv, prep)
         a.impl.record_logical_topk_ready()

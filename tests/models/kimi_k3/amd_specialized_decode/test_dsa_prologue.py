@@ -532,7 +532,8 @@ def test_d1a_indexer_prep(S: int) -> None:
 
 @needs_gfx950
 @torch.inference_mode()
-def test_d1a_sharded_score() -> None:
+@pytest.mark.parametrize("pair_iq", [False, True])
+def test_d1a_sharded_score(pair_iq: bool) -> None:
     """Check fresh keys across two pages with changing causal bounds."""
     from dataclasses import replace
 
@@ -545,8 +546,19 @@ def test_d1a_sharded_score() -> None:
     for name in tiled.DSA_PROJECTIONS:
         w[name] = tiled.pack(w[name])
     key = d.DsaPreBuild(
-        8, 4, True, idx=True, iw_scale=0.0125, opt=253, tiled=True, score_ctas=256
+        8,
+        4,
+        True,
+        idx=True,
+        iw_scale=0.0125,
+        opt=253,
+        tiled=True,
+        score_ctas=256,
+        pair_iq=pair_iq,
     )
+    if pair_iq:
+        with pytest.raises(AssertionError):
+            d.build(replace(key, score_ctas=0))
     for mismatch in (
         {"tokens": 16},
         {"idx": False},
@@ -578,6 +590,10 @@ def test_d1a_sharded_score() -> None:
     with torch.cuda.graph(graph):
         out = launch()
     for n in (71, 69, 255, 128, 71):
+        # Reuse both updated physical pages in the logical tail.
+        # All aliases must defer their loads until the writer is done.
+        if n == 255:
+            table[0, 2:].copy_(table[0, :2])
         w["prefix"].neg_()
         end.fill_(n)
         logits.fill_(float("inf"))

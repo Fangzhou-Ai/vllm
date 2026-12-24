@@ -106,6 +106,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.mx import (
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     CM_DEV,
+    ballot,
     bf16_pair,
     bf_hi,
     bf_lo,
@@ -219,6 +220,7 @@ class DsaPreBuild:
     opt: int = DSA_PRE_OPT
     tiled: bool = False
     score_ctas: int = 0  # 256 for one rank-owned TP8 causal row
+    pair_iq: bool = False  # 128 paired query tasks and early indexer page loads
 
 
 ABI = KernelAbi(
@@ -783,6 +785,38 @@ def stage_iq(c, task, ops, lds_qc=False):
 
 
 @traced
+def paired_iq(c, pair, left, right, lds_qc=False):
+    """Keep a complete 32-column scale group in one workgroup.
+
+    At S=8 the high eight token lanes of each MFMA are unused. Store the
+    second task there and keep the eight partial sums in their original
+    order. A 16-lane group then owns all 32 outputs for one token.
+    """
+    tid, lane, wave, red = c["tid"], c["lane"], c["wave"], c["red"]
+    if const_expr(not lds_qc):
+        wait_qc(c)
+        gemv.dev_rows_to_lds(tid, c["qc"], QL, 8, c["xl"], QCROW)
+    a = gemv.mfmas(lane, wave, c["xl"], QCROW, QL, 8, left)
+    b = gemv.mfmas(lane, wave, c["xl"], QCROW, QL, 8, right)
+    if (lane & 15) < 8:
+        fx.ptr_store(a, red + (wave * 64 + lane) * 4)
+        fx.ptr_store(b, red + (wave * 64 + lane + 8) * 4)
+    gpu.barrier()
+    if tid < 128:
+        row = tid // 16
+        half = (tid >> 3) & 1
+        t = row + half * 8
+        r2 = tid & 7
+        task = pair * 2 + half
+        v0 = row_sum(red, 2 * r2, t)
+        v1 = row_sum(red, 2 * r2 + 1, t)
+        at = row * IQN + task * ROWS + 2 * r2
+        bo.buffer_store(bf16_pair(v0, v1), rsrc(c["args"]["iq_out"]), at // 2)
+        iq_fp4(c, task, row, bf16r(v0), bf16r(v1), tid < 128)
+    publish(c["put"], c["idr"], c["bid"], fx.Int32(1), tid == 0)
+
+
+@traced
 def iq_fp4(c, task, t, v0, v1, live):
     """Token t's indexer query rows 16 task .. (two a lane, bf16) -> MXFP4
     (``_quantize_query``'s layout: [S, 32 heads, 64 B], scales [S, 4 groups,
@@ -790,12 +824,16 @@ def iq_fp4(c, task, t, v0, v1, live):
     takes its partner's. The half-1 task writes the group's pad scale byte
     (heads 32 .. 63 of the 64-head tile: 0)."""
     tid, a = c["tid"], c["args"]
-    am = butterfly(fx.max(_absf(v0), _absf(v1)), (4, 2, 1), op=_fmax)
     half = task % 2
-    if live & (tid % 8 == 0):
-        c["put"](c["iqa"], t * IQ_TASKS + task, am)
-    other = c["poll"]([(c["iqa"], t * IQ_TASKS + task + 1 - 2 * half, 1)])
-    code, inv = mxfp4_scale(fx.max(am, other[0][0].bitcast(fx.Float32)))
+    if const_expr(c.get("pair_iq", False)):
+        am = butterfly(fx.max(_absf(v0), _absf(v1)), (8, 4, 2, 1), op=_fmax)
+        code, inv = mxfp4_scale(am)
+    else:
+        am = butterfly(fx.max(_absf(v0), _absf(v1)), (4, 2, 1), op=_fmax)
+        if live & (tid % 8 == 0):
+            c["put"](c["iqa"], t * IQ_TASKS + task, am)
+        other = c["poll"]([(c["iqa"], t * IQ_TASKS + task + 1 - 2 * half, 1)])
+        code, inv = mxfp4_scale(fx.max(am, other[0][0].bitcast(fx.Float32)))
     b = mxfp4_code(v0 * inv) | (mxfp4_code(v1 * inv) << 4)
     r2 = tid % 8
     h = task // 8
@@ -889,6 +927,44 @@ def score_tile(c, p, keys, q, qs, wt, out):
     bo.buffer_store(fx.Float32(_add(x, y)), out, p * IK_PAGE + c["lane"])
 
 
+def score_pages(c, j, pages, table, last):
+    """Resolve the first four physical pages before waiting for the query."""
+    parts = c["score_ctas"] * WAVES
+    return [
+        fx.min(
+            fx.max(
+                uniform(ld_i32(table, fx.min(j + k * parts, fx.max(0, pages - 1)))),
+                fx.Int32(0),
+            ),
+            last,
+        )
+        for k in range(4)
+    ]
+
+
+def score_fetch(c, phys, valid):
+    """A zero-length resource suppresses every byte, including the scales."""
+    lane, a = c["lane"], c["args"]
+    ln, g = lane & 15, (lane >> 4) & 3
+    address = a["ik_cache"] + fx.Int64(phys) * a["ik_cs"]
+    extent = valid.select(fx.Int32(IK_SCALES + 256), fx.Int32(0))
+    r = rsrc(address, fx.Int64(extent))
+    sc = bo.buffer_load(
+        r, IK_SCALES // 4 + g * 16 + ln, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
+    )
+    keys = [
+        bo.buffer_load(
+            r,
+            g * 256 + ln * 4 + nt * 64,
+            vec_width=4,
+            dtype=T.i32,
+            cache_modifier=CM_DEV,
+        )
+        for nt in range(4)
+    ]
+    return keys + [sc]
+
+
 @traced
 def score_stage(
     c, score_logits, score_table, score_end, score_last, score_row, score_pitch
@@ -901,6 +977,17 @@ def score_stage(
     n = uniform(fx.min(fx.max(ld_i32(score_end, 0), fx.Int32(0)), score_pitch))
     pages = (n + IK_PAGE - 1) // IK_PAGE
     table = rsrc(score_table)
+    paired = c.get("pair_iq", False)
+    if const_expr(paired):
+        phys = score_pages(c, j, pages, score_table, score_last)
+        # Eight lanes check all eight writes, including invalid slots and
+        # earlier logical pages aliased to a physical page being updated.
+        slot = ld_i32(a["islots"], (lane & 7) * 2)
+        busy = [ballot((slot >= 0) & ((slot >> 6) == phys[k])) for k in range(4)]
+        eager = [
+            score_fetch(c, phys[k], (j + k * parts < pages) & (busy[k] == 0))
+            for k in range(4)
+        ]
 
     # Each publishing CTA has completed its Q bytes and scales. This includes
     # the eight cache writers and both head-weight writers. Polling uses the
@@ -943,8 +1030,17 @@ def score_stage(
             for mi in range(2)
         ]
         out = rsrc(score_logits, fx.Int64(n * 4))
+        if const_expr(paired):
+            for k in range_constexpr(4):
+                page = j + k * parts
+                if page < pages:
+                    if busy[k] != 0:
+                        late = score_fetch(c, phys[k], page < pages)
+                        score_tile(c, page, late, q, qs, wt, out)
+                    else:
+                        score_tile(c, page, eager[k], q, qs, wt, out)
         chunks = (pages - j + 4 * parts - 1) // (4 * parts)
-        for it in range(0, fx.Int32(chunks), 1):
+        for it in range(1 if paired else 0, fx.Int32(chunks), 1):
             p = j + (4 * parts) * fx.Int32(it)
             keys = [
                 score_load(c, p + k * parts, score_last, table, pages) for k in range(4)
@@ -1092,6 +1188,8 @@ def build(key: DsaPreBuild):
     lay = scratch_layout(key)
     xrow = HIDDEN + LDS_PAD
     assert 1 <= s <= 16 and key.nblocks >= 1
+    if key.pair_iq:
+        assert key.score_ctas == BLOCKS
     if key.score_ctas:
         assert (
             key.score_ctas == BLOCKS
@@ -1132,7 +1230,7 @@ def build(key: DsaPreBuild):
     keyed = key_tuple(key, _SOURCES)
     name = (
         f"k3_mono_dsa_pre_sc{key.score_ctas}_s{s}_nb{key.nblocks}_d{int(key.delta)}"
-        f"{'_tile' if key.tiled else ''}"
+        f"{'_tile' if key.tiled else ''}{'_pairiq' if key.pair_iq else ''}"
         f"_t{int(key.timeline)}{'_dump' if key.dump else ''}"
         f"{'_idx' if key.idx else ''}{f'_o{key.opt}' if key.opt else ''}"
     )
@@ -1216,6 +1314,7 @@ def build(key: DsaPreBuild):
             "idx": key.idx,
             "iw_scale": key.iw_scale,
             "score_ctas": key.score_ctas,
+            "pair_iq": key.pair_iq,
             # Same-grid consumers can run on a different XCD. The writer
             # must use device scope as well as draining before publication.
             "score_cm": CM_DEV if key.score_ctas else 0,
@@ -1304,31 +1403,67 @@ def build(key: DsaPreBuild):
                     stage_norm(c, t)
                 stamp(on, tls, tid, 6)
             if const_expr(key.opt & OPT_IQ):
-                stage_iq(c, iq_task, iq_loads(c, iq_task))
+                if const_expr(key.pair_iq):
+                    paired_iq(
+                        c,
+                        iq_task,
+                        iq_loads(c, iq_task * 2),
+                        iq_loads(c, iq_task * 2 + 1),
+                    )
+                else:
+                    stage_iq(c, iq_task, iq_loads(c, iq_task))
                 stamp(on, tls, tid, 8)
         if bid >= NA:
             gemv_tasks(c, bid - NA)
-            if const_expr(key.opt & OPT_IQ):
-                if (bid >= QB0) & (bid < UK0):
+            if const_expr(key.pair_iq):
+                # CTAs 208..255 and 0..79 own pairs 0..127. The first
+                # 16 q_b CTAs also produce a pair on their resident QC.
+                if (bid >= QB0) & (bid < QB0 + 16):
                     qbo = qb_loads(c, bid - QB0)
-                    iqo = iq_loads(c, iq_task)
+                    left = iq_loads(c, iq_task * 2)
+                    right = iq_loads(c, iq_task * 2 + 1)
                     stage_qb(c, bid - QB0, qbo)
-                    stamp(on, tls, tid, 7)
-                    stage_iq(c, iq_task, iqo, lds_qc=True)
-                    stamp(on, tls, tid, 8)
+                    paired_iq(c, iq_task, left, right, lds_qc=True)
+                if (bid >= QB0 + 16) & (bid < UK0):
+                    # The head weights are produced by CTAs 196 and 197.
+                    # Their publication must still precede all page scoring.
+                    publish(c["put"], c["idr"], bid, fx.Int32(1), tid == 0)
+                    stage_qb(c, bid - QB0, qb_loads(c, bid - QB0))
                 if bid < QB0:
-                    stage_iq(c, iq_task, iq_loads(c, iq_task))
-                    stamp(on, tls, tid, 8)
+                    paired_iq(
+                        c,
+                        iq_task,
+                        iq_loads(c, iq_task * 2),
+                        iq_loads(c, iq_task * 2 + 1),
+                    )
                 if bid >= UK0:
-                    iqo = iq_loads(c, iq_task)
+                    left = iq_loads(c, iq_task * 2)
+                    right = iq_loads(c, iq_task * 2 + 1)
                     ws = uk_loads(c, bid - UK0)
-                    stage_iq(c, iq_task, iqo)
-                    stamp(on, tls, tid, 8)
+                    paired_iq(c, iq_task, left, right)
                     stage_uk(c, bid - UK0, ws)
             else:
-                if (bid >= QB0) & (bid < UK0):
-                    stage_qb(c, bid - QB0, qb_loads(c, bid - QB0))
-                    stamp(on, tls, tid, 7)
+                if const_expr(key.opt & OPT_IQ):
+                    if (bid >= QB0) & (bid < UK0):
+                        qbo = qb_loads(c, bid - QB0)
+                        iqo = iq_loads(c, iq_task)
+                        stage_qb(c, bid - QB0, qbo)
+                        stamp(on, tls, tid, 7)
+                        stage_iq(c, iq_task, iqo, lds_qc=True)
+                        stamp(on, tls, tid, 8)
+                    if bid < QB0:
+                        stage_iq(c, iq_task, iq_loads(c, iq_task))
+                        stamp(on, tls, tid, 8)
+                    if bid >= UK0:
+                        iqo = iq_loads(c, iq_task)
+                        ws = uk_loads(c, bid - UK0)
+                        stage_iq(c, iq_task, iqo)
+                        stamp(on, tls, tid, 8)
+                        stage_uk(c, bid - UK0, ws)
+                else:
+                    if (bid >= QB0) & (bid < UK0):
+                        stage_qb(c, bid - QB0, qb_loads(c, bid - QB0))
+                        stamp(on, tls, tid, 7)
         if const_expr(not key.opt & OPT_IQ):
             stage_iq(c, iq_task, iq_loads(c, iq_task))
             stamp(on, tls, tid, 8)
