@@ -123,6 +123,7 @@ def test_build_overrides(monkeypatch):
         "join=2",
         "snapshot=1",
         "inline_top=1",
+        "packed_input=1",
     ):
         monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", shape)
         with pytest.raises(ValueError, match="VLLM_KIMI_SD_RUN_BUILD"):
@@ -137,8 +138,26 @@ def test_build_overrides(monkeypatch):
                     "join",
                     "snapshot",
                     "inline_top",
+                    "packed_input",
                 }
             )
+
+
+def test_lossless_input_pack_rejects_overflow_and_stale_sources():
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.bf16_pack import PackedInput
+
+    weight = torch.zeros((6288, 7168), dtype=torch.bfloat16)
+    bits = weight.view(torch.int16)
+    bits[-1, -2:] = torch.tensor([4095, -32768], dtype=torch.int16)
+    packed = PackedInput.prepare(weight)
+    assert packed.for_weight(weight).nbytes == 22008 * 848 * 4
+    with pytest.raises(RuntimeError, match="changed"):
+        packed.for_weight(weight.view_as(weight))
+    bits[-1, -2] = 4096
+    with pytest.raises(RuntimeError, match="changed"):
+        packed.for_weight(weight)
+    with pytest.raises(ValueError, match="span"):
+        PackedInput.prepare(weight)
 
 
 @pytest.fixture

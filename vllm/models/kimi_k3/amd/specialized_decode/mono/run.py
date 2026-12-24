@@ -373,6 +373,8 @@ class RunBuild:
     # Keep panels of a head near each other and reduce all eight KDA
     # output dots together. Only for the short, non-writing C1 schedule.
     group_heads: int = 0
+    # The runtime sets this only after TP agreement on the packed inputs.
+    packed_input: bool = False
     # Positive index-head multiplier appends a paired D1a and score row.
     exit_pre: float = 0.0
     # K2's tail on chip (1): every shared-down task (448, 11 MB) runs on the
@@ -959,7 +961,12 @@ def dma_prime(c, key, w_in, dst):
         for j in range_constexpr(2):
             rg = fx.min(g + j, kda.GEMV_TASKS - 1)
             for q in range_constexpr(4):
-                offset = dma_byte(lane, wave, rg, q, key.tiled, key.lines)
+                if const_expr(key.packed_input):
+                    chunk = wave + WAVES * (5 if q == 0 else 6)
+                    plane = max(0, q - 1)
+                    offset = ((rg * 56 + chunk) * 3 + plane) * 1024 + lane * 16
+                else:
+                    offset = dma_byte(lane, wave, rg, q, key.tiled, key.lines)
                 src = fx.to_llvm_ptr(
                     fx.inttoptr(
                         fx.PointerType.get(T.i8, fx.AddressSpace.Global),
@@ -988,6 +995,103 @@ def dma_operands(c, j):
         )
         for q in range(4)
     ]
+
+
+def exact_weight(c, rg):
+    """One wave per K=128 chunk. Each lane owns 32 exact BF16 operands."""
+    lane, wave = c["lane"], c["wave"]
+    ptr = rsrc(c["args"]["w_in"])
+    rg = fx.min(rg, kda.GEMV_TASKS - 1)
+    chunks = kda.GEMV_TASKS * 56
+    result = []
+    for i in range(7):
+        tile = rg * 56 + wave + WAVES * i
+        planes = []
+        for p in range(3):
+            # dma_prime stages plane 0 of chunk 5 and all of chunk 6.
+            if i < 5 or (i == 5 and p > 0):
+                planes.append(
+                    fx.Vector(
+                        bo.buffer_load(
+                            ptr,
+                            (tile * 3 + p) * 256 + lane * 4,
+                            vec_width=4,
+                            dtype=T.i32,
+                            cache_modifier=CM_NT,
+                        )
+                    )
+                )
+        sign = fx.Int32(
+            bo.buffer_load(
+                ptr,
+                chunks * 768 + tile * 64 + lane,
+                vec_width=1,
+                dtype=T.i32,
+                cache_modifier=CM_NT,
+            )
+        )
+        base = fx.Int32(
+            bo.buffer_load(
+                ptr,
+                chunks * 832 + tile * 16 + lane % 16,
+                vec_width=1,
+                dtype=T.i32,
+                cache_modifier=CM_NT,
+            )
+        )
+        result.append((planes, sign, base))
+    return result
+
+
+def exact_frag(c, group, ops, i):
+    raw, sign, base = ops[i]
+    packed = []
+    for p in range(3):
+        if i == 6 or (i == 5 and p == 0):
+            q = p + 1 if i == 6 else 0
+            at = ((c["wave"] * 2 + group) * 4 + q) * 64 + c["lane"]
+            packed.append(
+                fx.Vector(
+                    fx.ptr_load(
+                        c["dma"] + 4 * at, result_type=fx.Vector.make_type(4, fx.Int32)
+                    )
+                )
+            )
+        else:
+            packed.append(raw[p - 1 if i == 5 else p])
+    return packed, sign, base
+
+
+def exact_bf(ops, q):
+    packed, sign, base = ops
+    a, b, d = [p[q] for p in packed]
+    vals = [
+        a & 0x0FFF0FFF,
+        b & 0x0FFF0FFF,
+        ((a >> 4) & 0x0F000F00) | (d & 0x00FF00FF),
+        ((b >> 4) & 0x0F000F00) | ((d >> 8) & 0x00FF00FF),
+    ]
+    # Adding the base cannot carry across halves. The packer admits
+    # only 12-bit differences and the original magnitudes fit 15 bits.
+    si = fx.Int32(-2147450880)  # 0x80008000
+    words = [base + (vals[j] | ((sign << (4 * q + j)) & si)) for j in range(4)]
+    return fx.Vector.from_elements(words, fx.Int32).bitcast(fx.BFloat16)
+
+
+def exact_gemv(c, x, ops0, ops1):
+    a = fx.Vector.filled(4, 0.0, fx.Float32)
+    b = fx.Vector.filled(4, 0.0, fx.Float32)
+    for i in range(7):
+        w0 = exact_frag(c, 0, ops0, i)
+        w1 = exact_frag(c, 1, ops1, i)
+        for q in range(4):
+            v = x[i][q // 2]
+            if q % 2:
+                v = kda.native_odd(v)
+            v = v.bitcast(fx.BFloat16)
+            a = kda.mfma_bf16(exact_bf(w0, q), v, a)
+            b = kda.mfma_bf16(exact_bf(w1, q), v, b)
+    return a, b
 
 
 def native_x_reads(c):
@@ -1123,8 +1227,12 @@ def native_input(c, gi):
     # Stream three more as the preceding MFMAs retire. Two arrived by DMA.
     if const_expr(c["reorder"]):
         meta = conv_meta(c)
-    ops0 = kda.gemv_loads(c, 2 * gi, range(5))
-    ops1 = kda.gemv_loads(c, 2 * gi + 1, range(4))
+    if const_expr(c["packed_input"]):
+        ops0 = exact_weight(c, 2 * gi)
+        ops1 = exact_weight(c, 2 * gi + 1)
+    else:
+        ops0 = kda.gemv_loads(c, 2 * gi, range(5))
+        ops1 = kda.gemv_loads(c, 2 * gi + 1, range(4))
     stamp(on, rtl, tid, 5)
     if const_expr(c["reorder"]):  # noqa: SIM102 - compile-time guard
         if gi < 144:
@@ -1136,7 +1244,10 @@ def native_input(c, gi):
     llvm.inline_asm(None, [], "s_waitcnt vmcnt(0)", "~{memory}", has_side_effects=True)
     x = native_x_reads(c)
     stamp(on, tls, tid, 4)
-    a, b = native_gemv(c, gi, x, ops0, ops1)
+    if const_expr(c["packed_input"]):
+        a, b = exact_gemv(c, x, ops0, ops1)
+    else:
+        a, b = native_gemv(c, gi, x, ops0, ops1)
     if lane % 16 < 8:
         # Accumulator columns 8..15 are dead. Use their slots for group 1.
         at = (wave * 64 + lane) * 4
@@ -1819,6 +1930,9 @@ def build(key: RunBuild):
         assert (PROJ, kda.QKV, kda.FA_0, kda.BETA_0) == (1536, 4608, 6144, 6272)
         assert (kda.HD, VCH, kda.CONV_W) == (128, 16, 4)
         assert BLOCKS - NA == 200 and THREADS == 512
+    if key.packed_input:
+        assert key.group_heads and not (key.tiled or key.dbg or key.timeline)
+        assert kda.GEMV_TASKS == 393 and HIDDEN == 7168
     if key.group_heads:
         assert key.reorder and key.std and not key.cflag
         assert (NH, NVCH, s, L) == (12, 8, 8, 8)
@@ -1990,6 +2104,7 @@ def build(key: RunBuild):
         + ("_reorder1" if key.reorder else "")
         + (f"_sel{key.inline_top[:10]}" if key.inline_top else "")
         + ("_gh1" if key.group_heads else "")
+        + ("_bf13" if key.packed_input else "")
         + ("_xpre1" if key.exit_pre else "")
         + (f"_join{key.join}" if key.join else "")
         + ("_aux" if key.snapshot else "")
@@ -2099,6 +2214,7 @@ def build(key: RunBuild):
             "native_x": bool(key.dma_in),
             "reorder": key.reorder,
             "group_heads": key.group_heads,
+            "packed_input": key.packed_input,
             "dma": env["xl"] + DMA_BASE // 4 if key.dma_in else None,
             "st_defer": bool(key.std),
             "kfast": key.kfast if L == 8 and key.state_len == 10 else 0,

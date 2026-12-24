@@ -205,6 +205,18 @@ The collective costs more than it saves on short prompts. Disable this
 switch to benchmark short contexts. Top-k order may differ even when
 the set of selected indices is identical.
 
+`K31_KDA_BF16_PACK=1` enables lossless storage of the target KDA input
+projection for eight-row TP8/DCP1 runs with `kfast=3,dma_in=1,reorder=1,group_heads=1`.
+It is off by default. Keep the KDA weights in their original layout
+(`K31_TILE_BF16=dsa` or `off`). The packed copy adds about 71.2 MiB per
+eligible layer on each GPU. Prefill and separate launches keep the original
+weights. At startup, each TP rank verifies that the differences from the
+smallest BF16 magnitude in every 128-column row fragment fit in 12 bits.
+If any rank cannot encode a group exactly or compile the packed kernel,
+all ranks keep the original group. Check `K31_KDA_BF16_PACK enabled on layers`
+for the list. Packed runs restore the original BF16 bits before the matrix
+instructions. Restart the engine to change weights.
+
 With `K31_INDEX_TP8=1`, also set `K31_INDEX_DIRECT=1` to gather straight
 into the top-k buffer. This requires the AITER sampled top-k path and
 its registered or staged IPC all-gather. The ordinary gather followed by

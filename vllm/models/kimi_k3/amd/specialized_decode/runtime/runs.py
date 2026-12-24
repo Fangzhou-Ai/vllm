@@ -34,6 +34,7 @@ from vllm.logger import init_logger
 from vllm.models.kimi_k3.amd.specialized_decode.runtime import WHOLE
 
 if TYPE_CHECKING:
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.bf16_pack import PackedInput
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.decode import Step
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import WholeLayer
 
@@ -67,6 +68,7 @@ _NOT_OVERRIDABLE = frozenset(
         "snapshot",
         "exit_pre",
         "inline_top",
+        "packed_input",
     )
 )
 
@@ -347,6 +349,7 @@ class KdaRun:
         self.first = layers[0].first
         # this step's launch covered the run's other layers
         self.issued = False
+        self.packed_inputs: list[PackedInput] | None = None
         self.join_key = None
         self.exit_key = None
         self.exit_layer = None
@@ -399,6 +402,9 @@ class KdaRun:
                 core = None
                 o = out if n == last else None
                 d = delta if n == 0 else None
+            w_in = kernel.input_weight()
+            if self.packed_inputs is not None:
+                w_in = self.packed_inputs[n].for_weight(w_in)
             rows.append(
                 run.row_words(
                     prefix=prefix,
@@ -407,7 +413,7 @@ class KdaRun:
                     ares_nw=layer.self_attention_res_norm.weight,
                     ares_qk=layer.self_attention_res_proj.weight.view(kda.HIDDEN),
                     in_nw=layer.input_layernorm.weight,
-                    w_in=kernel.input_weight(),
+                    w_in=w_in,
                     w_fb=attn.f_b_proj.weight,
                     conv_w=attn.conv1d.weight.view(kda.QKV, 4),
                     conv_state=conv_state,
@@ -721,6 +727,59 @@ class Runs:
             str(self.heads[width][0].key),
             scope="process",
         )
+
+
+def configure_input_packing(heads: list[KdaRun], cpu) -> None:
+    """Publish packed descriptors only for groups admitted on every rank."""
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_agree
+
+    enabled = (
+        os.getenv("K31_KDA_BF16_PACK") == "1" and cpu is not None and cpu.size() == 8
+    )
+    if not tp_agree(enabled, cpu):
+        return
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.bf16_pack import PackedInput
+
+    compiled = {}
+    layers: list[int] = []
+    for head in heads:
+        key = head.key
+        eligible = (
+            key.group_heads
+            and not key.tiled
+            and not key.dbg
+            and not key.timeline
+            and head.runner.dcp == 1
+            and len(head.layers) in (2, 3)
+        )
+        if not tp_agree(bool(eligible), cpu):
+            continue
+        first = head.layer.layer_idx
+        candidate = replace(key, packed_input=True)
+        if candidate not in compiled:
+            try:
+                compile_run(run, candidate)
+                compiled[candidate] = True
+            except Exception as exc:
+                logger.warning(
+                    "KDA BF16 pack build failed at layer %d (%s)", first, exc
+                )
+                compiled[candidate] = False
+        packed = None
+        if compiled[candidate]:
+            try:
+                packed = [PackedInput.prepare(k.input_weight()) for k in head.layers]
+            except Exception as exc:
+                logger.warning("KDA BF16 pack failed at layer %d (%s)", first, exc)
+        if tp_agree(packed is not None, cpu):
+            head.packed_inputs = packed
+            head.key = candidate
+            layers.extend(k.layer.layer_idx for k in head.layers)
+        else:
+            logger.info("KDA BF16 pack disabled for run starting at layer %d", first)
+        del packed
+    logger.info("K31_KDA_BF16_PACK enabled on layers %s", layers)
 
 
 def _link_handoffs(by, heads, aux, cpu):
@@ -1054,6 +1113,8 @@ def install(decode, kinds: dict[int, str]) -> Runs | None:
         inrun = sum(len(h.layers) for h in heads)
         left = tuple(sorted(i for i, k in by.items() if isinstance(k, WholeLayer)))
         runs.heads[w] = heads
+        if not stub and w == 8:
+            configure_input_packing(heads, cpu)
         if over.get("handoff") and not stub and w == 8:
             _link_handoffs(by, heads, aux, cpu)
         runs.stats[w] = (len(heads), inrun, len(ref), left)

@@ -1359,6 +1359,7 @@ def _kda_run_opt_worker(
     from vllm.distributed import get_tp_group
 
     from vllm.models.kimi_k3.amd.specialized_decode.mono import layer, run
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import bf16_pack
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.runner import MonoRunner
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.runs import compile_run
 
@@ -1379,6 +1380,7 @@ def _kda_run_opt_worker(
         snapshot=False,
         reorder=0,
         group_heads=0,
+        packed_input=None,
         windows=False,
     ):
         # Regenerate the same seeded, strided states for each in-place update.
@@ -1404,6 +1406,16 @@ def _kda_run_opt_worker(
             # previous layer's DMA data would leave all other chunks intact.
             if i:
                 w["w_in"][:, -1024:].mul_(-1.0 if i == 1 else 0.5)
+            if packed_input is not None:
+                # Same signed BF16 values on both paths. Exercise the full
+                # 12-bit span and signed zero on the four padded rows.
+                bits = w["w_in"].view(torch.int16)
+                bits.copy_((bits & -32768) | (bits & 32767).clamp(11776, 15871))
+                bits[0, :4:2] = 11776
+                bits[0, 1:4:2] = 15871
+                bits[-4:] &= -32768
+                if packed_input:
+                    w["w_in"] = bf16_pack.PackedInput.prepare(w["w_in"]).data
             w["prefix"] = prefix
             w["blocks"] = inputs[0]["blocks"]
             if entry is not None:
@@ -1436,6 +1448,7 @@ def _kda_run_opt_worker(
             dma_in=dma_in,
             reorder=reorder,
             group_heads=group_heads,
+            packed_input=bool(packed_input),
             bw=int(entry is not None),
         )
         assert key.reorder == reorder
@@ -1540,6 +1553,13 @@ def _kda_run_opt_worker(
             assert torch.equal(
                 a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
             ), (group_heads, i)
+
+    want = launch(opt, reorder=1, group_heads=1, packed_input=False, **args)
+    got = launch(opt, reorder=1, group_heads=1, packed_input=True, **args)
+    for i, (a, b) in enumerate(zip(got, want)):
+        assert torch.equal(
+            a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+        ), i
 
     # Folded DSA at layer 35 precedes a block write. The entry producer
     # reads three blocks, the KDA consumer writes and then uses a fourth.
