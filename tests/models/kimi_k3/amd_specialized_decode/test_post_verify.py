@@ -183,3 +183,111 @@ def test_post_verify_replay():
                     req.all_token_ids.gpu[0, old + 1 : old + n + 1], sampled[0, :n]
                 )
                 assert int(bins[0, 7]) == sum(j < n for j in (0, 1, 6))
+
+
+def _query_args(device, count, rejected, last):
+    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+
+    dev = torch.device(device)
+    batch = InputBatch.make_dummy(1, 8, InputBuffers(1, 8, dev), is_padding=False)
+    batch.positions.copy_(torch.arange(1275, 1283, device=dev))
+    batch.seq_lens.fill_(1283)
+
+    def buf(n, dtype=torch.int64):
+        return torch.full((n,), -37, dtype=dtype, device=dev)
+
+    table = torch.arange(41, dtype=torch.int32, device=dev).view(1, -1)
+    table[0, 40] = 0
+    return (
+        InputBuffers(1, 1035, dev), buf(1035), buf(10), buf(10), buf(9), buf(9),
+        buf(9), buf(2, torch.float32), buf(2), batch, count, rejected, last,
+        buf(1, torch.int32).fill_(193), buf(1, torch.float32).fill_(0.75),
+        buf(1).fill_(5151), table, 32, 0, 1, 1, 771, 7, 7, 1, 1031, 1312, True, 1,
+    )  # fmt: skip
+
+
+def test_query_plan_and_reuse():
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+        dflash_pad,
+        post_verify,
+    )
+
+    count = torch.tensor([4], dtype=torch.int32)
+    args = _query_args("cpu", count, count.clone(), torch.tensor([5]))
+    expected = args[:11] + args[12:]
+    plan = post_verify._query_plan(expected)
+    assert plan is not None
+    assert plan[-1] == 5  # One query plane worker and four 256-token padding tiles.
+    for i, invalid in (
+        (1, args[1][:1030]),
+        (3, args[3][:7]),
+        (4, args[4][:6]),
+        (15, expected[15].T),
+        (17, 1),
+        (18, 2),
+        (21, 8),
+        (22, 5),
+        (23, 2),
+        (24, 1023),
+        (24, 1036),
+        (26, False),
+        (27, 2),
+    ):
+        changed = (*expected[:i], invalid, *expected[i + 1 :])
+        assert post_verify._query_plan(changed) is None
+    # Fresh row aliases from propose are valid. Other rows and new inputs
+    # must cause ordinary preparation even if the values compare equal.
+    views = list(args)
+    for i in (1, 3):
+        views[i] = args[i][:]
+    assert dflash_pad._same_prepare(expected, tuple(views))
+    for i in (1, 3, 10, 12, 16, 21):
+        altered_views = list(views)
+        altered_views[i] = args[i].clone() if i != 21 else args[i] + 1
+        assert not dflash_pad._same_prepare(expected, tuple(altered_views))
+
+
+@pytest.mark.skipif(
+    not torch.version.hip or not torch.cuda.is_available(), reason="requires ROCm"
+)
+@torch.inference_mode()
+def test_verify_query_counts():
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+        dflash_pad,
+        post_verify,
+    )
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import prepare_dflash_inputs
+
+    runner, tensors, table, pool = _fixture("cuda")
+    _, sampled, count, rejected, _, _ = tensors
+    req = runner.req_states
+    args = _query_args("cuda", count, rejected, req.last_sampled_tokens)
+    batch = args[9]
+    plan = post_verify._query_plan(args[:11] + args[12:])
+    assert plan is not None
+    for n in range(9):
+        count.fill_(n)
+        rejected.fill_(8 - n if n else 0)
+        req.last_sampled_tokens.fill_(-1)
+        req.total_len.gpu.fill_(1276)
+        req.num_computed_tokens.gpu.fill_(1275)
+        post_verify._launch(
+            runner, batch.idx_mapping, sampled, count, rejected,
+            batch.query_start_loc, batch.seq_lens, plan,
+        )  # fmt: skip
+        assert dflash_pad._take_query(args, {})
+        assert not dflash_pad._take_query(args, {})
+        observed = [x.clone() for x in plan[1][:13]]
+        assert int(args[0].input_ids[0]) == (int(sampled[0, n - 1]) if n else 193)
+        # Use the freshly updated last token to run the original second launch.
+        prepare_dflash_inputs(*args)
+        for actual, reference in zip(observed, plan[1][:13]):
+            assert torch.equal(actual, reference)
+    # A mismatch invalidates the mark even if the next call matches.
+    post_verify._launch(
+        runner, batch.idx_mapping, sampled, count, rejected,
+        batch.query_start_loc, batch.seq_lens, plan,
+    )  # fmt: skip
+    changed = (*args[:21], 999, *args[22:])
+    assert not dflash_pad._take_query(changed, {})
+    assert not dflash_pad._take_query(args, {})

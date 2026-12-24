@@ -226,7 +226,13 @@ def launch(runner) -> None:
                 ib,
                 side.ones,
                 side.zeros,
-                runner.req_states.last_sampled_tokens,
+                # Only context outputs are consumed. Do not read the live
+                # last-token buffer that main may concurrently update.
+                side.zeros
+                if n == 8
+                and spec.max_num_reqs == 1
+                and os.getenv("K31_VERIFY_QUERY") == "1"
+                else runner.req_states.last_sampled_tokens,
                 runner.req_states.next_prefill_tokens,
                 runner.sampler.sampling_states.temperature.gpu,
                 runner.sampler.sampling_states.seeds.gpu,

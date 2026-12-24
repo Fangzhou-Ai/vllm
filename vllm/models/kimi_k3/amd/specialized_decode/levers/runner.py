@@ -346,6 +346,8 @@ def _sample_identity(self, hidden_states, input_batch, grammar_output):
             )
             if checked is not None:
                 if os.getenv("K31_VERIFY_POST", "0") == "1":
+                    if os.getenv("K31_VERIFY_QUERY", "0") == "1":
+                        checked.num_rejected._sd_query_batch = input_batch
                     checked.num_rejected._sd_verify_post = (
                         input_batch.idx_mapping,
                         checked.sampled_token_ids,
@@ -382,6 +384,9 @@ def _wrap_postprocess_sampled(stock):
             # A private, single-use marker on a fresh per-step tensor. No
             # runner-global pointer survives a failure or a fallback.
             del num_rejected._sd_verify_post
+            batch = getattr(num_rejected, "_sd_query_batch", None)
+            if batch is not None:
+                del num_rejected._sd_query_batch
             idx, sampled, count, starts, lens = mark
             if (
                 draft_tokens is None
@@ -396,7 +401,7 @@ def _wrap_postprocess_sampled(stock):
                 )
 
                 if post_verify.try_update(
-                    self, idx, sampled, count, num_rejected, starts, lens
+                    self, idx, sampled, count, num_rejected, starts, lens, batch
                 ):
                     return None
         return stock(

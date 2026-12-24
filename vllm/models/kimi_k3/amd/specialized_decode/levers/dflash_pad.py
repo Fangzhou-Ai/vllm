@@ -5,6 +5,8 @@
 import functools
 import os
 
+import torch
+
 from vllm.models.kimi_k3.amd.specialized_decode.levers import is_active
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
@@ -42,9 +44,52 @@ def _prepare_c1_kernel(
         tl.store(slots + j, PAD, mask=mask)
 
 
+def _query_buffers(ib, batch):
+    # These two containers, unlike their tensor views, can retain their
+    # identity across replacement of a field.
+    return (
+        ib.input_ids, ib.positions, ib.is_padding, ib.query_start_loc, ib.seq_lens,
+        batch.positions, batch.query_start_loc, batch.idx_mapping,
+    )  # fmt: skip
+
+
+def _take_query(args, kwargs):
+    # Consume before any fallback, including a change to keyword arguments.
+    # The fresh rejected-count tensor cannot carry a mark across steps.
+    rejected = args[11] if len(args) > 11 else kwargs.get("num_rejected")
+    mark = getattr(rejected, "_sd_query_done", None)
+    if mark is None:
+        return False
+    del rejected._sd_query_done
+    expected, buffers, stream = mark
+    current_stream = torch.cuda.current_stream()
+    if current_stream != stream:
+        # The standard proposal never changes stream. Order any replacement
+        # writes after the prepared buffers even in a custom caller.
+        current_stream.wait_stream(stream)
+        return False
+    if kwargs or len(args) != 29 or not _same_prepare(expected, args):
+        return False
+    current = _query_buffers(args[0], args[9])
+    return all(a is b for a, b in zip(buffers, current))
+
+
+def _same_prepare(expected, args):
+    # The two row views are sliced again in propose. Every other input or
+    # output must be the same object, including the batch and its count.
+    current = args[:11] + args[12:]
+    for i, (x, y) in enumerate(zip(expected[:16], current[:16])):
+        if x is y:
+            continue
+        if i not in (1, 3) or not isinstance(y, torch.Tensor) or not x.is_set_to(y):
+            return False
+    return expected[16:] == current[16:]
+
+
 def wrap_prepare(stock):
     @functools.wraps(stock)
     def prepare(*args, **kwargs):
+        ready = _take_query(args, kwargs)
         if (
             not is_active()
             or os.getenv("K31_DFLASH_PAD", "0") != "1"
@@ -72,6 +117,8 @@ def wrap_prepare(stock):
             or cp_size != 1
         ):
             return stock(*args)
+        if ready:
+            return
         block = 256
         _prepare_c1_kernel[(1, 1 + triton.cdiv(max_tokens - 7, block))](
             ib.input_ids, ib.positions, ib.is_padding, ib.query_start_loc, ib.seq_lens,
