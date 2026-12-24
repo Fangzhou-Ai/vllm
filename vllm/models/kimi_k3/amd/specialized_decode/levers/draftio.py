@@ -118,7 +118,7 @@ def _vocab_embeddings(*models) -> list:
         VocabParallelEmbedding,
     )
 
-    found = []
+    found: list[VocabParallelEmbedding] = []
     for m in models:
         for mod in m.modules():
             if (
@@ -128,6 +128,14 @@ def _vocab_embeddings(*models) -> list:
             ):
                 found.append(mod)
     return found
+
+
+def _lookup_rows(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    # V2 stages token IDs in int32. Embedding accepts them directly and
+    # retains its index checks. Avoid capturing a one-use int64 conversion.
+    if ids.dtype == torch.int32 and ids.shape in ((7,), (8,)):
+        return torch.nn.functional.embedding(ids, table)
+    return torch.nn.functional.embedding(ids.long(), table)
 
 
 def replicate_embeddings(*models) -> None:
@@ -162,7 +170,7 @@ def replicate_embeddings(*models) -> None:
         emb._sd_full_weight = full
 
         def forward(input_, _full=full):
-            return torch.nn.functional.embedding(input_.long(), _full)
+            return _lookup_rows(input_, _full)
 
         emb.forward = forward
         logger.info(
