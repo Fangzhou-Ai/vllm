@@ -206,10 +206,20 @@ K2_OPT_NEW = OPT_LDS_PAD | OPT_DOWN2 | OPT_H20 | OPT_H_LATE | OPT_SGU_REGS | OPT
 OPT_DOWN_STREAM = 4
 OPT_UG_WAVE = 131072
 OPT_ROUTE_BOUND = 262144
+# S=8 only. Pack activation scales in the padded INTER row and select
+# the E8M0 bytes of both operands directly in the three down MFMAs.
+OPT_DOWN_PACK = 1048576
 K2_OPT_MORE = OPT_SD_NODRAIN | OPT_LEAN | OPT_WAITS
 # Separate from the measured conc 1 defaults. Explicitly enable for q <= 8.
-K2_OPT_EXPERIMENTAL = OPT_DOWN_STREAM | OPT_UG_WAVE | OPT_ROUTE_BOUND
+K2_OPT_EXPERIMENTAL = OPT_DOWN_STREAM | OPT_UG_WAVE | OPT_ROUTE_BOUND | OPT_DOWN_PACK
 SENT_ROWS = 16  # the served widths (runtime.MAX_ROWS)
+
+
+def pack_down_enabled(s: int, opt: int) -> bool:
+    """The ISC producer and consumer must agree on the packed layout."""
+    need = OPT_DOWN_PACK | OPT_DOWN_STREAM | OPT_UG_WAVE | OPT_LDS_PAD
+    return s == 8 and opt & need == need
+
 
 _STREAM = fx.Stream(None)
 
@@ -925,6 +935,7 @@ def build(key: K2Build):
         }
         # the OPT_* bits' switches and regions
         c["ug_wave"] = bool(key.opt & OPT_UG_WAVE) and s <= 8
+        c["pack_down"] = pack_down_enabled(s, key.opt)
         c["route_bound"] = bool(key.opt & OPT_ROUTE_BOUND) and s <= 8
         c["tag_x"] = bool(key.opt & OPT_TAG_X)
         c["batch"] = bool(key.opt & OPT_BATCH)

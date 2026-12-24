@@ -168,6 +168,14 @@ def test_k2_opt_takes_the_deployment_default(gate, conc1):
     # the same word as the explicit switch, and the values that turn bits off
     gate.setenv("VLLM_KIMI_SD_K2_OPT_BITS", "403274752")
     assert layers.k2_opt() == k2.K2_OPT | every
+    mask = every | k2.K2_OPT_EXPERIMENTAL
+    gate.setenv("VLLM_KIMI_SD_K2_OPT_BITS", str(mask))
+    opt = layers.k2_opt()
+    assert k2.pack_down_enabled(8, opt)
+    for width in (4, 7, 9, 16):
+        assert not k2.pack_down_enabled(width, opt)
+    for bit in (k2.OPT_DOWN_PACK, k2.OPT_DOWN_STREAM, k2.OPT_UG_WAVE, k2.OPT_LDS_PAD):
+        assert not k2.pack_down_enabled(8, opt & ~bit)
     gate.setenv("VLLM_KIMI_SD_K2_OPT_BITS", "-1")
     assert layers.k2_opt() == k2.K2_OPT
     gate.setenv("VLLM_KIMI_SD_K2_OPT_BITS", "0")

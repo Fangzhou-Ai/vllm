@@ -1243,7 +1243,8 @@ def _k2_opt_worker(
             # back to back on the same regions: the second polls re-armed ones
             opts = [k2.K2_OPT]
             if S == 8:
-                opts.append(k2.K2_OPT | k2.K2_OPT_MORE | k2.K2_OPT_EXPERIMENTAL)
+                fast = k2.K2_OPT | k2.K2_OPT_MORE | k2.K2_OPT_EXPERIMENTAL
+                opts.extend((fast & ~k2.OPT_DOWN_PACK, fast))
             for opt in opts:
                 for i, w in enumerate(ws):
                     out, prefix = run(w, S, reset, layer, opt)
@@ -1372,7 +1373,8 @@ def _kda_run_opt_worker(
     # First row self-primes, middle row consumes and replenishes, last
     # row consumes without reading a fourth descriptor.
     opt = base | layer.K2_OPT_EXPERIMENTAL
-    want = launch(opt, kfast=3, ugp=6, nlayers=3)
+    # Compare the packed INTER replay against the original layout.
+    want = launch(opt & ~layer.OPT_DOWN_PACK, kfast=3, ugp=6, nlayers=3)
     got = launch(opt, kfast=3, ugp=6, nlayers=3, dma_in=1)
     for i, (a, b) in enumerate(zip(got, want)):
         assert torch.equal(a, b), i

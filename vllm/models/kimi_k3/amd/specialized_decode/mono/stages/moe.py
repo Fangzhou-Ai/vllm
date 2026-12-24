@@ -1115,6 +1115,13 @@ def ug_latent(c, ugp):
     )
 
 
+def _isc_index(c, pick, g):
+    if c.get("pack_down", False):
+        # [step, pick, K block] gives one coalesced load per step.
+        return (g >> 2) * THREADS + pick * 4 + (g & 3)
+    return pick * UG_GROUPS + g
+
+
 @traced
 def stage_ug(c, task, ops, latent=()):
     """Pick tile task / 12, 32-column group task % 12: gate rows 32 g .. and up
@@ -1224,7 +1231,7 @@ def stage_ug(c, task, ops, latent=()):
             wave_pick = tt * TOPK + k
             c["put_words"](c["inter"], wave_pick * 48 + g * 4 + col // 8, [wave_pk])
             if col == 0:
-                c["put"](c["isc"], wave_pick * UG_GROUPS + g, code)
+                c["put"](c["isc"], _isc_index(c, wave_pick, g), code)
         gpu.barrier()
         return
     # the values through red, its MFMA sums read
@@ -1250,8 +1257,34 @@ def stage_ug(c, task, ops, latent=()):
 
 # ---------------------------------------------------------------- queues
 @traced
+def _packed_inter(c):
+    """Load all tagged activations, packing three scales into the row padding."""
+    tid = c["tid"]
+    assert c["S"] == 8 and ip_row(c) == 52 and THREADS == 8 * TOPK * 4
+    assert W2_STEPS == 3 and UG_GROUPS == 12
+    # One lane reads the three codes for (pick, K block). Keep a tag on
+    # every payload word and every scale until after the full batch poll.
+    got = c["poll"](
+        [(c["inter"], 2 * (tid + THREADS * i), 2) for i in range(6)]
+        + [(c["isc"], tid + THREADS * st, 1) for st in range(W2_STEPS)],
+        batch=9,
+    )
+    for i in range_constexpr(6):
+        ix = 2 * (tid + THREADS * i)
+        at = (ix // 48) * ip_row(c) + ix % 48
+        pair = fx.Vector.from_elements([got[i][0], got[i][1]], fx.Int32)
+        fx.ptr_store(pair, c["interq"] + at)
+    codes = got[6][0] | (got[7][0] << 8) | (got[8][0] << 16)
+    fx.ptr_store(codes, c["interq"] + ((tid >> 2) * ip_row(c) + 48 + (tid & 3)))
+    gpu.barrier()
+
+
+@traced
 def load_inter(c):
     """Every pick's INTER words and ISC codes -> LDS."""
+    if const_expr(c.get("pack_down", False)):
+        _packed_inter(c)
+        return
     s, tid = c["S"], c["tid"]
     nw = s * TOPK * 48
     per = (nw + THREADS - 1) // THREADS
@@ -1389,13 +1422,23 @@ def _down_slot(c, tiles, codes, sl, nu):
     |U| stores nothing."""
     s, lane = c["S"], c["lane"]
     rt = c["rt"]
-    t = fx.min(lane % 16, s - 1)
     kb = lane // 16
-    slot = fx.min(sl, nu - 1)
-    live = sl < nu
-    k = fx.ptr_load(rt["kof"] + (slot * s + t))
-    picked = (k >= 0) & (lane % 16 < s)
-    pick = t * TOPK + fx.max(k, 0)
+    packed = c.get("pack_down", False)
+    if const_expr(packed):
+        # _down_chain guards sl < nu. Each MFMA output column uses just
+        # one token's activation. All four K blocks of a discarded column
+        # can safely read pick zero, and its contribution is never stored.
+        t = lane & 7
+        k = fx.ptr_load(rt["kof"] + (sl * s + t))
+        picked = (k >= 0) & ((lane & 8) == 0)
+        pick = picked.select(t * TOPK + k, fx.Int32(0))
+        sb = fx.ptr_load(c["interq"] + (pick * ip_row(c) + 48 + kb))
+    else:
+        t = fx.min(lane % 16, s - 1)
+        slot = fx.min(sl, nu - 1)
+        k = fx.ptr_load(rt["kof"] + (slot * s + t))
+        picked = (sl < nu) & (k >= 0) & (lane % 16 < s)
+        pick = t * TOPK + fx.max(k, 0)
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
     for st in range_constexpr(W2_STEPS):
         bw = fx.Vector(
@@ -1404,6 +1447,11 @@ def _down_slot(c, tiles, codes, sl, nu):
                 result_type=fx.Vector.make_type(4, fx.Int32),
             )
         )
+        if const_expr(packed):
+            acc = mfma_scaled(
+                tiles[st], bw, acc, codes[st // 2], sb, FP4, FP4, (st % 2) * 2, st
+            )
+            continue
         scode = fx.ptr_load(c["intsc"] + (pick * UG_GROUPS + st * 4 + kb))
         bw = fx.Vector.from_elements(
             [picked.select(bw[d], fx.Int32(0)) for d in range(4)], fx.Int32
@@ -1411,14 +1459,20 @@ def _down_slot(c, tiles, codes, sl, nu):
         sb = picked.select(scode, fx.Int32(UNIT_SCALE))
         acc = mfma_scaled(tiles[st], bw, acc, codes[st], sb, FP4, FP4, 0, 0)
     # lane: rows 4 (lane / 16) + i of token lane % 16
-    if live & picked:
+    if picked:
         wt = fx.ptr_load(rt["route"] + (t * 2 * TOPK + TOPK + k)).bitcast(fx.Float32)
-        for i in range_constexpr(4):
-            row = 4 * (lane // 16) + i
-            fx.ptr_store(
-                bf16_round(acc[i] * wt),
-                c["contrib"] + ((t * TOPK + k) * ROWS + row),
+        if const_expr(packed):
+            values = fx.Vector.from_elements(
+                [bf16_round(acc[i] * wt) for i in range(4)], fx.Float32
             )
+            fx.ptr_store(values, c["contrib"] + (pick * ROWS + kb * 4))
+        else:
+            for i in range_constexpr(4):
+                row = 4 * (lane // 16) + i
+                fx.ptr_store(
+                    bf16_round(acc[i] * wt),
+                    c["contrib"] + ((t * TOPK + k) * ROWS + row),
+                )
 
 
 DOWN_SLOT_OPS = W2_STEPS + 2  # a slot's operands: its tiles, its two scale words
@@ -1429,8 +1483,16 @@ def _down_slot_issue(c, rgd, nu, sl):
     """Slot ``sl``'s w2 tiles and its two scale words (``w2_scales``'s under
     ``down_sc``, not yet unpacked) for this wave: five loads."""
     lane = c["lane"]
-    e = uniform(fx.ptr_load(c["rt"]["expert"] + fx.min(sl, nu - 1)))
-    row = e * LAT + rgd * ROWS + lane % 16
+    if c.get("pack_down", False):
+        # Both callers predicate the slot before issuing any loads. The
+        # shuffled 16-column scale row occupies two 64-dword wave tiles.
+        e = uniform(fx.ptr_load(c["rt"]["expert"] + sl))
+        base = e * (LAT * 4) + (rgd >> 1) * 128 + lane
+        indices = [base, base + 64]
+    else:
+        e = uniform(fx.ptr_load(c["rt"]["expert"] + fx.min(sl, nu - 1)))
+        row = e * LAT + rgd * ROWS + lane % 16
+        indices = [scale_index(row, st * 4 + lane // 16, 16) // 4 for st in (0, 2)]
     return [
         fp4_tile_load(rsrc(c["args"]["w2"]), e * (LAT * RI // 8), rgd, RI, st, lane * 4)
         for st in range(W2_STEPS)
@@ -1438,12 +1500,12 @@ def _down_slot_issue(c, rgd, nu, sl):
         fx.Int32(
             bo.buffer_load(
                 rsrc(c["args"]["w2s"]),
-                scale_index(row, st * 4 + lane // 16, 16) // 4,
+                ix,
                 vec_width=1,
                 dtype=T.i32,
             )
         )
-        for st in (0, 2)
+        for ix in indices
     ]
 
 
@@ -1479,27 +1541,36 @@ def _down_chain(c, rgd, nu, ops, i, stop):
     before the fold, so each path is a straight line whose products wait for
     their own operands and for nothing issued after them."""
     n = DOWN_SLOT_OPS
+    packed = c.get("pack_down", False)
     lane = c["lane"]
     if const_expr(i < stop):
         sl = c["wave"] + WAVES * i
         if uniform(sl) < nu:
             g = i % DOWN_WIN
             o = ops[g * n : (g + 1) * n]
-            # a code's byte of its word, as ``w2_scale``'s: (step % 2) 2 + rgd % 2
-            codes = [
-                (
-                    o[W2_STEPS + st // 2]
-                    >> (
-                        (
-                            scale_index(rgd * ROWS + lane % 16, st * 4 + lane // 16, 16)
-                            % 4
+            if const_expr(packed):
+                # The two original AITER words contain adjacent row groups.
+                # Select this group's parity once, then MFMA bytes 0, 2, 0.
+                shift = (rgd & 1) * 8
+                codes = [o[W2_STEPS + j] >> shift for j in range(2)]
+            else:
+                # a code's byte of its word, as ``w2_scale``'s: (step % 2) 2 + rgd % 2
+                codes = [
+                    (
+                        o[W2_STEPS + st // 2]
+                        >> (
+                            (
+                                scale_index(
+                                    rgd * ROWS + lane % 16, st * 4 + lane // 16, 16
+                                )
+                                % 4
+                            )
+                            * 8
                         )
-                        * 8
                     )
-                )
-                & 0xFF
-                for st in range(W2_STEPS)
-            ]
+                    & 0xFF
+                    for st in range(W2_STEPS)
+                ]
             _down_slot(c, o[:W2_STEPS], codes, sl, nu)
             if const_expr(stop == DOWN_SLOTS and i + DOWN_WIN < DOWN_SLOTS):
                 if uniform(sl + WAVES * DOWN_WIN) < nu:

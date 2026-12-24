@@ -1683,6 +1683,7 @@ def build(key: RunBuild):
                 "ug_ptr": key.ugp,
             }
             c["ug_wave"] = bool(key.opt & k2.OPT_UG_WAVE) and s <= 8
+            c["pack_down"] = k2.pack_down_enabled(s, key.opt)
             c["route_bound"] = bool(key.opt & k2.OPT_ROUTE_BOUND) and s <= 8
             c["tag_x"] = bool(key.opt & k2.OPT_TAG_X)
             c["batch"] = bool(key.opt & k2.OPT_BATCH)
