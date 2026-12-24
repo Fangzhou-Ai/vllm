@@ -569,6 +569,51 @@ def test_dsa_stage_matches_standalone(splits, fold, bs, nblk, bsr):
     assert torch.equal(got[0][0], got[1][0]) and torch.equal(got[0][1], got[1][1])
 
 
+@needs_gfx950
+@torch.inference_mode()
+def test_dsa_pull_tile_matches_folded_rows():
+    """Exercise the same Q, KV and tagged layout on one GPU, including padding."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_attn
+
+    g = torch.Generator().manual_seed(827)
+    lens = [0, 1, 31, 32, 65, 129, 2047, TOPK]
+    rec, bt, topk, iptr = _paged(4, 1190, lens, g, invalid=0.1, bs=1152)
+    q = _q(g)
+    banks = torch.zeros((S, 2, TOPK), dtype=torch.int32, device=q.device)
+    metadata = torch.empty(2 * S + 1, dtype=torch.int32, device=q.device)
+    offsets = torch.arange(S, device=q.device, dtype=torch.int64) * (2 * TOPK * 4)
+    metadata[:-1].view(torch.int64).copy_(banks.data_ptr() + offsets)
+
+    def run(pull):
+        key = dsa_attn.DsaAttnBuild(standalone=False, fold=True, ibatch=7, pull=pull)
+        so, sl = dsa_attn.partial_shapes(key)
+        po = torch.full(so, float("nan"), dtype=bf, device=q.device)
+        pl = torch.full(sl, float("nan"), dtype=torch.float32, device=q.device)
+        dsa_attn.dsa_attn_launch(
+            key,
+            part_o=po,
+            part_lse=pl,
+            q=q,
+            kv=rec,
+            iptr=iptr,
+            scale=_scale(),
+            topk=topk,
+            pull_metadata=metadata if pull else None,
+            bt=bt,
+            bs=1152,
+            bsr=1190,
+        )
+        return po.view(torch.uint8), pl.view(torch.uint8)
+
+    for tag in (2046, 1, 2):
+        q.neg_()
+        topk[:S, 0] = tag
+        banks[:, tag & 1].copy_((topk[:S].long() & 0x1FFFFF) | (tag << 21))
+        metadata[-1] = tag
+        want, got = run(False), run(True)
+        assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
+
+
 # ---------------------------------------------------------------- U6, U8, U9
 
 

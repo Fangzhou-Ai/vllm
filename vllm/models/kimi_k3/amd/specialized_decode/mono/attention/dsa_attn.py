@@ -30,9 +30,10 @@ shorter than 2048) leaves o 0 and LSE -inf.
 
 ``standalone`` builds are their own launch (M2); otherwise ``cta`` is a K2
 stage (``layer``'s ``dsa`` 2): item v on CTA ``geometry``'s cta0 + v of K2's
-512 threads, waves 0 .. 3 the body, waves 4 .. 7 its barriers only
-(``_shadow``), the partials stored device-scope for K2's combine on other
-CTAs. ``fold`` reads the indexer's logical top-k row and the request's block
+512 threads. Waves 0 .. 3 compute attention. Waves 4 .. 7 either stage the
+tagged KV tile or run ``_shadow``. Partial outputs use device scope for K2's
+combine across CTAs.
+``fold`` reads the indexer's logical top-k row and the request's block
 table instead of the converter's rows: slot ``bt[tok // bs] * bsr + tok % bs``
 (``triton_convert_req_index_to_global_index``'s, its invalid entries 0), the
 block size ``bs`` a launch's (the engine sets it after the builds), any size:
@@ -93,14 +94,12 @@ from vllm.models.kimi_k3.amd.ops.flydsl_sparse_mla_gfx950 import (
     _xmax,
     _xsum,
 )
+from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import pull
 from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.dsa_fold import (
     BS_BITS,
     BS_POS,
     LG_POS,
     fold_word,
-)
-from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.pull import (
-    read as pull_indices,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import CM_DEV, traced
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
@@ -212,6 +211,8 @@ def partial_shapes(key: DsaAttnBuild):
 
 def lds_bytes(key: DsaAttnBuild) -> int:
     """KS | MX | SINK | V (4 column blocks x 128 tokens x 128 B) | P."""
+    if key.pull:
+        return pull.LDS_BYTES
     return _P_OFF + 4 * 16 * key.heads * 16
 
 
@@ -282,12 +283,14 @@ def _slice(c, key: DsaAttnBuild, v, early=None):
 def cta(c, key: DsaAttnBuild, v):
     """Item v (row ``v // P``, slice ``v % P``): the stock kernel's body over
     the slice on waves 0 .. 3, its partial o / LSE stored. A K2 stage's waves
-    4 .. 7 take the body's barriers (``_shadow``); the caller publishes."""
+    4 .. 7 stage tagged KV or run ``_shadow``. The caller publishes."""
     if const_expr(key.standalone):
         _body(c, key, v)
     else:
         if _readfirstlane(fx.Int32(c["tid"]) // 64) < 4:
             _body(c, key, v)
+        elif const_expr(key.pull):
+            pull.stage_kv(c, v, sum(BARRIERS.values()))
         else:
             _shadow(c, key, v)
 
@@ -334,7 +337,12 @@ def _body(c, key: DsaAttnBuild, v):
     c_log2 = fx.Int32(a["c_log2"]).bitcast(fx.Float32)
     stride_q, stride_qh = a["stride_q"], a["stride_qh"]
     pre = {}
-    if const_expr(key.ibatch & 4):
+    if const_expr(key.pull):
+        # Exactly one tile, including a masked tile for an empty slice.
+        # The producer waves read iptr and mask out-of-row positions.
+        qi, gi, sj = fx.Int32(v) // 16, fx.Int32(0), fx.Int32(v) % 16
+        nt = fx.Int32(1)
+    elif const_expr(key.ibatch & 4):
         # (ibatch 4) behind the iptr loads, before their first use: the q
         # row and the first group's top-k entries (none depends on a load)
         def early(qi, gi, src, r_beg):
@@ -348,15 +356,12 @@ def _body(c, key: DsaAttnBuild, v):
             ]
             ps = [w * 32 + t + 16 * s for s in range(2)]
             ps += [lane + 64 * hh for hh in range(2)]
-            if const_expr(key.pull):
-                pre["ix"] = pull_indices(a["topk"], qi, r_beg, w, lane, t)
-            else:
-                pre["ix"] = [fx.Int32(src[r_beg + p]) for p in ps]
+            pre["ix"] = [fx.Int32(src[r_beg + p]) for p in ps]
 
         qi, gi, sj, src, r_beg, r_len, nt = _slice(c, key, v, early)
     else:
         qi, gi, sj, src, r_beg, r_len, nt = _slice(c, key, v)
-    if const_expr(key.fold):
+    if const_expr(key.fold and not key.pull):
         # the request's block table row: idx_bytes / 4 blocks, or with qlen
         # row qi / qlen of bt_st blocks each
         bt_t = _BoundedI32(a["bt"], a["idx_bytes"])
@@ -379,7 +384,9 @@ def _body(c, key: DsaAttnBuild, v):
     # the item's heads: group gi's, gi H .. of the token's G H
     hq = h_safe if const_expr(G == 1) else gi * H + h_safe
     q_row = (qi * stride_q + hq * stride_qh) // 2  # i32 units (bf16 pairs)
-    if const_expr(key.ibatch & 4):
+    if const_expr(key.pull):
+        pull.stage_q(c, w, lane, q_row, h_ok)
+    elif const_expr(key.ibatch & 4):
         qr = pre["qr"]  # quantized behind the first tile's DMA
     else:
         q8, qs, q8l, qsl = _q_prologue(q_t, q_row, g, h_ok)
@@ -520,7 +527,13 @@ def _body(c, key: DsaAttnBuild, v):
 
     # Prologue: tile 0 latent via DMA, tile 0 side data, indices of tile 1.
     t1 = (nt > 1).select(fx.Int32(_TILE), fx.Int32(0))
-    if const_expr(ib & 4):
+    if const_expr(key.pull):
+        # Move the one tile barrier ahead of the shared Q and side reads.
+        _bar(bars, "tile")
+        q8, qs, q8l, qsl, qr = pull.read_q(base, lane)
+        side0, ixq0 = pull.read_side(base, w, t, g)
+        ixd0 = [fx.Int32(0), fx.Int32(0)]  # no refill on this path
+    elif const_expr(ib & 4):
         ix0 = ld_idxs(q_pos(fx.Int32(0)) + d_pos(fx.Int32(0)), pre["ix"])
         ixq0, ixd0 = ix0[:2], ix0[2:]
     elif const_expr(ib & 1):
@@ -529,10 +542,11 @@ def _body(c, key: DsaAttnBuild, v):
     else:
         ixq0 = ld_q_idx(fx.Int32(0))
         ixd0 = ld_d_idx(fx.Int32(0))
-    dma(ixd0)
-    side0 = ld_side(ixq0)
-    if const_expr(ib & 4):
-        q8, qs, q8l, qsl = _q_prologue_quant(pre["q"], g, h_ok)
+    if const_expr(not key.pull):
+        dma(ixd0)
+        side0 = ld_side(ixq0)
+        if const_expr(ib & 4):
+            q8, qs, q8l, qsl = _q_prologue_quant(pre["q"], g, h_ok)
     if const_expr(not look):
         ixq1, ixd1 = ixq0, ixd0
     elif const_expr(ib & 1):
@@ -561,8 +575,9 @@ def _body(c, key: DsaAttnBuild, v):
         not_last = fx.Int32(tile) < nt - 1
 
         # This tile's latent has landed (own DMA) and is visible (barrier).
-        rocdl.s_waitcnt(vmcnt=0)
-        _bar(bars, "tile")
+        if const_expr(not key.pull):
+            rocdl.s_waitcnt(vmcnt=0)
+            _bar(bars, "tile")
         t2 = nxt(tb, 2)
         if const_expr(look):
             ixq_nn = ld_q_idx(t2)
@@ -668,8 +683,9 @@ def _body(c, key: DsaAttnBuild, v):
         va1 = pv_reads(4)
         # Column block w is read only by this wave's PV: refill it for the
         # next tile.
-        rocdl.s_waitcnt(lgkmcnt=0)
-        _guarded(not_last, lambda _ixd=ixd_n: dma(_ixd))
+        if const_expr(not key.pull):
+            rocdl.s_waitcnt(lgkmcnt=0)
+            _guarded(not_last, lambda _ixd=ixd_n: dma(_ixd))
         _pv_mfma(4, va1, pp, o)
         if const_expr(look):
             side_n = ld_side(ixq_n)
@@ -702,6 +718,13 @@ def _body(c, key: DsaAttnBuild, v):
         ov = Vec(fin[2 + dc])
         of = Vec.from_elements([fx.Float32(ov[jj]) * inv_l for jj in range(4)],
                                fx.Float32)  # fmt: skip
+        if const_expr(key.pull):
+            # A completely masked tile must return +0 even if an unused
+            # cache row contained non-finite data.
+            of = Vec.from_elements(
+                [has_l.select(fx.Float32(of[j]), fx.Float32(0.0)) for j in range(4)],
+                fx.Float32,
+            )
         if const_expr(key.part_fp32):
             val = of.bitcast(fx.Int32)
 
