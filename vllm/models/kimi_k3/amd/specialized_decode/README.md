@@ -265,6 +265,13 @@ launches remain active if any rank has an incompatible input layout,
 cannot pack all rows with 12-bit differences or fails kernel setup.
 The embedding and epoch advance, prefill and following KDA run are unchanged.
 
+With `K31_FIRST_EXIT=1` and `K31_DENSE_PAIR=1`, add `K31_DENSE_JOIN=1`
+to run layer zero, KDA 1–2 and the scored DSA 3 projection in one launch.
+All TP ranks must compile the additional kernel and the model must have
+no intermediate auxiliary state capture. Eager execution and captures
+without a scored DSA exit keep the original launches. Check for
+`K31_DENSE_JOIN enabled through DSA 3 projection` at startup.
+
 With `K31_INDEX_TP8=1`, also set `K31_INDEX_DIRECT=1` to gather straight
 into the top-k buffer. This requires the AITER sampled top-k path and
 its registered or staged IPC all-gather. The ordinary gather followed by

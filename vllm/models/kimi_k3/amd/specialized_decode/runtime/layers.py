@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     )
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.bf16_pack import PackedInput
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.decode import Step
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.runs import KdaRun
 
 
 def k2_opt() -> int:
@@ -353,6 +354,8 @@ class WholeLayer(_Layer):
 
     paired_dense: tuple["DensePairBuild", torch.Tensor, "PackedInput"] | None = None
 
+    dense_head: "KdaRun | None" = None
+
     def prepare_dense_pair(self, cpu_group) -> None:
         """Agree before capture. Every rank can still run the two launches."""
         from vllm.models.kimi_k3.amd.specialized_decode.mono import dense_pair
@@ -476,15 +479,15 @@ class WholeLayer(_Layer):
             if prefix_sum.is_contiguous() and dense_pair.option(key, tail) == pair:
                 prefix = torch.empty_like(prefix_sum)
                 out = torch.empty_like(prefix)
-                dense_pair.launch(
-                    pair,
-                    runner,
-                    arena,
-                    prefix_sum,
-                    block_residual,
-                    weights,
-                    prefix,
-                    out,
+                params = dict(
+                    key=pair,
+                    runner=runner,
+                    arena=arena,
+                    prefix=prefix_sum,
+                    blocks=block_residual,
+                    weights=weights,
+                    tail_prefix=prefix,
+                    tail_out=out,
                     in_nw=layer.input_layernorm.weight,
                     w_in=packed.for_weight(self.input_weight()),
                     w_fb=attn.f_b_proj.weight,
@@ -497,6 +500,11 @@ class WholeLayer(_Layer):
                     st_idx=m.spec_state_indices_tensor,
                     num_acc=m.num_accepted_tokens,
                 )
+                if self.dense_head is not None and self.dense_head.takes_dense(step):
+                    from .runs import DenseEntry
+
+                    return prefix, block_residual, DenseEntry(self.dense_head, params)
+                dense_pair.launch(**params)
                 return prefix, block_residual, out
         core = None
         if (

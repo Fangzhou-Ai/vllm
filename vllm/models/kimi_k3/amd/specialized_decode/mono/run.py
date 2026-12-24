@@ -54,6 +54,7 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T, as_ir_value
 
+from vllm.models.kimi_k3.amd.specialized_decode.mono import dense
 from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
 from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import back as k2a
 from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre, kda
@@ -513,6 +514,8 @@ class RunBuild:
     # With reordered eight-row KDA, fetch the output gate with Q/K/V and
     # share the eight tagged norm sums within each 16-lane row.
     gate_norm: int = 0
+    # Prefix the packed 1–2 run and DSA 3 projection with dense layer zero.
+    dense_first: bool = False
 
     def __post_init__(self):
         if self.pack_column != -1 and not (
@@ -1369,7 +1372,14 @@ def native_input(c, gi):
     # Every consumer wave reads columns from all eight rows. Other K1
     # launches publish one flag per 128-column slice.
     token_x = c.get("token_x", False)
-    if const_expr(token_x):
+    row = c.get("dense_row")
+    if const_expr(row is not None):
+        # Row zero publishes the eight token flags. The later layers
+        # publish 56 slices, with one redundant first flag on lane 7.
+        if lane < 8:
+            i = (row == 0).select(lane, wave + WAVES * (lane % kda.PER_WAVE))
+            c["poll"]([(c["xrdy"], i * xp, 1)])
+    elif const_expr(token_x):
         if lane < 8:
             c["poll"]([(c["xrdy"], lane * xp, 1)])
     else:
@@ -1403,6 +1413,89 @@ def native_input(c, gi):
 
 
 @traced
+def dense_mix(c, bid):
+    # Layer zero has one source, the immutable embedding in descriptor
+    # field delta. Write the real bank for later launches. All reads of
+    # block zero in this launch use that same immutable embedding.
+    a = c["args"]
+    t = {
+        "S": 8,
+        "NB": 0,
+        "NS": 1,
+        "write_idx": 0,
+        "delta": False,
+        "native_x": True,
+        "tk_own": True,
+        "ar_tok": 3,
+        "tid": c["tid"],
+        "lane": c["lane"],
+        "red": c["red"],
+        "xpad": c["xpad"],
+        "xrdy": c["xrdy"],
+        "xbuf": c["xbuf"],
+        "put": c["put"],
+        "out_eps": c["out_eps"],
+        "args": {
+            "prefix": a["delta"],
+            "blocks": a["blocks"],
+            "blk_sm": a["blk_sm"],
+            "blk_sr": a["blk_sr"],
+            "in_nw": a["in_nw"],
+        },
+    }
+    kda.stage_tmix(t, bid, kda.tmix_loads(t, bid), None)
+
+
+@traced
+def dense_k2(c, key, env, scratch):
+    # KDA1 and 2 use the same 128-column seam owners as this prefix restart.
+    # Leave the FINAL sentinels live for KDA1's normal reduce_keep.
+    bid, tid = c["bid"], c["tid"]
+    gpu.barrier()
+    a = c["args"]
+    z = dict(c)
+    a.pinned["blocks"] = a["delta"]
+    a.pinned["blk_sm"] = fx.Int32(HIDDEN)
+    a.pinned["blk_sr"] = fx.Int32(HIDDEN)
+    z["reset"], z["tag_x"] = True, False
+    z["red2"] = env["k1_vals"]
+    z["h"] = sreg(scratch, k2.tag_layout()["xt"][0], "h")
+    stage_oproj_run(z, bid, False, z["rtl"])
+    if bid < NA:
+        sld = k2a.slice_loads(z, bid)
+        k2a.stage_reduce(z, bid)
+        k2a.stage_slice_pre(z, bid, sld)
+        kda.stage_gates(z, bid)
+        kda.stage_mix(z, bid)
+        k2a.rearm_ar(z, bid)
+    z["w_gu"] = a["w_sgu"]
+    gates = dense.loads(z, z["w_gu"], bid, HIDDEN)
+    kda.wait_x(z)
+    gemv.rows_to_lds_first(
+        tid, z["xbuf"], HIDDEN, 8, z["xl"], HIDDEN + gemv.LDS_PAD, CM_DEV
+    )
+    dense.gate_up(z, bid, gates)
+    if bid >= 248:
+        dense.gate_up(z, bid + 8, dense.loads(z, z["w_gu"], bid + 8, HIDDEN))
+
+    # gate_up releases red2 at byte zero of MainLds. Stage down there,
+    # leaving the range after RouteLds + DMA_BASE to the next projection.
+    dma_prime(z, key, z["next_w_in"](), z["xl"] + DMA_BASE // 4)
+    z["xl"] = env["k1_xl"]
+    wd = a["w_sd"]
+    d0 = dense.loads(z, wd, bid, dense.D)
+    kda.poll_rows_to_lds(
+        z, z["h"], dense.D, 8, z["xl"], dense.D + gemv.LDS_PAD, dense.D, 0, 0
+    )
+    if bid < 192:
+        d1 = dense.loads(z, wd, bid + BLOCKS, dense.D)
+        dense.down(z, bid, d0)
+        dense.down(z, bid + BLOCKS, d1)
+    else:
+        dense.down(z, bid, d0)
+
+
+@traced
 def k1_body(c, c2, cp, key, li):
     """K1 of the layer (``kda.build``'s kernel body, its stages) behind the
     hand-off in. ``c``: K1's context, ``c2``: the core hand-off's (this layer's K2
@@ -1413,7 +1506,11 @@ def k1_body(c, c2, cp, key, li):
     hand = c["delta_lds"]
     if const_expr(key.pre >= 2):
         c["args"].pin(PIN_K1)
-    if bid < NA:
+    if const_expr(key.dense_first):  # noqa: SIM102 - compile-time guard
+        if (li == 0) & (bid < 8):
+            dense_mix(c, bid)
+    regular = ((bid < NA) & (li > 0)) if key.dense_first else (bid < NA)
+    if regular:
         # INVARIANT (the AttnRes worker's jobs megaar_rk1 / rk3 / rk4,
         # megakernel/attnres.md 12.5 - 12.7): inside one launch a prefix word is
         # stored and then loaded again by the SAME THREAD of the SAME CTA, in
@@ -2283,6 +2380,14 @@ def build(key: RunBuild):
         size = WAVES * 2 * 4 * 64 * 16
         assert size <= lds_bytes(K1GemvLds)
         assert size <= lds_bytes(RouteLds) + DMA_BASE
+    if key.dense_first:
+        assert can_start_exit(key) and key.exit_pre > 0 and key.pack_column == -1
+        assert key.stream_states and key.gate_norm and key.pre == 1 and key.xpad == 15
+        assert lds_bytes(K1AttnLds) >= THREADS * 16
+        assert lds_bytes(RouteLds) >= THREADS * 16
+        assert 2 * s * (dense.D + gemv.LDS_PAD) <= lds_bytes(RouteLds) + DMA_BASE
+        assert k2.tag_layout()["xt"][1] >= dense.D * s * 4
+        assert dense.K == HIDDEN and dense.D == 4224
     if key.gate_norm:
         assert s == L == 8 and key.reorder and THREADS == 512
         assert VCH == 16 and NVCH == WAVES == 8
@@ -2317,6 +2422,7 @@ def build(key: RunBuild):
         + (f"_wt{waits_of(key)}" if waits_of(key) else "")
         + ("_rw1" if key.route_wave else "")
         + ("_gn1" if key.gate_norm else "")
+        + ("_dense0compact" if key.dense_first else "")
         + ("_ns" if key.stream_states else "")
         + ("_tile" if key.tiled else "_ln" if key.lines else "")
         + ("_t" if key.timeline else "")
@@ -2415,6 +2521,7 @@ def build(key: RunBuild):
             "pre": key.pre,
             "nwp": key.nwp,
             "native_x": bool(key.dma_in),
+            "dense_row": slot if key.dense_first else None,
             "reorder": key.reorder,
             "group_heads": key.group_heads,
             "packed_input": key.packed_input,
@@ -2606,6 +2713,10 @@ def build(key: RunBuild):
         if const_expr(key.join):  # noqa: SIM102 - compile-time guard
             if li > 0:
                 k1_body(c1, ch, cp, key, li)
+        elif const_expr(key.dense_first):
+            # Only the 0,1,2 prefix is admitted. Keep addresses of the first
+            # row opaque to the optimizer to avoid loop-invariant spilling.
+            k1_body(c1, ch, cp, key, slot)
         elif const_expr(key.ent):
             if ent32(env, r0 + _AT["skip_k1"] // 8) == 0:
                 k1_body(c1, ch, cp, key, li)
@@ -2616,7 +2727,17 @@ def build(key: RunBuild):
             k1_body(c1, ch, cp, key, li + pending.select(fx.Int32(1), fx.Int32(0)))
         else:
             k1_body(c1, ch, cp, key, li)
-        k2_body(k2_ctx(mb2, 128 + slot, RowArgs(env, r0, _K2_NAMES), tl0 + TL_K2), key)
+
+        def body():
+            return k2_ctx(mb2, 128 + slot, RowArgs(env, r0, _K2_NAMES), tl0 + TL_K2)
+
+        if const_expr(key.dense_first):
+            if slot == 0:
+                dense_k2(body(), key, env, scratch)
+            else:
+                k2_body(body(), key)
+        else:
+            k2_body(body(), key)
 
     @traced
     def last_reduce(env, n):
@@ -2960,7 +3081,7 @@ def run_launch(
     assert 1 <= nlayers <= MAX_LAYERS
     assert not key.join or nlayers in (3, 4)
     assert not key.exit_pre or nlayers < MAX_LAYERS
-    assert not key.exit_pre or key.join or nlayers == 2
+    assert not key.exit_pre or key.join or nlayers == 2 + key.dense_first
     assert k2.SENT_READY and k2.TAG_READY, "the runner's peer / tag regions"
     assert k1s.numel() * k1s.element_size() >= k1s_bytes(key)
     f = build(key)

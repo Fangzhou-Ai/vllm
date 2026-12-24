@@ -67,6 +67,7 @@ _NOT_OVERRIDABLE = frozenset(
         "join",
         "snapshot",
         "exit_pre",
+        "dense_first",
         "share_off",
         "inline_top",
         "packed_input",
@@ -280,6 +281,87 @@ class PendingFinal(NamedTuple):
             raise RuntimeError("Kimi FINAL consumer changed after the producer ran")
 
 
+class DenseEntry(NamedTuple):
+    """Keep the embedding and the original pair launch alive through DSA 3."""
+
+    consumer: "KdaRun"
+    params: dict
+
+    def materialize(self):
+        from vllm.models.kimi_k3.amd.specialized_decode.mono import dense_pair
+
+        dense_pair.launch(**self.params)
+        return self.params["tail_out"]
+
+    def prepend(self, rows, exit_row):
+        from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+        from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre
+
+        p = self.params
+        w = p["weights"]
+        # Preserve the ordinary first-exit rows for the no-score fallback.
+        zero = _Ptr(0)
+        first = run.row_words(
+            slot=0,
+            prefix=p["tail_prefix"],
+            delta=p["prefix"],
+            blocks=p["blocks"],
+            ares_nw=zero,
+            ares_qk=zero,
+            in_nw=p["in_nw"],
+            w_in=p["w_in"],
+            w_fb=p["w_fb"],
+            conv_w=p["conv_w"],
+            conv_state=p["conv_state"],
+            a_log=p["a_log"],
+            dt_bias=p["dt_bias"],
+            on_w=p["on_w"],
+            rstate=p["rstate"],
+            st_idx=p["st_idx"],
+            num_acc=p["num_acc"],
+            w_o=w["w_o"],
+            m_ares_nw=w["ares_nw"],
+            m_ares_qk=w["ares_qk"],
+            m_in_nw=w["in_nw"],
+            w_sgu=w["w_gu"],
+            w_sd=w["w_down"],
+            w_gate=zero,
+            bias=zero,
+            w_ld=zero,
+            w13=zero,
+            w13s=zero,
+            w2=zero,
+            w2s=zero,
+            ln_w=zero,
+            w_up=zero,
+            core=None,
+            out=None,
+        )
+        at = run.ROW_FIELDS.index
+        if (
+            [row[at("slot")] for row in rows] != [1, 2]
+            or rows[0][at("delta")] != p["tail_out"].data_ptr()
+            or any(
+                row[at(name)] != first[at(name)]
+                for row in rows
+                for name in ("prefix", "blocks", "blk_sm", "blk_sr")
+            )
+        ):
+            raise RuntimeError("Kimi dense join changed during capture")
+
+        # Block zero is the sole block in all three readers. Use its immutable
+        # source to avoid racing the plain bank stores of K1's eight token CTAs.
+        def reader(row, fields):
+            out = row.copy()
+            out[fields.index("blocks")] = p["prefix"].data_ptr()
+            out[fields.index("blk_sm")] = out[fields.index("blk_sr")] = 7168
+            return out
+
+        kda = [reader(row, run.ROW_FIELDS) for row in rows]
+        kda[0][at("delta")] = 0
+        return [first, *kda, reader(exit_row, dsa_pre.EXIT_FIELDS)]
+
+
 class PendingExit(NamedTuple):
     """Delay a captured KDA run until the following DSA allocates its outputs.
 
@@ -293,7 +375,7 @@ class PendingExit(NamedTuple):
     key: Any
     rows: list[list[int]]
     out: torch.Tensor
-    incoming: PendingFinal | torch.Tensor
+    incoming: PendingFinal | DenseEntry | torch.Tensor
 
     def issue(self, key, rows):
         from vllm.models.kimi_k3.amd.specialized_decode.mono import run
@@ -305,13 +387,16 @@ class PendingExit(NamedTuple):
         run.run_launch(
             key,
             table=table,
-            nlayers=len(self.rows),
+            nlayers=len(self.rows) + int(key.dense_first),
             k1s=owner.k1s,
             **runner.launch_args(),
             **runner.peer_args(),
         )
 
     def materialize(self):
+        if isinstance(self.incoming, DenseEntry):
+            # The unmodified first KDA row reads the pair output.
+            self.incoming.materialize()
         self.issue(self.key, self.rows)
         return self.out
 
@@ -345,7 +430,13 @@ class PendingExit(NamedTuple):
         ):
             raise RuntimeError("Kimi DSA projection changed during capture")
         row = fields + [0] * (run.ROW_WORDS - len(fields))
-        self.issue(key, [*self.rows, row])
+        if isinstance(self.incoming, DenseEntry):
+            joined = self.head.dense_exit
+            if joined != replace(key, dense_first=True):
+                raise RuntimeError("Kimi dense exit changed during capture")
+            self.issue(joined, self.incoming.prepend(self.rows, row))
+        else:
+            self.issue(key, [*self.rows, row])
 
 
 class KdaRun:
@@ -363,6 +454,7 @@ class KdaRun:
         self.packed_inputs: list[PackedInput] | None = None
         self.join_key = None
         self.exit_key = None
+        self.dense_exit = None
         self.exit_layer = None
         self.exit_scratch = None
         self.table = owner.tables.take()
@@ -374,6 +466,15 @@ class KdaRun:
 
     def caches(self):
         return self.layers[0].caches()
+
+    def takes_dense(self, step) -> bool:
+        return (
+            self.dense_exit is not None
+            and torch.cuda.is_current_stream_capturing()
+            and step.kernels.get(1) is self
+            and getattr(step.kernels.get(2), "head", None) is self
+            and step.kernels.get(3) is self.exit_layer
+        )
 
     def step_reason(self, prefix_sum, prefix_delta) -> str | None:
         """Why this step's run keeps the separate launches (None: it runs)."""
@@ -461,6 +562,11 @@ class KdaRun:
     def launch(self, step: "Step", positions, prefix_sum, block_residual, prefix_delta):
         owner, runner = self.owner, self.runner
         why = self.step_reason(prefix_sum, prefix_delta)
+        if isinstance(prefix_delta, DenseEntry):
+            if prefix_delta.consumer is not self:
+                raise RuntimeError("Kimi dense join changed consumer")
+            if why or owner.stub or not self.takes_dense(step):
+                prefix_delta = prefix_delta.materialize()
         pending = isinstance(prefix_delta, PendingFinal)
         if pending:
             prefix_delta.validate(self)
@@ -489,9 +595,10 @@ class KdaRun:
         if self.first:
             runner.step_begin()
         out = torch.empty_like(prefix_sum)
-        rows = self.rows(
-            step, prefix_sum, block_residual, None if pending else prefix_delta, out
-        )
+        incoming = None if pending else prefix_delta
+        if isinstance(incoming, DenseEntry):
+            incoming = incoming.params["tail_out"]
+        rows = self.rows(step, prefix_sum, block_residual, incoming, out)
         key = self.key
         if pending and prefix_delta.entry is not None:
             entry = prefix_delta.entry
@@ -518,7 +625,7 @@ class KdaRun:
         elif (
             self.exit_key is not None
             and not self.exit_key.join
-            and isinstance(prefix_delta, torch.Tensor)
+            and isinstance(prefix_delta, (torch.Tensor, DenseEntry))
             and torch.cuda.is_current_stream_capturing()
             and step.kernels.get(3) is self.exit_layer
             and getattr(step.kernels.get(2), "head", None) is self
@@ -935,6 +1042,47 @@ def _first_exit_ready(runner, by, aux, run):
     )
 
 
+def _dense_join(first, head, aux, cpu):
+    """After ordinary first-exit admission, try adding the dense pair."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_agree
+
+    candidate = None
+    if (
+        os.getenv("K31_DENSE_JOIN") == "1"
+        and first.paired_dense is not None
+        and 1 not in aux
+    ):
+        pair = first.paired_dense[0]
+        key = head.exit_key
+        if (
+            key.pack_column == -1
+            and key.gate_norm
+            and key.stream_states
+            and key.xpad == 15
+            and key.pre == 1
+            and pair.out_eps == key.out_eps
+            and pair.onorm_eps == key.onorm_eps
+            and pair.mlp_eps == key.m_eps
+            and pair.mlp_out_eps == key.m_out_eps
+            and key.lower_bound == -5.0
+        ):
+            candidate = replace(key, dense_first=True)
+    if not tp_agree(candidate is not None, cpu):
+        return
+    assert candidate is not None
+    try:
+        compile_run(run, candidate)
+        ready = True
+    except Exception as exc:
+        logger.warning("K31_DENSE_JOIN compilation failed (%s)", exc)
+        ready = False
+    if tp_agree(ready, cpu):
+        first.dense_head = head
+        head.dense_exit = candidate
+        logger.info("K31_DENSE_JOIN enabled through DSA 3 projection")
+
+
 def configure_exits(runner, by, cpu, aux):
     """Append one scored DSA projection to each compatible group."""
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
@@ -1019,6 +1167,8 @@ def configure_exits(runner, by, cpu, aux):
                 head.exit_key = option
                 head.exit_layer = dsa
                 head.exit_scratch = scratch
+                if first:
+                    _dense_join(by[0], head, aux, cpu)
                 linked.append(j)
                 if option.share_off:
                     shared.append(j)

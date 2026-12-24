@@ -910,3 +910,71 @@ def test_first_exit_dense_delta(monkeypatch, capturing):
     del by[3]
     assert isinstance(head.launch(step, None, prefix, blocks, delta)[2], torch.Tensor)
     assert len(owner.tables.pending) == 2
+
+
+def test_dense_join_rows_and_materialization(monkeypatch):
+    """Redirect all block readers, retain the real bank writer and fallback."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import dense_pair, run
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre
+
+    assert "dense_first" in runs_mod._NOT_OVERRIDABLE
+    x = torch.empty(8, 7168, dtype=torch.bfloat16)
+    prefix, delta = torch.empty_like(x), torch.empty_like(x)
+    blocks = torch.empty(8, 8, 7168, dtype=x.dtype)
+    weights = dict.fromkeys(("w_o", "ares_nw", "ares_qk", "in_nw", "w_gu", "w_down"), x)
+    params = dict.fromkeys(
+        (
+            "in_nw",
+            "w_in",
+            "w_fb",
+            "conv_w",
+            "a_log",
+            "dt_bias",
+            "on_w",
+            "rstate",
+            "st_idx",
+            "num_acc",
+        ),
+        x,
+    )
+    params.update(
+        prefix=x,
+        blocks=blocks,
+        tail_prefix=prefix,
+        tail_out=delta,
+        weights=weights,
+        conv_state=torch.empty(1, 4, 10),
+    )
+    entry = runs_mod.DenseEntry(None, params)
+    at = run.ROW_FIELDS.index
+    rows = [[0] * run.ROW_WORDS for _ in range(2)]
+    for i, row in enumerate(rows, 1):
+        row[at("slot")] = i
+        row[at("prefix")] = prefix.data_ptr()
+        row[at("blocks")] = blocks.data_ptr()
+        row[at("blk_sm")] = blocks.stride(0)
+        row[at("blk_sr")] = blocks.stride(1)
+    rows[0][at("delta")] = delta.data_ptr()
+    rows0 = [r.copy() for r in rows]
+    exit_row = [0] * run.ROW_WORDS
+    first, *tail = entry.prepend(rows, exit_row)
+    assert first[at("delta")] == x.data_ptr()
+    assert first[at("blocks")] == blocks.data_ptr()
+    assert tail[0][at("delta")] == 0
+    for row, idx in zip(tail, (at, at, dsa_pre.EXIT_FIELDS.index), strict=True):
+        assert row[idx("blocks")] == x.data_ptr()
+        assert row[idx("blk_sm")] == row[idx("blk_sr")] == 7168
+    assert rows == rows0 and not any(exit_row)
+    events = []
+    monkeypatch.setattr(
+        dense_pair, "launch", lambda **kw: events.append(kw["tail_out"])
+    )
+    monkeypatch.setattr(
+        runs_mod.PendingExit, "issue", lambda self, k, r: events.append(r)
+    )
+    pending = runs_mod.PendingExit(None, None, None, rows, prefix, entry)
+    assert pending.materialize() is prefix
+    assert events[0] is delta and events[1] is rows
+    rows[1][at("slot")] = 3
+    with pytest.raises(RuntimeError, match="dense join"):
+        entry.prepend(rows, exit_row)
