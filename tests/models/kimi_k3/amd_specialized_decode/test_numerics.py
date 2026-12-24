@@ -1377,12 +1377,23 @@ def _kda_run_opt_worker(
         entry=None,
         join=False,
         snapshot=False,
+        reorder=0,
+        windows=False,
     ):
         # Regenerate the same seeded, strided states for each in-place update.
         inputs = [
-            _kda_inputs(nb=4, nacc=4 + i, dim_first=False, S=8, L=8)
+            _kda_inputs(
+                nb=4,
+                nacc=(1, 8, 5)[i] if windows else 4 + i,
+                dim_first=windows and i == 1,
+                S=8,
+                L=8,
+            )
             for i in range(nlayers)
         ]
+        if windows:
+            # An inactive convolution slot still has a live recurrence.
+            inputs[2]["st_idx"][0, 0].zero_()
         prefix = inputs[0]["prefix"]
         out = torch.empty_like(prefix)
         rows = []
@@ -1422,8 +1433,10 @@ def _kda_run_opt_worker(
             ugp=ugp,
             handoff=int(nlayers > 1),
             dma_in=dma_in,
+            reorder=reorder,
             bw=int(entry is not None),
         )
+        assert key.reorder == reorder
         if entry is not None:
             from vllm.models.kimi_k3.amd.specialized_decode.runtime import runs
 
@@ -1510,6 +1523,16 @@ def _kda_run_opt_worker(
     got = launch(opt, kfast=3, ugp=6, nlayers=3, dma_in=1)
     for i, (a, b) in enumerate(zip(got, want)):
         assert torch.equal(a, b), i
+
+    # Compare the projection-owned convolution with the original KDA
+    # path for both state strides and both ends of the accepted window.
+    args = dict(kfast=3, ugp=6, nlayers=3, dma_in=1, windows=True)
+    want = launch(opt, **args)
+    got = launch(opt, reorder=1, **args)
+    for i, (a, b) in enumerate(zip(got, want)):
+        assert torch.equal(
+            a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+        ), i
 
     # Folded DSA at layer 35 precedes a block write. The entry producer
     # reads three blocks, the KDA consumer writes and then uses a fourth.

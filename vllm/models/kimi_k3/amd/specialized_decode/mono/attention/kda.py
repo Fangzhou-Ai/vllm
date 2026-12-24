@@ -1442,22 +1442,23 @@ def kda_stage(c, req, h, ch):
         k["slots"] = [
             uniform(ld_i32(a["st_idx"], req * a["st_stride"] + j)) for j in range(L)
         ]
-    # conv: thread < 48 owns channel (part, d)
-    ct = fx.min(lane if c.get("kfast", 0) & 2 else tid, 3 * VCH - 1)
-    part = ct // VCH
-    chan = part * PROJ + h * HD + ch * VCH + ct % VCH
-    cs = a["conv_st"] + fx.Int64(fx.max(k["slot_c"], 0)) * fx.Int64(a["cs_seq"]) * 2
-    co = chan * a["cs_dim"]  # the channel's first entry (bf16 elements)
-    k["cs"], k["co"], k["chan"], k["part"] = cs, co, chan, part
-    k["cw"] = fx.Vector(
-        bo.buffer_load(rsrc(a["conv_w"]), chan * CONV_W, vec_width=4, dtype=T.f32)
-    )
-    k["win"] = [
-        ld_bf(cs, co + (k["acc_idx"] + j) * a["cs_tok"]) for j in range(CONV_W - 1)
-    ]
-    k["old"] = [
-        ld_bf(cs, co + (k["acc_idx"] + 1 + j) * a["cs_tok"]) for j in range(sl - L)
-    ]
+    if not c.get("reorder", False):
+        # conv: thread < 48 owns channel (part, d)
+        ct = fx.min(lane if c.get("kfast", 0) & 2 else tid, 3 * VCH - 1)
+        part = ct // VCH
+        chan = part * PROJ + h * HD + ch * VCH + ct % VCH
+        cs = a["conv_st"] + fx.Int64(fx.max(k["slot_c"], 0)) * fx.Int64(a["cs_seq"]) * 2
+        co = chan * a["cs_dim"]  # the channel's first entry (bf16 elements)
+        k["cs"], k["co"], k["chan"], k["part"] = cs, co, chan, part
+        k["cw"] = fx.Vector(
+            bo.buffer_load(rsrc(a["conv_w"]), chan * CONV_W, vec_width=4, dtype=T.f32)
+        )
+        k["win"] = [
+            ld_bf(cs, co + (k["acc_idx"] + j) * a["cs_tok"]) for j in range(CONV_W - 1)
+        ]
+        k["old"] = [
+            ld_bf(cs, co + (k["acc_idx"] + 1 + j) * a["cs_tok"]) for j in range(sl - L)
+        ]
     # recurrence: thread -> state row v = tid / 32, k columns (tid % 32) 4 ..
     vr = ch * VCH + tid // 32
     k0 = (tid % 32) * 4
@@ -1568,6 +1569,63 @@ def kda_conv_rows(c, k, req, h, ch):
             )
         if k["part"] == 2:
             fx.ptr_store(o, c["vloc"] + (j * VCH + lane % VCH))
+    gpu.barrier()
+
+
+@traced
+def projected_gates(c, k, h, ch):
+    """Read the head's prepared Q/K, V slice and FA/beta in one tagged poll."""
+    wave, lane = c["wave"], c["lane"]
+    base = wave * NPROJ
+    q = base + h * HD + lane
+    at = c["proj"]
+    specs = [
+        (at, base + FA_0 + 2 * lane, 2),
+        (at, q, 1),
+        (at, q + 64, 1),
+        (at, q + PROJ, 1),
+        (at, q + PROJ + 64, 1),
+        (at, base + BETA_0 + h, 1),
+        (at, base + 2 * PROJ + h * HD + ch * VCH + lane % VCH, 1),
+    ]
+    got = c["poll"](specs)
+    # Each wave owns one token. Pack two BF16 values per LDS word and pad
+    # the 64-word row for the subsequent cross-token MFMA reads.
+    fa = fx.Vector.from_elements([f32_of(w) for w in got[0]], fx.Float32)
+    fx.ptr_store(
+        fa.to(fx.BFloat16).bitcast(fx.Float32)[0], c["fa"] + (wave * 68 + lane)
+    )
+    if lane == 0:
+        fx.ptr_store(sigmoid(f32_of(got[5][0])), c["beta"] + wave)
+    if lane < VCH:
+        fx.ptr_store(f32_of(got[6][0]), c["vloc"] + (wave * VCH + lane))
+    for i in range_constexpr(2):
+        row = wave * 2 + i
+        x0 = f32_of(got[1 + 2 * i][0])
+        x1 = f32_of(got[2 + 2 * i][0])
+        ss = butterfly(x0 * x0 + x1 * x1, (32, 16, 8, 4, 2, 1))
+        sc = hw_rsq(ss + fx.Float32(1e-6))
+        if const_expr(i == 0):
+            sc = sc * fx.Float32(HD**-0.5)
+        fx.ptr_store(x0 * sc, c["qkl"] + (row * HD + lane))
+        fx.ptr_store(x1 * sc, c["qkl"] + (row * HD + 64 + lane))
+    gpu.barrier()
+    t = lane % 8
+    acc = fx.Vector.filled(4, 0.0, fx.Float32)
+    for qstep in range_constexpr(4):
+        kb = (lane // 16) * 16 + 4 * qstep
+        xb = fx.Vector(
+            fx.ptr_load(
+                c["fa"] + (t * 68 + kb), result_type=fx.Vector.make_type(4, fx.Float32)
+            )
+        ).bitcast(fx.BFloat16)
+        acc = mfma_bf16(k["fb"][qstep].bitcast(fx.BFloat16), xb, acc)
+    if lane % 16 < 8:
+        for i in range_constexpr(4):
+            kk = wave * 16 + 4 * (lane // 16) + i
+            g = bf16r(acc[i]) + k["dtb"][i]
+            gate = fx.Float32(c["lb"]) * sigmoid(k["aa"] * g)
+            fx.ptr_store(hw_exp2(gate * fx.Float32(LOG2E)), c["decay"] + (t * HD + kk))
     gpu.barrier()
 
 

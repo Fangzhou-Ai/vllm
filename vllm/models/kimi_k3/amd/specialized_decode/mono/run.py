@@ -367,6 +367,8 @@ class RunBuild:
     # HRDY flags)
     late: int = 0
     kfast: int = 0  # 1=compact gates, 2=wave-parallel convolution
+    # C1 DMA only. Convolve Q/K/V on their paired projection workers.
+    reorder: int = 0
     # K2's tail on chip (1): every shared-down task (448, 11 MB) runs on the
     # stream CTAs (56 ..) behind their early work, in the window the route is
     # made in (h at once: no ``OPT_H_LATE``), not behind the routed experts.
@@ -494,6 +496,10 @@ class RunBuild:
     def __post_init__(self):
         if self.tokens != 8 or self.qlen != 8 or self.state_len != 10:
             object.__setattr__(self, "dma_in", 0)
+        if self.reorder not in (0, 1):
+            raise ValueError("KDA reorder must be 0 or 1")
+        if not self.dma_in or self.kfast != 3 or self.kda0:
+            object.__setattr__(self, "reorder", 0)
         wide = self.tokens > XB_ALL
         if self.xbn < 0:
             object.__setattr__(self, "xbn", 7 if wide else 0)
@@ -711,12 +717,16 @@ def kda_tasks_run(c, c2, on, tls):
         ch = task % NVCH
         k = kda.kda_stage(c, req, h, ch)
         stamp(on, tls, tid, 7)
-        if const_expr(c["kfast"] & 2):
-            kda.kda_conv_rows(c, k, req, h, ch)
+        if const_expr(c["reorder"]):
+            stamp(on, tls, tid, 8)
+            kda.projected_gates(c, k, h, ch)
         else:
-            kda.kda_conv(c, k, req, h, ch)
-        stamp(on, tls, tid, 8)
-        kda.kda_gates(c, k, req, h)
+            if const_expr(c["kfast"] & 2):
+                kda.kda_conv_rows(c, k, req, h, ch)
+            else:
+                kda.kda_conv(c, k, req, h, ch)
+            stamp(on, tls, tid, 8)
+            kda.kda_gates(c, k, req, h)
         stamp(on, tls, tid, 9)
         kda.kda_recur(c, k, req, h, ch)
         stamp(on, tls, tid, 10)
@@ -911,7 +921,8 @@ def dma_prime(c, key, w_in, dst):
     if bid >= NA:
         # The last CTA can have one live group. All following CTAs
         # duplicate the last weight group and suppress the result.
-        g = 2 * (bid - NA)
+        # Match the paired GEMV's ownership even for the first row.
+        g = 2 * (reordered_tile(bid - NA) if key.reorder else bid - NA)
         base = fx.Int32(fx.ptrtoint(dst)) + wave * 8192
         for j in range_constexpr(2):
             rg = fx.min(g + j, kda.GEMV_TASKS - 1)
@@ -992,6 +1003,84 @@ def native_gemv(c, gi, x, ops0, ops1):
     return a, b
 
 
+def reordered_tile(g):
+    """Swap the 48 G2 tiles ahead of the 144 Q/K/V tiles. CTAs 56..95
+    can start their KDA state loads without first doing a convolution.
+    """
+    return (g < 48).select(g + 144, (g < 192).select(g - 48, g))
+
+
+def conv_meta(c):
+    a = c["args"]
+    slot = uniform(ld_i32(a["st_idx"], 0))
+    off = uniform(ld_i32(a["num_acc"], 0)) - 1
+    cs = a["conv_st"] + fx.Int64(fx.max(slot, 0)) * fx.Int64(a["cs_seq"]) * 2
+    return slot, off, cs, a["cs_dim"], a["cs_tok"], a["conv_w"]
+
+
+@traced
+def native_halo(c, gi, meta):
+    """Load each of the 96 prior samples and 32 four-tap kernels once."""
+    tid, hand = c["tid"], c["delta_lds"]
+    _, off, cs, dim, stride, weight = meta
+    chan = gi * 32 + tid % 32
+    if tid < 96:
+        old = kda.ld_bf(cs, chan * dim + (off + tid // 32) * stride)
+        fx.ptr_store(old, hand + tid)
+    if tid < 32:
+        cw = fx.Vector(bo.buffer_load(rsrc(weight), chan * 4, vec_width=4, dtype=T.f32))
+        fx.ptr_store(cw, hand + (352 + tid * 4))
+
+
+@traced
+def native_convolve(c, gi, meta):
+    """One CTA owns a 32-channel tile, including all state loads and writes.
+
+    Only GEMV CTAs use this handoff scratch. The accumulator barrier
+    makes the history (0..95) and weights (352..479) visible before
+    any state write. Rows 96..351 hold the BF16-rounded projections.
+    """
+    tid, hand = c["tid"], c["delta_lds"]
+    slot, _, cs, dim, stride, _ = meta
+    t, r = tid // 32, tid % 32
+    chan = gi * 32 + r
+    if tid < 256:
+        val = kda.bf16r(kda.row_sum(c["red"], r % 16, t + 8 * (r // 16)))
+        fx.ptr_store(val, hand + 96 + tid)
+    gpu.barrier()
+    if tid < 256:
+        cw = fx.Vector(
+            fx.ptr_load(
+                hand + (352 + 4 * r), result_type=fx.Vector.make_type(4, fx.Float32)
+            )
+        )
+        seq = [fx.ptr_load(hand + tid + 32 * i) for i in range(4)]
+        acc = fx.Float32(0.0)
+        for i in range_constexpr(4):
+            acc = acc + cw[i] * seq[i]
+        y = kda.bf16r(acc * kda.sigmoid(acc))
+        c["put"](c["proj"], t * kda.NPROJ + chan, y)
+        if slot > 0:
+            dst = rsrc(cs)
+            if t == 0:
+                for i in range_constexpr(2):
+                    bo.buffer_store(
+                        seq[i + 1].to(fx.BFloat16), dst, chan * dim + i * stride
+                    )
+            bo.buffer_store(seq[3].to(fx.BFloat16), dst, chan * dim + (t + 2) * stride)
+
+
+@traced
+def native_tiles(c, gi):
+    tid = c["tid"]
+    tt, r = tid // 32, tid % 16
+    half = tid // 16 % 2
+    rg = 2 * gi + half
+    if (tid < 256) & (rg < kda.GEMV_TASKS):
+        v = kda.bf16r(kda.row_sum(c["red"], r, tt + 8 * half))
+        c["put"](c["proj"], tt * kda.NPROJ + rg * 16 + r, v)
+
+
 @traced
 def native_input(c, gi):
     """Read X once into registers. No store to xl, one reduction barrier."""
@@ -1000,9 +1089,14 @@ def native_input(c, gi):
     xp = c.get("xpad", 1)
     # Nine weight chunks (144 vector registers) in flight before X.
     # Stream three more as the preceding MFMAs retire. Two arrived by DMA.
+    if const_expr(c["reorder"]):
+        meta = conv_meta(c)
     ops0 = kda.gemv_loads(c, 2 * gi, range(5))
     ops1 = kda.gemv_loads(c, 2 * gi + 1, range(4))
     stamp(on, rtl, tid, 5)
+    if const_expr(c["reorder"]):  # noqa: SIM102 - compile-time guard
+        if gi < 144:
+            native_halo(c, gi, meta)
     if lane < kda.PER_WAVE:
         c["poll"]([(c["xrdy"], (wave + WAVES * lane) * xp, 1)])
     # All lanes consume only the slices polled by this wave. Its last
@@ -1018,12 +1112,13 @@ def native_input(c, gi):
         fx.ptr_store(b, red + (at + 32))
     gpu.barrier()
     stamp(on, tls, tid, 5)
-    tt, r = tid // 32, tid % 16
-    half = tid // 16 % 2
-    rg = 2 * gi + half
-    if (tid < 256) & (rg < kda.GEMV_TASKS):
-        v = kda.bf16r(kda.row_sum(red, r, tt + 8 * half))
-        c["put"](c["proj"], tt * kda.NPROJ + rg * 16 + r, v)
+    if const_expr(c["reorder"]):
+        if gi < 144:
+            native_convolve(c, gi, meta)
+        else:
+            native_tiles(c, gi)
+    else:
+        native_tiles(c, gi)
     gpu.barrier()
     stamp(on, tls, tid, 6)
 
@@ -1089,7 +1184,7 @@ def k1_body(c, c2, cp, key, li):
                 c["poll"]([(c["hrdy"], tid, 1)])
             gpu.barrier()
         if const_expr(key.dma_in):
-            native_input(c, gi)
+            native_input(c, reordered_tile(gi) if key.reorder else gi)
         else:
             ops0 = kda.gemv_loads(c, rg0, range(kda.PER_WAVE))
             # group 1's first ``pre`` chunks in flight before the XRDY poll
@@ -1516,6 +1611,11 @@ def build(key: RunBuild):
         assert not (key.ent or key.late or key.xnap)
         assert (WAVES, kda.PER_WAVE, kda.KCH, kda.ROWS) == (8, 7, 128, 16)
         assert NA == WAVES * kda.PER_WAVE and HIDDEN == NA * kda.KCH
+    if key.reorder:
+        assert key.dma_in and key.kfast == 3 and not key.kda0
+        assert (PROJ, kda.QKV, kda.FA_0, kda.BETA_0) == (1536, 4608, 6144, 6272)
+        assert (kda.HD, VCH, kda.CONV_W) == (128, 16, 4)
+        assert BLOCKS - NA == 200 and THREADS == 512
     assert not key.handoff or (
         s == L == 8
         and key.handoff == 1
@@ -1672,6 +1772,7 @@ def build(key: RunBuild):
         f"_xb{key.xb}n{key.xbn}_pre{key.pre}_oh{key.ohold}_xn{key.xnap}_om{key.omap}_wv{key.wv}_kd{key.kdr}_ug{key.ugp}_fw{key.fw}_nw{key.nwp}_sd{key.std}_gx{key.gx}"
         + (f"_kf{key.kfast}" if key.kfast else "")
         + ("_dma" if key.dma_in else "")
+        + ("_reorder1" if key.reorder else "")
         + (f"_join{key.join}" if key.join else "")
         + ("_aux" if key.snapshot else "")
         + (f"_en{key.ent}" if key.ent else "")
@@ -1778,6 +1879,7 @@ def build(key: RunBuild):
             "pre": key.pre,
             "nwp": key.nwp,
             "native_x": bool(key.dma_in),
+            "reorder": key.reorder,
             "dma": env["xl"] + DMA_BASE // 4 if key.dma_in else None,
             "st_defer": bool(key.std),
             "kfast": key.kfast if L == 8 and key.state_len == 10 else 0,
