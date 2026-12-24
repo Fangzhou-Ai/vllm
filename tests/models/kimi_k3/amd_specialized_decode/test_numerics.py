@@ -1382,12 +1382,13 @@ def _kda_run_opt_worker(
         reorder=0,
         group_heads=0,
         packed_input=None,
+        nblocks=4,
         windows=False,
     ):
         # Regenerate the same seeded, strided states for each in-place update.
         inputs = [
             _kda_inputs(
-                nb=4,
+                nb=nblocks,
                 nacc=(1, 8, 5)[i] if windows else 4 + i,
                 dim_first=windows and i == 1,
                 S=8,
@@ -1443,7 +1444,7 @@ def _kda_run_opt_worker(
         key = run.RunBuild(
             tokens=8,
             qlen=8,
-            nblocks=4,
+            nblocks=nblocks,
             state_len=10,
             stream_states=True,
             route_wave=int(bool(route_wave)),
@@ -1631,6 +1632,24 @@ def _kda_run_opt_worker(
     got = launch(opt, kfast=3, ugp=6, nlayers=3, dma_in=1, entry=entry, join=True)
     for i, (a, b) in enumerate(zip(got, want)):
         assert torch.equal(a, b), i
+
+    # KDA keeps the ordinary panel ordering on these shapes. The first
+    # case exercises the write to blocks[:, 3] after the folded DSA.
+    for nblocks, incoming in ((4, entry), (7, None), (8, None)):
+        packed_args = dict(
+            args,
+            reorder=1,
+            route_wave=True,
+            nblocks=nblocks,
+            entry=incoming,
+            join=incoming is not None,
+        )
+        want = launch(opt, packed_input=False, **packed_args)
+        got = launch(opt, packed_input=True, **packed_args)
+        for i, (a, b) in enumerate(zip(got, want)):
+            assert torch.equal(
+                a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+            ), (nblocks, i)
 
     # Materialize the ordinary BF16 delta and capture its prefix sum.
     # A joined run must capture that same sum before the block restart.

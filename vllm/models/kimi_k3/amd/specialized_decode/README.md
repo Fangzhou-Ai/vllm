@@ -214,8 +214,12 @@ switch to benchmark short contexts. Top-k order may differ even when
 the set of selected indices is identical.
 
 `K31_KDA_BF16_PACK=1` enables lossless storage of the target KDA input
-projection for eight-row TP8/DCP1 runs with `kfast=3,dma_in=1,reorder=1,group_heads=1`.
-It is off by default. Keep the KDA weights in their original layout
+projection for eight-row TP8/DCP1 runs with `kfast=3,dma_in=1,reorder=1`.
+Enable `group_heads=1` for nonwriting runs with up to six blocks.
+Write-first runs with two to eight blocks and nonwriting runs with seven
+or eight blocks retain the ordinary KDA panel ordering. These runs also
+support packing with `route_wave=1,std=1,cflag=0,tail=0`.
+Packing is off by default. Keep the KDA weights in their original layout
 (`K31_TILE_BF16=dsa` or `off`). The packed copy adds about 71.2 MiB per
 eligible layer on each GPU. Prefill and separate launches keep the original
 weights. At startup, each TP rank verifies that the differences from the

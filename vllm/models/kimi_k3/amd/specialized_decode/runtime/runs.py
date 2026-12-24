@@ -756,10 +756,7 @@ def configure_input_packing(heads: list[KdaRun], cpu) -> None:
     for head in heads:
         key = head.key
         eligible = (
-            key.group_heads
-            and not key.tiled
-            and not key.dbg
-            and not key.timeline
+            run.can_pack_input(key)
             and head.runner.dcp == 1
             and len(head.layers) in (2, 3)
         )

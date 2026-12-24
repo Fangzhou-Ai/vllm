@@ -563,6 +563,28 @@ ABI = KernelAbi(
 )
 
 
+def can_pack_input(key: RunBuild) -> bool:
+    """Admit the same K1 projections regardless of KDA panel assignment."""
+    if key.tiled or key.dbg or key.timeline:
+        return False
+    if key.group_heads:
+        return True
+    # RunBuild clears group_heads on block writes and at seven or eight
+    # blocks. These runs still use the paired, reordered input projection.
+    # Keep other schedules on their existing weight layout.
+    return bool(
+        key.reorder
+        and key.std
+        and not key.cflag
+        and key.route_wave
+        and not key.tail
+        and (
+            (key.bw == 1 and 2 <= key.nblocks <= 8)
+            or (key.bw == 0 and key.nblocks in (7, 8))
+        )
+    )
+
+
 def k1_key(key: RunBuild) -> kda.KdaPreBuild:
     """The standalone K1 build this run's K1 stages are."""
     return kda.KdaPreBuild(
@@ -2021,7 +2043,7 @@ def build(key: RunBuild):
         assert (kda.HD, VCH, kda.CONV_W) == (128, 16, 4)
         assert BLOCKS - NA == 200 and THREADS == 512
     if key.packed_input:
-        assert key.group_heads and not (key.tiled or key.dbg or key.timeline)
+        assert can_pack_input(key)
         assert kda.GEMV_TASKS == 393 and HIDDEN == 7168
     if key.group_heads:
         assert key.reorder and key.std and not key.cflag
@@ -2178,9 +2200,7 @@ def build(key: RunBuild):
         assert max(lds_bytes(UgLds), lds_bytes(DownLds)) <= DMA_BASE
         assert 2 * s * (max(k2b.SI, k2b.LAT) + gemv.LDS_PAD) <= DMA_BASE
         assert DMA_BYTES == WAVES * 2 * 4 * 64 * 16
-    predecode = bool(
-        key.packed_input and key.group_heads and key.route_wave and not key.tail
-    )
+    predecode = bool(key.packed_input and key.route_wave and not key.tail)
     if predecode:
         # The previous K2 releases MainLds at the down fold or shared
         # down barrier. K1 reads X directly into registers. Its staging

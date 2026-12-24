@@ -573,6 +573,47 @@ def test_c1_route_wave_guards(monkeypatch):
         replace(base, route_wave=2)
 
 
+def test_c1_packed_input_guards():
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    key = run.RunBuild(
+        tokens=8,
+        qlen=8,
+        nblocks=4,
+        state_len=10,
+        dma_in=1,
+        kfast=3,
+        reorder=1,
+        group_heads=1,
+    )
+    assert run.can_pack_input(key)
+    assert not run.can_pack_input(replace(key, group_heads=0))
+    for nblocks, bw in ((2, 1), (4, 1), (7, 0), (7, 1), (8, 0), (8, 1)):
+        base = replace(key, nblocks=nblocks, bw=bw)
+        assert not base.group_heads and not run.can_pack_input(base)
+        active = replace(base, route_wave=1)
+        assert run.can_pack_input(active)
+        for option in (
+            {"dma_in": 0},
+            {"reorder": 0},
+            {"kfast": 1},
+            {"std": 0},
+            {"cflag": 1},
+            {"tail": 1},
+            {"tiled": True},
+            {"dbg": True},
+            {"timeline": True},
+            {"tokens": 16},
+            {"qlen": 4},
+            {"state_len": 6},
+            {"nblocks": 9},
+            {"nblocks": 1},
+        ):
+            assert not run.can_pack_input(replace(active, **option)), option
+
+
 def test_c1_group_heads_guards():
     from dataclasses import replace
 
