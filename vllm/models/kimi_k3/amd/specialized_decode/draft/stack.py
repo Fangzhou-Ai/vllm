@@ -126,7 +126,7 @@ SW_NS = 33
 SW_NP = 48
 SW_K = KV_HEADS * SW_NS
 SW_N = Q_HEADS * 8
-GU_EARLY_STEPS = 7
+GU_EARLY_STEPS = 6
 
 
 def sw_vec(addr, off):
@@ -680,8 +680,22 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
             # ---- workers: the gate_up weights in flight over the MSQ1 wait,
             # then the normed rows, gate_up -> ACT and down projection.
             if is_w:
-                gops = gu_early
+                gops = gu_early + native(
+                    lane,
+                    wave,
+                    stack_word(table, idx + COLUMN["w_gu"]),
+                    g_n,
+                    bid * ROWS,
+                    HIDDEN,
+                    is_w,
+                    start=GU_EARLY_STEPS,
+                )
+                wait_rstd(c, msq1, key.eps)
+                stamp(on, tls, tid, 3)
+                build_x(c, res, stack_word(table, idx + COLUMN["w_pn"]))
                 rocdl.sched_barrier(0)
+                # Start down reads after normalization. Limiting live
+                # values leaves room for concurrent side-stream copies.
                 # The other half issues after the ACT store. The vmcnt
                 # allowance below counts only these later reads.
                 down_first, down_second = (
@@ -707,9 +721,6 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
                     ),
                 )
                 rocdl.sched_barrier(0)
-                wait_rstd(c, msq1, key.eps)
-                stamp(on, tls, tid, 3)
-                build_x(c, res, stack_word(table, idx + COLUMN["w_pn"]))
                 acc_g = gemv.mfmas(
                     lane, wave, c["xl"], HIDDEN + LDS_PAD, HIDDEN, s, gops
                 )
