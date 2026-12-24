@@ -43,7 +43,7 @@ thread's range test" form compiles to one memory round trip a chunk.
 """
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -497,6 +497,9 @@ class RunBuild:
     # word), 2 the K1 body's mix (its in-norm weight; not shown to pay).
     # -1 (default): 1 when ``opt`` has ``layer.OPT_WAITS``, else 0
     waits: int = -1
+    # Pair shared-down jobs on an eligible pulled C1 join. The runtime
+    # may add the packed inputs and join only after building the base key.
+    sd_pair: int = field(default=0, kw_only=True)
     # C1: pair the K1 projections and prefetch the last BF16 chunks
     # during the preceding layer's K2 routing window.
     dma_in: int = 0
@@ -557,6 +560,8 @@ class RunBuild:
             object.__setattr__(self, "lean", on if lean_on else 0)
         if self.dbt < 0:
             object.__setattr__(self, "dbt", k2.LEAN_ON[2] if lean_on else 0)
+        if self.sd_pair not in (0, 1):
+            raise ValueError("KDA sd_pair must be 0 or 1")
         if self.waits < 0:
             object.__setattr__(self, "waits", 1 if self.opt & k2.OPT_WAITS else 0)
         if self.xpad < 0:
@@ -600,6 +605,24 @@ def can_pack_input(key: RunBuild) -> bool:
             (key.bw == 1 and 2 <= key.nblocks <= 8)
             or (key.bw == 0 and key.nblocks in (7, 8))
         )
+    )
+
+
+def use_sd_pair(key: RunBuild) -> bool:
+    """Enable only after the packed input and inline pull join are installed."""
+    need = k2.OPT_SDOWN_FIRST | k2.OPT_FIN_ONE | k2.OPT_SENT_FINAL | OPT_SD_NODRAIN
+    return bool(
+        key.sd_pair
+        and key.join == 2
+        and key.inline_top
+        and key.gate_norm
+        and key.packed_input
+        and key.route_wave
+        and key.kdr
+        and not (key.tail or key.late or key.timeline or key.dbg)
+        and waits_of(key) & 1
+        and key.opt & need == need
+        and k2.latr4_enabled(key.tokens, key.opt)
     )
 
 
@@ -1763,6 +1786,8 @@ def k2_body(c, key):
         stamp(on, tls, tid, 16)
     if const_expr(key.tail):
         pass
+    elif const_expr(use_sd_pair(key)):
+        k2b.sd_two_jobs(c, bid, a["w_sd"])
     elif const_expr(key.opt & k2.OPT_SDOWN_FIRST):
         k2b.run_sdown_first(c, bid, a["w_sd"])
         k2b.run_sdown_rest(c, bid, a["w_sd"])
@@ -2273,6 +2298,14 @@ def build(key: RunBuild):
         f: RedF
         i: RedI
 
+    if use_sd_pair(key):
+        # The eight LN workers finish before the paired SD worker range.
+        assert s == L == 8 and key.dma_in and key.reorder
+        assert (TP_, BLOCKS, THREADS, WAVES) == (8, 256, 512, 8)
+        assert (k2b.LN0, k2b.LN_TASKS, k2b.up_splits(s)) == (56, 28, 1)
+        assert (k2b.DOWN_TASKS, k2b.SD_TASKS, k2b.UP_TASKS) == (224, 448, 56)
+        assert (k2b.ROWS, k2b.SI, gemv.LDS_PAD) == (16, 768, 8)
+        assert 2 * s * (k2b.SI + gemv.LDS_PAD) <= DMA_BASE
     xl_words = k2.xl_words(s)
     if key.dma_in:
         xl_words = max(xl_words, (DMA_BASE + DMA_BYTES) // 4)
@@ -2413,6 +2446,7 @@ def build(key: RunBuild):
         + ("_xpre1" if key.exit_pre else "")
         + ("_dshare1" if key.share_off else "")
         + (f"_join{key.join}" if key.join else "")
+        + ("_sdp1" if use_sd_pair(key) else "")
         + ("_aux" if key.snapshot else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (f"_hf{key.handoff}" if key.handoff else "")

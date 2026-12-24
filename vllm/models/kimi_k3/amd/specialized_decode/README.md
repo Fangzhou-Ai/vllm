@@ -591,3 +591,12 @@ and rejoins before K2. The draft still gathers these columns in its
 original side-stream order. Check for `K31_CONTEXT_MIDDLE captured`
 during graph capture. Unsupported layouts or missing publication keep
 the existing context path. Restart after changing weights or settings.
+
+### Paired shared down projections on MI355X
+
+With the TP8 C1 packed inline join and `gate_norm=1`, append
+`,sd_pair=1` to `VLLM_KIMI_SD_RUN_BUILD`. A workgroup reuses a
+single activation read for multiple output tiles. The early owners
+still issue the partials awaited by the latent up projection first.
+Unsupported builds keep the ordinary schedule. The kernel name
+includes `_sdp1` only when the paired schedule is active.

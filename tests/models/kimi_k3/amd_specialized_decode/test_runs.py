@@ -631,6 +631,85 @@ def test_c1_gate_norm_guards(monkeypatch):
         assert [divmod(t, 16) for t in panels] == [(token, q) for q in range(8)]
 
 
+def test_c1_sd_pair_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer, run
+
+    base = run.RunBuild(
+        tokens=8, qlen=8, nblocks=4, state_len=10, kfast=3, reorder=1, dma_in=1,
+        gate_norm=1, handoff=1, group_heads=1, route_wave=1,
+        opt=layer.K2_OPT | layer.K2_OPT_MORE | layer.OPT_LATR4,
+    )  # fmt: skip
+    assert base.sd_pair == 0
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "sd_pair=1")
+    requested = replace(base, **build_overrides(f.name for f in fields(base)))
+    assert requested.sd_pair == 1 and not run.use_sd_pair(requested)
+    with pytest.raises(ValueError, match="sd_pair"):
+        replace(base, sd_pair=2)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "sd_pair=-1")
+    with pytest.raises(ValueError, match="sd_pair"):
+        build_overrides(f.name for f in fields(base))
+
+    key = replace(requested, packed_input=True, join=2, inline_top="a" * 64)
+    assert run.use_sd_pair(key)
+    for args in (
+        {"tokens": 16},
+        {"qlen": 4},
+        {"state_len": 6},
+        {"tail": 1},
+        {"join": 1},
+        {"inline_top": ""},
+        {"packed_input": False},
+        {"gate_norm": 0},
+        {"route_wave": 0},
+        {"waits": 0},
+        {"late": 1},
+        {"timeline": True},
+        {"dbg": True},
+        {"kdr": 0},
+        {"sd_pair": 0},
+    ):
+        assert not run.use_sd_pair(replace(key, **args)), args
+    for bit in (
+        layer.OPT_FIN_ONE,
+        layer.OPT_SENT_FINAL,
+        layer.OPT_SD_NODRAIN,
+        layer.OPT_SDOWN_FIRST,
+        layer.OPT_LATR4,
+    ):
+        assert not run.use_sd_pair(replace(key, opt=key.opt & ~bit)), bit
+
+
+def test_c1_sd_pair_coverage():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
+
+    # Every lane polls three adjacent pairs. Each pair fits in a single
+    # activation row and writes to the ordinary shared GEMV layout.
+    words: set[tuple[int, int]] = set()
+    for tid in range(moe.THREADS):
+        for i in range(3):
+            ix = 2 * (tid + moe.THREADS * i)
+            row, col = divmod(ix, moe.SI // 2)
+            assert col + 1 < moe.SI // 2
+            words.update((row, col + j) for j in range(2))
+    assert words == {(r, c) for r in range(8) for c in range(moe.SI // 2)}
+
+    # Preserve the placement and order of the SHP jobs awaited by UP.
+    for rank in range(8):
+        jobs: list[int] = []
+        for bid in range(moe.LN0 + 8, moe.BLOCKS):
+            if bid >= moe.DOWN_TASKS:
+                local = list(range(bid - moe.DOWN_TASKS, 128, 32))
+                assert [k for k in local if k < moe.UP_TASKS] == list(
+                    range(bid - moe.DOWN_TASKS, moe.UP_TASKS, 32)
+                )
+            else:
+                local = [bid + 64, bid + 224]
+            jobs.extend((k + rank * moe.UP_TASKS) % moe.SD_TASKS for k in local)
+        assert sorted(jobs) == list(range(moe.SD_TASKS))
+
+
 def test_c1_packed_input_guards():
     from dataclasses import replace
 

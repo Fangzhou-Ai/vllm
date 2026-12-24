@@ -2015,6 +2015,47 @@ def run_sdown(c, bid, w_sd):
 
 
 @traced
+def sd_load_h_pairs(c):
+    """Three aligned dual-word mailbox polls instead of six word polls."""
+    tid = c["tid"]
+    got = c["poll"]([(c["h"], 2 * (tid + THREADS * i), 2) for i in range(3)])
+    for i in range_constexpr(3):
+        ix = 2 * (tid + THREADS * i)
+        at = ix + (ix // (SI // 2)) * (gemv.LDS_PAD // 2)
+        fx.ptr_store(fx.Vector.from_elements(got[i], fx.Int32), c["xl"] + at)
+    gpu.barrier()
+
+
+@traced
+def sd_two_jobs(c, bid, w_sd):
+    """Keep local SHP first on the 32 early workers and finish remote
+    FINAL in two jobs per W2 worker. Workers 64..83 have no LN row at S=8.
+    """
+    # At S=8 only 56..63 perform LN. After routed down, 64..223 take
+    # two jobs each in [128, 448). The 32 early workers take four jobs
+    # each in [0, 128), starting with the original owner jobs [0, 56).
+    if bid >= 64:
+        lo = c["rank"] * UP_TASKS
+        early = bid >= DOWN_TASKS
+        k = early.select(bid - DOWN_TASKS, bid + 64)
+        step = early.select(fx.Int32(32), fx.Int32(160))
+        end = early.select(fx.Int32(128), fx.Int32(SD_TASKS))
+        first = k
+        while k < end:
+            j0 = (k + lo) % SD_TASKS
+            j1 = (k + step + lo) % SD_TASKS
+            ops0 = gemv.loads(c["lane"], c["wave"], w_sd, j0 * ROWS, SI)
+            ops1 = gemv.loads(c["lane"], c["wave"], w_sd, j1 * ROWS, SI)
+            if k == first:
+                sd_load_h_pairs(c)
+            # Each stage drains its reduction scratch before reuse. The
+            # shared activations stay resident below the next K1 DMA panel.
+            stage_sdown(c, j0, ops0)
+            stage_sdown(c, j1, ops1)
+            k = k + 2 * step
+
+
+@traced
 def run_sdown_first(c, bid, w_sd):
     """(OPT_SDOWN_FIRST) ``run_sdown``'s tasks (the up stage polls
     their SHRDY) on CTAs 224 .., each CTA's two tasks' weights issued before H
