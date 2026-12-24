@@ -99,10 +99,18 @@ __device__ __forceinline__ uint64_t read_candidate(const uint64_t* ptr) {
   return __scoped_atomic_load_n(ptr, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
 }
 
+__device__ __forceinline__ void publish_one(unsigned* dst, unsigned tag,
+                                            unsigned col, unsigned index) {
+  const unsigned word = (tag << 21) | (index & 0x1fffffu);
+  __scoped_atomic_store_n(dst + col, word, __ATOMIC_RELAXED,
+                          __MEMORY_SCOPE_SYSTEM);
+}
+
 // Count coarse bins, rank only the bin containing the last winner with
 // full 32-bit keys. False always means every lane will run AITER's selector.
 __device__ __forceinline__ bool refine_pair(unsigned* hist,
-                                            const uint64_t* records, int* out,
+                                            const uint64_t* records,
+                                            unsigned* dst, unsigned tag,
                                             unsigned n) {
   constexpr unsigned width = 512;
   constexpr unsigned per = kFineBins / width;
@@ -112,14 +120,19 @@ __device__ __forceinline__ bool refine_pair(unsigned* hist,
   __shared__ unsigned sums[16], pivot, pop, base, bad;
   uint64_t rec[iters];
   unsigned place[iters];
-  auto ties = reinterpret_cast<uint64_t*>(hist + kFineBins);
+  // Reserve one scratch counter per lane after the real histogram. Missing
+  // live words enter bin 0 and force exact fallback just like the stock path.
+  constexpr unsigned bins = kFineBins + width;
+  static_assert((bins + 2 * 8192) * sizeof(unsigned) <=
+                2 * (8192 + WIDE_WORDS) * sizeof(unsigned));
+  auto sorted = reinterpret_cast<uint64_t*>(hist + bins);
 #pragma unroll
   for (unsigned i = 0; i < iters; ++i) {
     const unsigned idx = t + width * i;
     rec[i] = idx < n ? read_candidate(records + idx) : 0;
   }
 #pragma unroll
-  for (int i = 0; i < per; ++i) hist[t + i * width] = 0;
+  for (unsigned i = 0; i <= per; ++i) hist[t + i * width] = 0;
   __syncthreads();
 #pragma unroll
   for (unsigned i = 0; i < iters; ++i) {
@@ -129,13 +142,13 @@ __device__ __forceinline__ bool refine_pair(unsigned* hist,
         rec[i] = read_candidate(records + idx);
     }
   }
+  // All lanes contribute a slot in all rounds. Padding goes to private
+  // counters and cannot affect the histogram or the eventual boundary.
 #pragma unroll
   for (unsigned i = 0; i < iters; ++i) {
-    if (t + width * i < n) {
-      const unsigned bin = unsigned(rec[i]) >> 20;
-      rec[i] &= kKeep;
-      place[i] = (bin << 16) | atomicAdd(hist + bin, 1u);
-    }
+    const unsigned bin =
+        t + width * i < n ? unsigned(rec[i]) >> 20 : kFineBins + t;
+    place[i] = (bin << 16) | atomicAdd(hist + bin, 1u);
   }
   __syncthreads();
   unsigned v[per], total = 0;
@@ -165,16 +178,26 @@ __device__ __forceinline__ bool refine_pair(unsigned* hist,
   }
   __syncthreads();
   if (pivot < 64 || pop > kBoundary || bad) return false;
-  const unsigned cut = pivot, start = base, count = pop;
+  const unsigned start = base, count = pop;
+  // Prefix[bin] + the unique atomic offset permutes [0,n). All unused
+  // lanes write to distinct slots beyond n, with no aliasing below n.
 #pragma unroll
   for (unsigned i = 0; i < iters; ++i) {
-    if (t + width * i < n) {
-      const unsigned bin = place[i] >> 16, offset = place[i] & 65535u;
-      if (bin < cut) out[hist[bin] + offset] = int(rec[i]);
-      if (bin == cut) ties[offset] = rec[i];
-    }
+    const unsigned index = t + width * i;
+    const unsigned bin = place[i] >> 16;
+    const unsigned dest = hist[bin] + (place[i] & 65535u);
+    sorted[index < n ? dest : index] = rec[i] & kKeep;
   }
   __syncthreads();
+  // The pivot and the fallback decision are now final. Every winner before
+  // the pivot bin is independent of tie resolution. Publish them immediately
+  // in 512-column stripes. The remaining words have exactly one tie owner.
+#pragma unroll
+  for (unsigned i = 0; i < 4; ++i) {
+    const unsigned col = t + width * i;
+    if (col < start) publish_one(dst, tag, col, unsigned(sorted[col]));
+  }
+  const uint64_t* ties = sorted + start;
   // The index is unique and breaks equal-key ties within the boundary.
   for (unsigned i = wave; i < count; i += width / 64) {
     const auto center = ties[i];
@@ -192,7 +215,8 @@ __device__ __forceinline__ bool refine_pair(unsigned* hist,
         higher += __popcll(__ballot(above));
       }
     }
-    if (!lane && start + higher < kTop) out[start + higher] = int(center);
+    if (!lane && start + higher < kTop)
+      publish_one(dst, tag, start + higher, unsigned(center));
   }
   return true;
 }
@@ -340,7 +364,9 @@ extern "C" __device__ __attribute__((always_inline)) unsigned k31_inline_pair4(
   // classification is in the ready words, so it needs no pilot or bounds.
   __syncthreads();
 
-  if (n < kSample || !refine_pair(s_dyn, inbox, indices, total)) {
+  unsigned* dst = rows + (tag & 1u) * kTop;
+  const bool quick = n >= kSample && refine_pair(s_dyn, inbox, dst, tag, total);
+  if (!quick) {
     __syncthreads();
     restore_candidates(inbox, total, ws);
     __syncthreads();
@@ -357,6 +383,6 @@ extern "C" __device__ __attribute__((always_inline)) unsigned k31_inline_pair4(
                             __MEMORY_SCOPE_DEVICE);
     __scoped_atomic_store_n(seq, tag, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
   }
-  publish_pair(rows, tag, indices);
+  if (!quick) publish_pair(rows, tag, indices);
   return tag;
 }
