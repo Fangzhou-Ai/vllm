@@ -520,6 +520,8 @@ class RunBuild:
     inline_top: str = ""
     # At C1, build the sorted expert union on one wave during LATQ4.
     route_wave: int = 0
+    # At C1 use two adjacent token rows per 64-byte latent TP block.
+    lat_pair: int = field(default=0, kw_only=True)
     # A rank-local column within each 128-wide tile. -1 keeps plain packing.
     pack_column: int = -1
     # With reordered eight-row KDA, fetch the output gate with Q/K/V and
@@ -570,6 +572,8 @@ class RunBuild:
             object.__setattr__(self, "dbt", k2.LEAN_ON[2] if lean_on else 0)
         if self.ar_ahead not in (0, 1):
             raise ValueError("KDA ar_ahead must be 0 or 1")
+        if self.lat_pair not in (0, 1):
+            raise ValueError("KDA lat_pair must be 0 or 1")
         if self.k2tile not in (0, 2):
             raise ValueError("KDA k2tile must be 0 or 2")
         if self.exit_regs not in (0, 1):
@@ -637,6 +641,17 @@ def use_sd_pair(key: RunBuild) -> bool:
         and waits_of(key) & 1
         and key.opt & need == need
         and k2.latr4_enabled(key.tokens, key.opt)
+    )
+
+
+def use_lat_pair(key: RunBuild) -> bool:
+    """Both producers and consumers must use the four-word LATR path."""
+    return bool(
+        key.lat_pair
+        and key.ar_ahead
+        and key.lines
+        and not key.tiled
+        and can_ar_ahead(key, write=bool(key.bw))
     )
 
 
@@ -2618,7 +2633,15 @@ def build(key: RunBuild):
         + ("_gn1" if key.gate_norm else "")
         + ("_dense0compact" if key.dense_first else "")
         + ("_ns" if key.stream_states else "")
-        + ("_tile" if key.tiled else "_ln" if key.lines else "")
+        + (
+            "_tile"
+            if key.tiled
+            else "_lp"
+            if use_lat_pair(key)
+            else "_ln"
+            if key.lines
+            else ""
+        )
         + ("_t" if key.timeline else "")
         + ("_dbg" if key.dbg else "")
         + ("_bw" if key.bw else "")
@@ -2874,6 +2897,7 @@ def build(key: RunBuild):
             c["sent_ar"] = bool(key.opt & k2.OPT_SENT)
             c["sent_latr"] = bool(key.opt & k2.OPT_SENT_LATR)
             c["latr4"] = k2.latr4_enabled(s, key.opt)
+            c["lat_pair"] = use_lat_pair(key)
             c["sent_final"] = bool(key.opt & k2.OPT_SENT_FINAL)
             c["mb"] = mb
             for region in ("ars", "latrs", "finals"):

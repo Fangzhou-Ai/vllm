@@ -1841,6 +1841,28 @@ def stage_down(c, rgd, nt, ops0):
     down_fold(c, rgd)
 
 
+def latr_pair_ix(src, col, t):
+    """Pair adjacent tokens in a 64-byte block for each 16-column tile.
+
+    Each token gets eight adjacent dwords. The source-rank stride stays
+    at 8 * LAT / 2 dwords. This keeps a writer's two 32-byte stores
+    together and brings each normalization worker's reads and clears
+    into every second half-line instead of every eighth.
+    """
+    return (
+        (src * 8 + (t // 2) * 2) * (LAT // 2)
+        + (col // 16 * 2 + t % 2) * 8
+        + col % 16 // 2
+    )
+
+
+def latr_index(c, src, col, t, s):
+    if c.get("lat_pair", False):
+        assert s == 8 and LAT == 3584 and ROWS == 16 and TP == 8
+        return latr_pair_ix(src, col, t)
+    return sent_ix(src, col, t, s, LAT)
+
+
 @traced
 def down_fold(c, rgd):
     """``stage_down``'s fold of ``contrib`` (top-k order, a bf16 rounding an
@@ -1860,7 +1882,7 @@ def down_fold(c, rgd):
                 y1 = bf16_round(y1 + fx.ptr_load(c["contrib"] + (at + 1)))
             if const_expr(sent_on(c, "latr")):
                 # (OPT_SENT_LATR) Plain words to the sentinel region
-                si = sent_ix(c["rank"], rgd * ROWS + 2 * rp, tt, s, LAT)
+                si = latr_index(c, c["rank"], rgd * ROWS + 2 * rp, tt, s)
                 word = sent_word(bf16_pair(y0, y1))
                 for p in range_constexpr(TP):
                     put_sent(c["latrs_peer"][p], si, word)
@@ -2183,7 +2205,7 @@ def stage_lnorm4(c, t):
     lane, wave, red = c["lane"], c["wave"], c["red"]
     chunk = fx.min(wave, 6) * 4 + (lane >> 4)
     col = chunk * 128 + (lane & 15) * 8
-    first = sent_ix(0, col, t, 8, LAT)
+    first = latr_index(c, 0, col, t, 8)
     starts = [first + src * (LAT * 4) for src in range(TP)]
     vals = fx.Vector.filled(8, 0.0, fx.Float32)
     w = fx.Vector(

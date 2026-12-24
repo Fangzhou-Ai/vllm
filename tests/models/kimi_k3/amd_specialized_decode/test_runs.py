@@ -644,6 +644,19 @@ def test_ar_ahead_guards(monkeypatch):
         exit_pre=0.125, share_off=(layer.extra_peer_end()+255)//256*256+16384,
     )  # fmt: skip
     assert k.ar_ahead == 0 and run.can_ar_ahead(k)
+    lat = replace(k, lat_pair=1, ar_ahead=1, lines=True)
+    assert run.use_lat_pair(lat)
+    assert run.use_lat_pair(replace(lat, bw=1))
+    for changes in (
+        dict(lat_pair=0),
+        dict(ar_ahead=0),
+        dict(final_join=True),
+        dict(lines=False),
+        dict(opt=k.opt & ~layer.OPT_LATR4),
+    ):
+        assert not run.use_lat_pair(replace(lat, **changes))
+    with pytest.raises(ValueError, match="lat_pair"):
+        replace(k, lat_pair=2)
     for nb in range(2, 9):
         w = replace(k, bw=1, nblocks=nb, snapshot=int(nb == 8))
         assert not run.can_ar_ahead(w)
@@ -694,6 +707,23 @@ def test_ar_ahead_guards(monkeypatch):
         start, size = run.k1s_layout(new)["part"]
         assert start == 0 and run.AR_START >= 8 * 56 * 8 * 2
         assert size >= run.AR_START + 8 * run.AR_STRIDE
+
+
+def test_lat_pair_layout():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
+
+    # All source ranks and all aligned packets written by down_fold.
+    live = set()
+    for rank in range(8):
+        for t in range(8):
+            for col in range(0, moe.LAT, 8):
+                off = moe.latr_pair_ix(rank, col, t)
+                assert off % 4 == 0
+                assert off == moe.latr_pair_ix(0, col, t) + rank * 4 * moe.LAT
+                for j in range(4):
+                    assert moe.latr_pair_ix(rank, col + 2 * j, t) == off + j
+                    live.add(off + j)
+    assert live == set(range(8 * 8 * moe.LAT // 2))
 
 
 def test_ar_ahead_layout():
