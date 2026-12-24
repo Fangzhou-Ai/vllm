@@ -114,10 +114,12 @@ def test_build_overrides(monkeypatch):
         with pytest.raises(ValueError, match="VLLM_KIMI_SD_RUN_BUILD"):
             build_overrides(names)
     # the step's shape and the checks-only fields are not build knobs
-    for shape in ("tokens=8", "nblocks=3", "dbg=1", "timeline=1", "bw=1"):
+    for shape in ("tokens=8", "nblocks=3", "dbg=1", "timeline=1", "bw=1", "join=2"):
         monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", shape)
         with pytest.raises(ValueError, match="VLLM_KIMI_SD_RUN_BUILD"):
-            build_overrides(names | {"tokens", "nblocks", "dbg", "timeline", "bw"})
+            build_overrides(
+                names | {"tokens", "nblocks", "dbg", "timeline", "bw", "join"}
+            )
 
 
 @pytest.fixture
@@ -490,3 +492,35 @@ def test_dsa_final_handoff_requires_matching_consumer(monkeypatch, capturing):
     assert head.launch(None, None, prefix, blocks, marker)[2].shape == prefix.shape
     with pytest.raises(RuntimeError, match="consumer changed"):
         head.launch(None, None, prefix, blocks, runs_mod.PendingFinal(2, head))
+    _check_dsa_join()
+
+
+def _check_dsa_join():
+    """A folded producer can share a table only with the matching KDA build."""
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer, run
+
+    base = run.RunBuild(
+        tokens=8,
+        qlen=8,
+        nblocks=4,
+        state_len=10,
+        bw=1,
+        opt=layer.K2_OPT | layer.K2_OPT_MORE,
+        handoff=1,
+        dma_in=1,
+    )
+    for mode in (1, 2):
+        key = replace(base, join=mode)
+        producer = replace(run.entry_key(key), m1b_off=123456)
+        assert producer.nblocks == 3 and producer.dsa_pull == (mode == 2)
+        assert runs_mod.joined_key(base, producer, 3) == key
+        assert runs_mod.joined_key(base, producer, 1) is None
+        for change in ({"dma_in": 0}, {"bw": 0}, {"handoff": 0}):
+            assert runs_mod.joined_key(replace(base, **change), producer, 2) is None
+        for change in ({"dsa_fold": False}, {"reduce": True}, {"dsa_p": 32}):
+            other = replace(producer, **change)
+            assert runs_mod.joined_key(base, other, 2) is None
+            with pytest.raises(RuntimeError, match="build changed"):
+                runs_mod.DsaEntry.prepare(key, other, {})

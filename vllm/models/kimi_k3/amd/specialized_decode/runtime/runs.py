@@ -24,6 +24,7 @@ K2 launch a layer (``layers.WholeLayer``).
   launches), a step without a pending delta.
 """
 
+import os
 from dataclasses import fields, replace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -53,7 +54,7 @@ def run_limit() -> int:
 
 
 _NOT_OVERRIDABLE = frozenset(
-    ("tokens", "qlen", "nblocks", "state_len", "bw", "dbg", "timeline", "tiled")
+    ("tokens", "qlen", "nblocks", "state_len", "bw", "dbg", "timeline", "tiled", "join")
 )
 
 
@@ -199,11 +200,48 @@ class _Ptr:
         return self.strides[i]
 
 
+class DsaEntry(NamedTuple):
+    """Keep all dynamic tensor owners alive until the adjacent run launches."""
+
+    key: Any
+    row: list[int]
+    m1b_in: dict
+    dsa_in: dict
+
+    @classmethod
+    def prepare(cls, key, entry, params):
+        from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+        if replace(entry, m1b_off=0) != run.entry_key(key):
+            raise RuntimeError("Kimi folded DSA build changed after compilation")
+        row = run.dsa_row(key, **params)
+        return cls(key, row, params["m1b_in"], params["dsa_in"])
+
+    def prepend(self, rows):
+        from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+        # The same thread in consecutive rows must own each prefix word.
+        slot = run.ROW_FIELDS.index("slot")
+        if (
+            len(rows) not in (2, 3)
+            or rows[0][slot] != self.row[slot] + 1
+            or rows[0][run.ROW_FIELDS.index("bw")] != self.key.bw
+            or any(
+                self.row[run.ROW_FIELDS.index(name)]
+                != rows[0][run.ROW_FIELDS.index(name)]
+                for name in ("prefix", "blocks", "blk_sm", "blk_sr")
+            )
+        ):
+            raise RuntimeError("Kimi joined DSA consumer changed before launch")
+        return [self.row, *rows]
+
+
 class PendingFinal(NamedTuple):
     """A single consumer must drain this adjacent layer's sentinel region."""
 
     slot: int
     consumer: "KdaRun"
+    entry: DsaEntry | None = None
 
     def validate(self, consumer):
         if self.consumer is not consumer or self.slot + 1 != consumer.layer.layer_idx:
@@ -222,6 +260,7 @@ class KdaRun:
         self.first = layers[0].first
         # this step's launch covered the run's other layers
         self.issued = False
+        self.join_key = None
         self.table = owner.tables.take()
         self.table_rows: list[list[int]] | None = None
 
@@ -346,6 +385,13 @@ class KdaRun:
         rows = self.rows(
             step, prefix_sum, block_residual, None if pending else prefix_delta, out
         )
+        key = self.key
+        if pending and prefix_delta.entry is not None:
+            entry = prefix_delta.entry
+            if entry.key != self.join_key:
+                raise RuntimeError("Kimi DSA join was not compiled for this run")
+            rows = entry.prepend(rows)
+            key = entry.key
         if torch.cuda.is_current_stream_capturing():
             table = owner.tables.take()
             owner.tables.defer(table, rows)
@@ -355,7 +401,7 @@ class KdaRun:
                 owner.tables.write(table, rows)
                 self.table_rows = rows
         run.run_launch(
-            self.key,
+            key,
             table=table,
             nlayers=len(rows),
             k1s=owner.k1s,
@@ -623,6 +669,80 @@ def _link_handoffs(by, heads, aux, cpu):
             dsa.next_run = head
             linked.append(first - 1)
     logger.info("Kimi FINAL handoff from DSA layers %s", linked)
+
+
+def joined_key(base, entry, count: int):
+    """Build only when the exact DSA K2 can share the following KDA run."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    if (
+        count not in (2, 3)
+        or not base.handoff
+        or not base.dma_in
+        or not base.tab
+        or not base.omap
+        or base.cflag
+        or base.ent
+        or base.dbg
+        or base.timeline
+        or base.join
+        or base.nblocks <= base.bw
+    ):
+        return None
+    candidate = replace(base, join=2 if entry.dsa_pull else 1)
+    # The DCP1 combine does not use the CMB peer offset.
+    if replace(entry, m1b_off=0) != run.entry_key(candidate):
+        return None
+    return candidate
+
+
+def configure_joins(runner, by, cpu):
+    """After pull setup, compile one variant for each eligible FINAL edge."""
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.dsa import (
+        DsaM1Layer,
+        verify_on,
+    )
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import _k2_key
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_agree
+
+    enabled = (
+        os.getenv("K31_JOIN") == "1"
+        and runner.akr_k2 is None
+        and runner.k2_tl is None
+        and not runner.fault
+        and not verify_on()
+    )
+    if not tp_agree(enabled, cpu):
+        return
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    compiled = {}
+    linked: list[int] = []
+    # _link_handoffs already excluded auxiliary-state boundaries, unsupported
+    # shapes and stubs and obtained rank agreement on every next_run.
+    for i in sorted(by):
+        dsa = by[i]
+        if type(dsa) is not DsaM1Layer or dsa.next_run is None:
+            continue
+        head = dsa.next_run
+        entry = _k2_key(dsa.layer, runner, 8, False, True, dsa.key, uv_bf16=True)
+        entry = replace(entry, reduce=False, dsa_pull=runner.pull is not None)
+        key = joined_key(head.key, entry, len(head.layers))
+        if not tp_agree(key is not None, cpu):
+            continue
+        if key not in compiled:
+            try:
+                compile_run(run, key)
+                compiled[key] = True
+            except Exception as err:
+                logger.warning("Kimi joined DSA build failed at layer %d (%s)", i, err)
+                compiled[key] = False
+        if tp_agree(compiled[key], cpu):
+            head.join_key = key
+            linked.append(i)
+    logger.info(
+        "K31_JOIN compiled DSA layers %s (pull=%s)", linked, runner.pull is not None
+    )
 
 
 def install(decode, kinds: dict[int, str]) -> Runs | None:

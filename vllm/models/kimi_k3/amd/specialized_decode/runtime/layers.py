@@ -180,6 +180,7 @@ def _k2(
     dsa_in=None,
     front=None,
     defer_final=False,
+    join_key=None,
 ):
     """K2 from ``core`` (o_proj's input): ``prefix`` updated in place (written,
     when ``reset``), the MoE output returned. ``m1b_in``: ``mla_post``'s inputs,
@@ -198,7 +199,7 @@ def _k2(
     w_up = m.routed_expert_up_proj.weight
     if not getattr(m.routed_output_transform, "row_sharded", False):
         w_up = w_up.narrow(0, runner.rank * moe.UP_N, moe.UP_N)
-    out = torch.empty_like(prefix)
+    out = torch.empty_like(prefix) if join_key is None else None
     uv_bf16 = m1b_in is not None and m1b_in["w_v_scale"] is None
     key = _k2_key(
         layer,
@@ -245,9 +246,7 @@ def _k2(
             if not akr_k1k2.k2_launch(runner, key, **kw):
                 k2.k2_launch(key, **kw)
 
-    launch(
-        key,
-        tl=None if tl is None else tl.record(layer.layer_idx),
+    params = dict(
         core=core,
         w_o=layer.self_attn.o_proj.weight,
         prefix=prefix,
@@ -269,8 +268,18 @@ def _k2(
         out=out,
         layer=128 + layer.layer_idx,
         m1b_in=m1b_in,
-        m1c_in=m1c_in,
         dsa_in=dsa_in,
+    )
+    if join_key is not None:
+        from vllm.models.kimi_k3.amd.specialized_decode.runtime.runs import DsaEntry
+
+        assert defer_final and m1c_in is None and front is None and tl is None
+        return DsaEntry.prepare(join_key, key, params)
+    launch(
+        key,
+        tl=None if tl is None else tl.record(layer.layer_idx),
+        **params,
+        m1c_in=m1c_in,
         front=front,
         **runner.launch_args(),
         **runner.peer_args(),

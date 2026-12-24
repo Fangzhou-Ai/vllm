@@ -577,15 +577,20 @@ def store_core(c, h, t0, acc):
     g = [bf_lo(gw[0]), bf_hi(gw[0]), bf_lo(gw[1]), bf_hi(gw[1])]
     out = [bf16r(acc[j]) * g[j] for j in range(4)]
     if (tl < tc) & (t < s):
-        # fused into K2 (``c["core_cm"]``): read by other CTAs, device scope
-        bo.buffer_store(
-            fx.Vector.from_elements(
-                [bf16_pair(out[0], out[1]), bf16_pair(out[2], out[3])], fx.Float32
-            ),
-            rsrc(a["core"]),
-            (t * GROWS + col) // 2,
-            **({"cache_modifier": c["core_cm"]} if "core_cm" in c else {}),
-        )
+        words = [bf16_pair(out[0], out[1]), bf16_pair(out[2], out[3])]
+        if const_expr("ct" in c):
+            c["put_words"](
+                c["ct"],
+                (t * GROWS + col) // 2,
+                [words[0].bitcast(fx.Int32), words[1].bitcast(fx.Int32)],
+            )
+        else:
+            bo.buffer_store(
+                fx.Vector.from_elements(words, fx.Float32),
+                rsrc(a["core"]),
+                (t * GROWS + col) // 2,
+                **({"cache_modifier": c["core_cm"]} if "core_cm" in c else {}),
+            )
     gpu.barrier()
 
 

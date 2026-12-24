@@ -1340,11 +1340,22 @@ class DsaM1Layer(MlaOpsLayer):
             edge = PendingFinal(self.layer.layer_idx, self.next_run)
             if self.next_run.step_reason(prefix_sum, edge) is None:
                 pending = edge
+        key = pending.consumer.join_key if pending is not None else None
+        # Pull may be active only for captured steps. Preserve the separate
+        # handoff for a different interface and for core verification.
+        if key is not None and (
+            dsa_in is None
+            or ("pull_metadata" in dsa_in) != (key.join == 2)
+            or verify_on()
+        ):
+            key = None
         out = _k2(
             self.layer, self.runner, core, prefix_sum, block_residual,
             m1b_in=m1b_in, dsa=self.key, dsa_in=dsa_in,
-            defer_final=pending is not None,
+            defer_final=pending is not None, join_key=key,
         )  # fmt: skip
+        if pending is not None and key is not None:
+            return pending._replace(entry=out)
         return pending if pending is not None else out
 
     def unserved(self, step, positions, prefix_sum, block_residual, prefix_delta):

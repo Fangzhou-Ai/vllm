@@ -477,7 +477,7 @@ def stage_slice_pre(c, task, ld):
                 pre = [(rs != 0).select(dl[j], pre[j]) for j in range(4)]
         if live & is_pre:
             bo.buffer_store(bf4_words(pre), rsrc(a["prefix"]), (t * HIDDEN + col) // 2)
-        if const_expr(bw is not None):  # noqa: SIM102 (traced: `and` does not combine traced values)
+        if const_expr(bw is not None and not c.get("skip_block", False)):  # noqa: SIM102 (traced: `and` does not combine traced values)
             if live & is_pre & (bw != 0):
                 bo.buffer_store(
                     bf4_words(pre),

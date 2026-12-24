@@ -1367,7 +1367,7 @@ def _kda_run_opt_worker(
     m = _k2_inputs(rank, device)
     table = torch.zeros(run.MAX_LAYERS, run.ROW_WORDS, dtype=torch.int64, device=device)
 
-    def launch(opt, kfast, ugp=1, *, nlayers=1, dma_in=0):
+    def launch(opt, kfast, ugp=1, *, nlayers=1, dma_in=0, entry=None, join=False):
         # Regenerate the same seeded, strided states for each in-place update.
         inputs = [
             _kda_inputs(nb=4, nacc=4 + i, dim_first=False, S=8, L=8)
@@ -1384,6 +1384,8 @@ def _kda_run_opt_worker(
                 w["w_in"][:, -1024:].mul_(-1.0 if i == 1 else 0.5)
             w["prefix"] = prefix
             w["blocks"] = inputs[0]["blocks"]
+            if entry is not None:
+                w["delta"] = None
             states.extend((w["conv_state"], w["rstate"]))
             rows.append(
                 run.row_words(
@@ -1395,10 +1397,10 @@ def _kda_run_opt_worker(
                     m_ares_qk=m["ares_qk"],
                     m_in_nw=m["in_nw"],
                     out=out if i == nlayers - 1 else None,
-                    slot=i + 1,
+                    slot=i + (36 if entry is not None else 1),
+                    bw=int(entry is not None and i == 0),
                 )
             )
-        run.fill_table(table, rows)
         key = run.RunBuild(
             tokens=8,
             qlen=8,
@@ -1410,16 +1412,42 @@ def _kda_run_opt_worker(
             ugp=ugp,
             handoff=int(nlayers > 1),
             dma_in=dma_in,
+            bw=int(entry is not None),
         )
+        if entry is not None:
+            from vllm.models.kimi_k3.amd.specialized_decode.runtime import runs
+
+            producer, m1b, dsa_in = entry
+            params = dict(
+                m,
+                **mw,
+                prefix=prefix,
+                blocks=inputs[0]["blocks"],
+                out=torch.empty_like(out),
+                m1b_in=m1b,
+                dsa_in=dsa_in,
+                layer=128 + 35,
+            )
+            states.append(inputs[0]["blocks"])
+            if join:
+                key = runs.joined_key(key, producer, nlayers)
+                assert key is not None
+                desc = runs.DsaEntry.prepare(key, producer, params)
+                rows = desc.prepend(rows)
+        run.fill_table(table, rows)
         k1s = torch.zeros(run.k1s_bytes(key), dtype=torch.uint8, device=device)
         compile_run(run, key)
 
         def step():
             runner.step_begin()
+            if entry is not None and not join:
+                layer.k2_launch(
+                    producer, **params, **runner.launch_args(), **runner.peer_args()
+                )
             run.run_launch(
                 key,
                 table=table,
-                nlayers=nlayers,
+                nlayers=len(rows),
                 k1s=k1s,
                 **runner.launch_args(),
                 **runner.peer_args(),
@@ -1460,6 +1488,63 @@ def _kda_run_opt_worker(
     ref = opt & ~(layer.OPT_DOWN_PACK | layer.OPT_LATR4)
     want = launch(ref, kfast=3, ugp=6, nlayers=3)
     got = launch(opt, kfast=3, ugp=6, nlayers=3, dma_in=1)
+    for i, (a, b) in enumerate(zip(got, want)):
+        assert torch.equal(a, b), i
+
+    # Folded DSA at layer 35 precedes a block write. The entry producer
+    # reads three blocks, the KDA consumer writes and then uses a fourth.
+    from tests.models.kimi_k3.amd_specialized_decode.test_dsa_numerics import (
+        BS,
+        TOPK,
+        _paged,
+        _q,
+        _scale,
+        _w_uv,
+    )
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_attn
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import compile_build
+
+    producer = layer.K2Build(
+        tokens=8,
+        nblocks=3,
+        opt=opt,
+        reduce=False,
+        m1b_qlen=8,
+        m1b_splits=16,
+        m1b_off=runner.mla_post_off,
+        uv_bf16=True,
+        dsa=2,
+        dsa_p=16,
+        dsa_fold=True,
+        dsa_ib=3,
+    )
+    compile_build(producer)
+    g = torch.Generator().manual_seed(600 + rank)
+    kv, bt, topk, iptr = _paged(80, 80, [TOPK] * 8, g)
+    dsa_in = dict(
+        q=_q(g),
+        kv=kv,
+        iptr=iptr,
+        scale=_scale(),
+        bt=bt,
+        topk=topk,
+        bsr=80,
+        bs=BS,
+    )
+    so, sl = dsa_attn.partial_shapes(layer.dsa_build(producer))
+    qsl = torch.tensor([0, 8], dtype=torch.int32, device=device)
+    m1b = dict(
+        o=torch.empty(so, dtype=bf, device=device)[0],
+        lse=torch.empty(sl, device=device)[0],
+        seq_lens=qsl,
+        qsl=qsl,
+        w_v=_w_uv(g).transpose(1, 2),
+        w_v_scale=None,
+        gate=torch.sigmoid(torch.randn(8, 1536, generator=g)).to(device, bf),
+    )
+    entry = (producer, m1b, dsa_in)
+    want = launch(opt, kfast=3, ugp=6, nlayers=3, dma_in=1, entry=entry)
+    got = launch(opt, kfast=3, ugp=6, nlayers=3, dma_in=1, entry=entry, join=True)
     for i, (a, b) in enumerate(zip(got, want)):
         assert torch.equal(a, b), i
 

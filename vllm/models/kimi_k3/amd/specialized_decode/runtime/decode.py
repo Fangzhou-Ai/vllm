@@ -318,8 +318,10 @@ class SpecializedDecode:
         self.runs = install_runs(self, kinds)
         if 8 in dsa and runner.dcp == 1 and runner.world == 8:
             from .pull import configure
+            from .runs import configure_joins
 
             configure(runner, self.kernels[8], tp.cpu_group)
+            configure_joins(runner, self.kernels[8], tp.cpu_group)
         self.failstop = FailStop(
             runner.health[FAILED : FAILED + 1], runner.rank, tp.world_size, tp.cpu_group
         )

@@ -485,6 +485,9 @@ class RunBuild:
     # C1: pair the K1 projections and prefetch the last BF16 chunks
     # during the preceding layer's K2 routing window.
     dma_in: int = 0
+    # 1 or 2 prepends a folded DSA K2 row with ordinary or pulled indices.
+    # Only the runtime may enable it, after verifying the adjacent pair.
+    join: int = 0
 
     def __post_init__(self):
         if self.tokens != 8 or self.qlen != 8 or self.state_len != 10:
@@ -1302,6 +1305,186 @@ def k2_body(c, key):
         rocdl.s_waitcnt(vmcnt=0)
 
 
+# The K1-only words of the first row alias DSA/M1b launch fields. The row's
+# K2 words stay in their usual places. M1b at DCP1 uses dense partials.
+_DSA_SLOTS = (
+    "ares_nw",
+    "ares_qk",
+    "in_nw",
+    "w_in",
+    "w_fb",
+    "conv_w",
+    "conv_st",
+    "a_log",
+    "dt_bias",
+    "on_w",
+    "rstate",
+    "st_idx",
+    "num_acc",
+    "cs_seq",
+    "cs_dim",
+    "cs_tok",
+)
+
+
+def entry_key(key):
+    """The folded, BF16 W_UV, no-final-reduce DSA K2 of the entry row."""
+    return k2.K2Build(
+        tokens=8,
+        nblocks=key.nblocks - key.bw,
+        opt=key.opt,
+        eps=key.m_eps,
+        out_eps=key.m_out_eps,
+        ln_eps=key.ln_eps,
+        reduce=False,
+        m1b_qlen=8,
+        m1b_ranks=1,
+        m1b_splits=16,
+        dsa=2,
+        dsa_p=16,
+        dsa_fold=True,
+        dsa_ib=3,
+        dsa_pull=(key.join == 2),
+        uv_bf16=True,
+    )
+
+
+def dsa_row(
+    key,
+    *,
+    prefix,
+    blocks,
+    ares_nw,
+    ares_qk,
+    in_nw,
+    m1b_in,
+    dsa_in,
+    layer,
+    core=None,
+    out=None,
+    **weights,
+):
+    """Encode an entry K2 layer. core and out stay internal until its successor."""
+    assert key.join in (1, 2) and key.tokens == key.qlen == 8
+    assert m1b_in is not None and dsa_in is not None
+    assert 128 <= layer < 256 and m1b_in["w_v_scale"] is None
+    assert m1b_in["o"].dtype == torch.bfloat16 and blocks.size(1) >= key.nblocks
+    dk = entry_key(key)
+    wa = k2.m1b.host_args(1, **m1b_in)
+    fields = [wa[i] for i in (0, 3, 8, 9, 10, 15)] + k2.dsa_args(dk, m1b_in, dsa_in)
+    assert len(fields) == len(_DSA_SLOTS)
+    v = {k: 0 for k in ROW_FIELDS}
+    assert set(weights) == {
+        "w_o",
+        "w_gate",
+        "bias",
+        "w_ld",
+        "w_sgu",
+        "w_sd",
+        "w13",
+        "w13s",
+        "w2",
+        "w2s",
+        "ln_w",
+        "w_up",
+    }
+    v.update({name: value.data_ptr() for name, value in weights.items()})
+    v.update(
+        prefix=prefix.data_ptr(),
+        blocks=blocks.data_ptr(),
+        blk_sm=blocks.stride(0),
+        blk_sr=blocks.stride(1),
+        m_ares_nw=ares_nw.data_ptr(),
+        m_ares_qk=ares_qk.data_ptr(),
+        m_in_nw=in_nw.data_ptr(),
+        slot=layer - 128,
+        skip_k1=1,
+    )
+    v.update(zip(_DSA_SLOTS, fields))
+    return [v[name] for name in ROW_FIELDS] + [0] * (ROW_WORDS - len(ROW_FIELDS))
+
+
+@traced
+def dsa_entry(env, key):
+    """The top 128 CTAs produce split partials; 48 tasks merge into tagged CT."""
+    dk = entry_key(key)
+    attn = k2.dsa_build(dk)
+    _, cta0 = k2.dsa.geometry(attn)
+    assert cta0 == 128
+    tid, bid = fx.thread_idx.x, fx.block_idx.x
+    slot = ent32(env, _AT["slot"] // 8)
+    mb = Mailbox(
+        env["tagbase"] + (128 + slot), env["health"], env["alarm"], region_ids(REGIONS)
+    )
+    # Reuse 128 tagged pairs at the start of K1 scratch. These are
+    # unused until the next row consumes FINAL, which depends on the
+    # full core and all ARDY producers. Their address is block-count
+    # independent, including across a block-write seam.
+    part, capacity = k1s_layout(key)["part"]
+    assert capacity >= 128 * 8
+    ardy = sreg(env["k1s"], part, "ardy")
+    ct = sreg(env["k1s"], k1s_layout(key)["ct"][0], "ct")
+
+    def p(i):
+        return ent64(env, _AT[_DSA_SLOTS[i]] // 8)
+
+    def n(i):
+        return ent32(env, _AT[_DSA_SLOTS[i]] // 8)
+
+    if bid >= cta0:
+        dargs = {
+            "q": p(6),
+            "stride_q": k2.dsa.NH * k2.dsa.ENTRY,
+            "stride_qh": k2.dsa.ENTRY,
+            "kv": p(7),
+            "idx": p(8),
+            "iptr": p(9),
+            "topk": p(8),
+            "topk_st": k2.dsa.TOPK,
+            "bt": p(12),
+            "bt_st": n(13),
+            "part_o": p(0),
+            "part_lse": p(1),
+            "c_log2": n(10),
+            "idx_bytes": n(11),
+            "bsr": n(14),
+            "bsm": p(15),
+        }
+        k2.dsa_stage(
+            {"put": mb.put, "ardy": ardy}, attn, bid - cta0, tid, env["dlds"], dargs
+        )
+    if bid < NA:
+        m = {
+            "S": 8,
+            "Q": 8,
+            "R": 1,
+            "TC": k2.m1b_ctok(dk),
+            "src": "dsa",
+            "uv": "bf16",
+            "splits": 16,
+            "part_fp32": False,
+            "bid": bid,
+            "tid": tid,
+            "wave": tid // 64,
+            "lane": tid % 64,
+            "ct": ct,
+            "put_words": mb.put_words,
+            "poll": mb.poll,
+            "ardy": ardy,
+            "lat": env["mlat"],
+            "cw": env["mcw"],
+            "args": {
+                "o": p(0),
+                "lse": p(1),
+                "w_v": p(2),
+                "wv_sh": n(3),
+                "wv_sn": n(4),
+                "gate": p(5),
+            },
+        }
+        k2.m1b.combine_tasks(m, NA)
+
+
 _BUILDS: dict = {}
 
 
@@ -1316,6 +1499,13 @@ def build(key: RunBuild):
     assert k2.k2_sent(kk2) and (key.opt & k2.OPT_SENT_FINAL)
     assert s <= 8 or (key.opt & k2.OPT_FIN_ONE)
     assert key.late in (0, 1, 2)
+    if key.join:
+        assert key.join in (1, 2) and s == L == 8
+        assert key.handoff and key.dma_in and key.tab and key.omap
+        assert not key.cflag and not key.ent and not key.timeline
+        assert key.opt & k2.OPT_PRELOAD and key.opt & k2.OPT_WAITS
+        assert key.bw in (0, 1) and key.nblocks > key.bw
+        k2.dsa.check(k2.dsa_build(entry_key(key)))
     if key.dma_in:
         # A skipped K1 cannot consume the first row's transfers. Delayed
         # in_proj and the CTA-wide X wait use a different schedule.
@@ -1432,6 +1622,17 @@ def build(key: RunBuild):
         ol: fx.Array[fx.Float32, L * VCH, 16]
         beta: fx.Array[fx.Float32, 16, 16]
 
+    dbytes = k2.dsa.lds_bytes(k2.dsa_build(entry_key(key))) if key.join else 1
+
+    @fx.struct
+    class DsaLds:
+        raw: fx.Array[fx.Uint8, dbytes, 16]
+
+    @fx.struct
+    class M1bLds:
+        lat: fx.Array[fx.Int32, k2.m1b.TT * k2.m1b.LROW, 16]
+        cw: fx.Array[fx.Float32, k2.m1b.TT * (k2.m1b.WMAX + k2.m1b.KVL), 16]
+
     # a CTA is in one layer's K1 role or in its K2 at a time
     @fx.union
     class MainLds:
@@ -1439,6 +1640,8 @@ def build(key: RunBuild):
         attn: K1AttnLds
         gemv: K1GemvLds
         kda: K1KdaLds
+        dsa: DsaLds
+        m1b: M1bLds
 
     # what outlives a role: the stamps, the reductions' scratch, the hand-off
     @fx.struct
@@ -1466,6 +1669,7 @@ def build(key: RunBuild):
         f"_xb{key.xb}n{key.xbn}_pre{key.pre}_oh{key.ohold}_xn{key.xnap}_om{key.omap}_wv{key.wv}_kd{key.kdr}_ug{key.ugp}_fw{key.fw}_nw{key.nwp}_sd{key.std}_gx{key.gx}"
         + (f"_kf{key.kfast}" if key.kfast else "")
         + ("_dma" if key.dma_in else "")
+        + (f"_join{key.join}" if key.join else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (f"_hf{key.handoff}" if key.handoff else "")
         + (f"_ln{lean_of(key)}" if lean_of(key) else "")
@@ -1582,7 +1786,7 @@ def build(key: RunBuild):
             c1["wgt"] = sreg(k1s, lay1["wg1"][0], "wg1")
             c1["wst"] = wgt_stride(key)
         c1["waits"] = bool(waits_of(key) & 2)
-        if const_expr(key.dma_in):  # noqa: SIM102 - compile-time guard
+        if const_expr(key.dma_in and not key.join):  # noqa: SIM102
             # Use the actual table row even on a previous-FINAL handoff.
             if li == 0:
                 dma_prime(c1, key, c1["args"]["w_in"], c1["dma"])
@@ -1743,9 +1947,17 @@ def build(key: RunBuild):
                 c["wgt"] = sreg(k1s, lay1["wg2"][0], "wg2")
                 c["wst"] = wgt_stride(key)
             c.update(ch)
+            if key.join and key.bw:
+                # DSA immediately before a block-write KDA sees one fewer
+                # source. Keep identical owner threads without writing a block.
+                c["bw"] = (li == 0).select(fx.Int32(1), fx.Int32(0))
+                c["skip_block"] = True
             return c
 
-        if const_expr(key.ent):
+        if const_expr(key.join):  # noqa: SIM102 - compile-time guard
+            if li > 0:
+                k1_body(c1, ch, cp, key, li)
+        elif const_expr(key.ent):
             if ent32(env, r0 + _AT["skip_k1"] // 8) == 0:
                 k1_body(c1, ch, cp, key, li)
         elif const_expr(key.handoff):
@@ -1898,6 +2110,11 @@ def build(key: RunBuild):
             gpu.barrier()
             if tid == 0:
                 fx.ptr_store(memrealtime(), tls + (TL_RUN + 9))
+        if const_expr(key.join):
+            env["dlds"] = main.dsa.peek().raw.ptr
+            env["mlat"] = main.m1b.peek().lat.ptr
+            env["mcw"] = main.m1b.peek().cw.ptr
+            dsa_entry(env, key)
         li = fx.Int32(0)
         while li < nlayers:
             layer_iter(env, li)
@@ -2084,6 +2301,7 @@ def run_launch(
     ``layer.k2_launch``'s. ``tl``: a timeline build's
     [BLOCKS, MAX_LAYERS * TL_POINTS] int64 record."""
     assert 1 <= nlayers <= MAX_LAYERS
+    assert not key.join or nlayers in (3, 4)
     assert k2.SENT_READY and k2.TAG_READY, "the runner's peer / tag regions"
     assert k1s.numel() * k1s.element_size() >= k1s_bytes(key)
     f = build(key)
