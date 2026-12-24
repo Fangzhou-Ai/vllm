@@ -75,6 +75,7 @@ from .ops.fp4_indexer_prefill import (
     prefill_workspace_bytes,
 )
 
+_COMPACT_TOPK = os.getenv("K31_COMPACT_TOPK") == "1"
 _DIRECT_INDEX = os.getenv("K31_INDEX_DIRECT") == "1"
 _SHARD_INDEXER = os.environ.get("K31_INDEX_TP8") == "1"
 logger = init_logger(__name__)
@@ -289,7 +290,7 @@ def _sampled_serves(rows, width, k, device_index):
     )
 
 
-def _select(logits, lengths, out, values=None):
+def _select(logits, lengths, out, values=None, *, shard_model_len=0):
     from vllm.models.kimi_k3.amd.specialized_decode.levers import (
         SAMPLED_TOPK,
         lever_on,
@@ -303,6 +304,16 @@ def _select(logits, lengths, out, values=None):
         and logits.stride(1) == 1
         and _sampled_serves(rows, logits.stride(0), k, logits.get_device())
     ):
+        if _COMPACT_TOPK and shard_model_len == 1048576:
+            from .compact_topk import try_select
+
+            if try_select(logits, lengths, out):
+                logger.info_once(
+                    "Kimi-K3.1 TP8 mid16 top-k active at pitch %d", logits.stride(0)
+                )
+                return
+            logger.warning_once("Kimi-K3.1 mid16 unavailable, using sampled top-k")
+
         from aiter.ops.topk import top_k_per_row_prefill_sampled
 
         starts, scratch = _sampled_buffers(logits.device, rows, logits.stride(0), k)
@@ -363,7 +374,7 @@ def _score_shard(q_payload, q_scales, cache, weights, table, starts, ends, rank)
     )
 
 
-def _gather_selected(group, logits, ends, selected):
+def _gather_selected(group, logits, ends, selected, max_model_len):
     """Write the eight disjoint rows straight to the shared top-k buffer.
 
     AITER sampled selection writes -1 into every unused slot, even on a
@@ -397,7 +408,7 @@ def _gather_selected(group, logits, ends, selected):
     local = torch.empty_like(selected[:1])
     if not comm.should_custom_ag(local):
         return False
-    _select(logits, ends, local)
+    _select(logits, ends, local, shard_model_len=max_model_len)
     # Same registration protocol and bitwise int32 view as AITER's
     # custom_all_gather, with a caller-owned destination.
     gather = impl.all_gather_unreg
@@ -413,7 +424,9 @@ def _gather_selected(group, logits, ends, selected):
     return True
 
 
-def _select_shard(quantized, cache, weights, table, starts, ends, selected):
+def _select_shard(
+    quantized, cache, weights, table, starts, ends, selected, max_model_len=0
+):
     from vllm.distributed import get_tp_group
 
     from .specialized_decode.levers.tpgather import all_gather_last
@@ -425,12 +438,12 @@ def _select_shard(quantized, cache, weights, table, starts, ends, selected):
     payload, scales = quantized
     logits = _score_shard(payload, scales, cache, weights, table, starts, ends, rank)
     if _DIRECT_INDEX and _gather_selected(
-        group, logits, ends[rank : rank + 1], selected
+        group, logits, ends[rank : rank + 1], selected, max_model_len
     ):
         logger.info_once("Kimi-K3.1 TP8 gathered index rows directly into top-k buffer")
         return True
     local = selected[rank : rank + 1]
-    _select(logits, ends[rank : rank + 1], local)
+    _select(logits, ends[rank : rank + 1], local, shard_model_len=max_model_len)
     selected.copy_(all_gather_last(local).view_as(selected))
     logger.info_once("Kimi-K3.1 indexer sharded over 8 TP ranks, 1 causal row per rank")
     return True
@@ -646,6 +659,7 @@ def _fp4_indexer(
                     starts,
                     row_ends,
                     selected,
+                    max_model_len=max_model_len,
                 )
             ):
                 continue
