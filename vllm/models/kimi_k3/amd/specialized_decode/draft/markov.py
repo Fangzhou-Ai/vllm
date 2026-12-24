@@ -102,7 +102,8 @@ def _w_chunk(
 @triton.jit
 def _block_key(
     wa, wb, wc, wd, prev, w1_ptr, base_ptr, vl, vmask, v, tok0, seed, pos, temp,
-    GREEDY: tl.constexpr, RANK: tl.constexpr, K_CHUNK: tl.constexpr, BLOCK: tl.constexpr,
+    GREEDY: tl.constexpr, RANK: tl.constexpr, K_CHUNK: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):  # fmt: skip
     """The step kernel's arithmetic for one block (its K chunks in order, its
     bf16 roundings) -> (the packed key, the bf16 logits)."""
@@ -140,10 +141,17 @@ def _block_key(
     return _pack_key(value.to(tl.float32), tok0 + idx), logits
 
 
+# The 160-program TP8 chain keeps one 128-row tile per program.
+# Extra waves split rows while the 128-column reductions stay within
+# each wave. Every lane participates in the generation vote.
+CHAIN_WARPS = 8
+_CHAIN_THREADS = tl.constexpr(64 * CHAIN_WARPS)
+
+
 @triton.jit
 def _rank_keys(local, tag, N: tl.constexpr):
-    # Vote with all four waves. Never enter the next GEMV with a stale key.
-    tx = tl.arange(0, 256)
+    # Keep the whole program in the poll until all live keys are current.
+    tx = tl.arange(0, _CHAIN_THREADS)
     mask = tx < N
     addr = local + tx
     data = tl.load(addr, mask=mask, other=0, cache_modifier=".cv")

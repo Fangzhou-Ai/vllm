@@ -626,6 +626,7 @@ def _run_tp(
     chain = direct and inbox.numel() == 6 * 256
     if chain and packed and w1.shape[1] == 512 and w2.shape[1] == 512:
         from vllm.models.kimi_k3.amd.specialized_decode.draft.markov import (
+            CHAIN_WARPS,
             _k31_markov_chain,
         )
 
@@ -633,7 +634,8 @@ def _run_tp(
         _k31_markov_chain[(160,)](
             inbox, peers, epoch, slots, spec.input_buffers.input_ids, spec._anchor_idx,
             tokens, w1, w2, base_logits, base_logits.stride(1), idx_map,
-            sample_pos, spec.temperature, spec.seeds, loc, tp_rank, num_warps=4,
+            sample_pos, spec.temperature, spec.seeds, loc, tp_rank,
+            num_warps=CHAIN_WARPS,
         )  # fmt: skip
     else:
         # Different layouts cannot alternate in the same IPC region.
