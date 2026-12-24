@@ -487,6 +487,171 @@ def test_draft_post_tp8_matches_vllm_ops_and_replays(
     multi_process_parallel(monkeypatch, 8, 1, _post_worker)
 
 
+@ray.remote(num_gpus=1, max_calls=1)
+@torch.inference_mode()
+def _stack_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    device = _init_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
+
+    from vllm.models.kimi_k3.amd.ops import flydsl_swa_gqa as swa
+    from vllm.models.kimi_k3.amd.specialized_decode.draft import kernel as dk
+    from vllm.models.kimi_k3.amd.specialized_decode.draft.runtime import DraftRunner
+    from vllm.models.kimi_k3.amd.specialized_decode.draft.stack import DraftStack
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.abi import PEER_HEAD
+
+    s, layers, blocks = 7, 5, 4096 // BS
+    runner = DraftRunner(device, INTER)
+    weights = [_weights(rank, device, i + 1) for i in range(layers)]
+    head = [_pre_inputs(rank, device, s, i + 1) for i in range(layers)]
+    _, embedding = _inputs(rank, device, s)
+    first_norm = torch.ones(dk.HIDDEN, dtype=bf, device=device)
+    pages = torch.Generator(device=device).manual_seed(1776)
+    shard = torch.Generator(device=device).manual_seed(765 + rank)
+    bt = torch.empty(1, blocks, device=device, dtype=torch.int32)
+    sl = torch.empty(1, device=device, dtype=torch.int32)
+    qsl = torch.tensor([0, s], device=device, dtype=torch.int32)
+    pos = torch.arange(s, device=device)
+    slots = torch.empty_like(pos)
+    # Layers interleaved per physical page, distinct scales for K and V.
+    shape = (blocks, layers, BS, dk.KV_HEADS, 2 * dk.HEAD_DIM)
+    seed = (
+        torch.randn(shape, generator=shard, device=device)
+        .mul_(2)
+        .to(torch.float8_e4m3fn)
+    )
+    cache, ref_cache = seed.clone(), seed.clone()
+    ref_head = []
+    for i, h in enumerate(head):
+        h.update(
+            slots=slots,
+            positions=pos,
+            kv=cache[:, i].transpose(1, 2),
+            k_scale=torch.tensor((i + 1) / 8, device=device),
+            v_scale=torch.tensor((i + 2) / 7, device=device),
+        )
+        ref_head.append(
+            dict(
+                h,
+                kv=ref_cache[:, i].transpose(1, 2),
+                q_out=torch.empty_like(h["q_out"]),
+            )
+        )
+    metadata = [(bt, sl, qsl)] * layers
+    first = replace(_key(s, post=False, pre=True), kv_fp8=True)
+    middle = replace(_key(s, pre=True), kv_fp8=True)
+    last = _key(s)
+    stack = DraftStack(
+        runner, middle, [dict(w, w_qkv=h["w_qkv"]) for w, h in zip(weights, head)]
+    )
+    stack.compile()
+    # Keep JIT time outside every inter-rank device wait.
+    with monkeypatch.context() as mp:
+        mp.setenv("COMPILE_ONLY", "1")
+        for key in (first, middle, last):
+            dk.build(key)(*[0] * len(dk.ABI.names), stream=torch.cuda.current_stream())
+    swa.flydsl_swa_gqa_warmup(device, dk.KV_HEADS, 2048, seed.dtype, rows=(s,))
+    ao = [torch.empty_like(h["q_out"]) for h in head]
+    res = [torch.empty_like(embedding) for _ in head]
+    out = torch.empty_like(embedding)
+
+    def reference():
+        runner.step_begin()
+        dk.draft_post_launch(
+            first,
+            res_in=embedding,
+            w_nn=first_norm,
+            pre=ref_head[0],
+            slot=0,
+            **runner.args(),
+        )
+        for i, h in enumerate(ref_head):
+            swa.flydsl_swa_gqa_fwd(
+                h["q_out"],
+                h["kv"],
+                bt,
+                sl,
+                qsl,
+                s,
+                ao[i],
+                0.125,
+                2048,
+                h["k_scale"],
+                h["v_scale"],
+            )
+            final = i + 1 == layers
+            dk.draft_post_launch(
+                last if final else middle,
+                attn=ao[i].view(s, -1),
+                res_in=res[i - 1] if i else embedding,
+                res_out=res[i],
+                out=out if final else None,
+                pre=None if final else ref_head[i + 1],
+                slot=i + 1,
+                **weights[i],
+                **runner.args(),
+            )
+
+    def forward():
+        runner.step_begin()
+        return stack.forward(embedding, first_norm, head, metadata)
+
+    def check_runner():
+        torch.accelerator.synchronize()
+        assert not runner.health.any() and not runner.flags.any()
+        assert (runner.peers.bytes[PEER_HEAD : runner.markov_off] == 255).all()
+        dist.barrier()
+
+    # Capture once after the first eager pass. Change metadata and shuffle
+    # physical pages in place. 65 and 2051 put the seven fresh rows across
+    # a page boundary. The last replay drops back from 33 splits to one.
+    graph = torch.cuda.CUDAGraph()
+    for case, length in enumerate((3555, 7, 65, 2048, 2051, 2055, 4096, 19)):
+        bt[0].copy_(torch.randperm(blocks, generator=pages, device=device))
+        sl.fill_(length)
+        pos.copy_(torch.arange(length - s, length, device=device))
+        slots.copy_(bt[0, pos // BS].long() * BS + pos % BS)
+        for kv in (cache, ref_cache):
+            kv.view(torch.uint8).copy_(seed.view(torch.uint8))
+        for i, h in enumerate(head):
+            h["q_out"].fill_(float("nan"))
+            stack.ao[i].fill_(float("nan"))
+            stack.res[i].fill_(float("nan"))
+        stack.out.fill_(float("nan"))
+        dist.barrier()
+        reference()
+        check_runner()
+        if case == 0:
+            got = forward()
+        else:
+            if case == 1:
+                with torch.cuda.graph(graph):
+                    got = forward()
+            graph.replay()
+        check_runner()
+        assert got.isfinite().all()
+        assert torch.equal(got, out), (rank, length, "output")
+        for i, h in enumerate(head):
+            assert torch.equal(h["q_out"], ref_head[i]["q_out"]), (rank, length, i, "Q")
+            assert torch.equal(stack.ao[i].view_as(ao[i]), ao[i]), (
+                rank,
+                length,
+                i,
+                "SWA",
+            )
+            assert torch.equal(stack.res[i], res[i]), (rank, length, i, "residual")
+        assert torch.equal(cache.view(torch.uint8), ref_cache.view(torch.uint8)), (
+            rank,
+            length,
+            "KV bytes",
+        )
+
+
+@needs_gfx950
+@multi_gpu_test(num_gpus=8)
+def test_draft_stack_tp8_fp8_swa_replay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The five-layer stack matches stock heads, SWA and tails exactly."""
+    multi_process_parallel(monkeypatch, 8, 1, _stack_worker)
+
+
 # ---------------------------------------------------------------- Markov
 VOCAB = 163840
 NSPEC = 7

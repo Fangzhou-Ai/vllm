@@ -1,0 +1,987 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""One TP8 launch for all five DSpark GQA decoder layers at seven rows.
+
+The first iteration prepares layer zero's Q and KV. Each following
+iteration consumes them in a 2048-key sliding window, executes the dense
+tail and starts the next head. The last iteration ends with RMSNorm.
+The two all-reduces per layer reuse the single-layer peer protocol.
+Separate tagged scratch regions permit CTAs to overlap adjacent layers.
+All 256 workgroups must be resident, as for the target decoder.
+"""
+
+import hashlib
+import os
+from pathlib import Path
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+import torch
+from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl.expr import arith, gpu, range_constexpr, rocdl
+from flydsl.expr import math as fmath
+from flydsl.expr.typing import Int32, Int64, T
+
+from vllm.models.kimi_k3.amd.ops.flydsl_swa_gqa_gfx950 import _fp8x16_to_bf16
+from vllm.models.kimi_k3.amd.specialized_decode.draft import kernel as dk
+from vllm.models.kimi_k3.amd.specialized_decode.draft.kernel import (
+    HEAD0,
+    HEAD_DIM,
+    HIDDEN,
+    KSPLIT,
+    KV_HEADS,
+    LDS_PAD,
+    LOG2E,
+    MAX_S,
+    NHEAD,
+    NR,
+    NW,
+    OK,
+    PAIRS,
+    Q_HEADS,
+    QK_K,
+    ROWS,
+    TL_POINTS,
+    TP,
+    DraftPostBuild,
+    build_x,
+    check,
+    finish_head,
+    gu_split,
+    gu_tasks,
+    launch_parity,
+    norm_parts,
+    peer_half_bytes,
+    peer_layout,
+    reduce_add,
+    row_loads,
+    rows_store,
+    store_act,
+    store_part,
+    wait_flags,
+    wait_rstd,
+)
+from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.kda import step_tag
+from vllm.models.kimi_k3.amd.specialized_decode.mono.common.debug import (
+    region_ids,
+    stamp,
+    stamp_begin,
+)
+from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
+    CM_DEV,
+    CM_NT,
+    CM_SYS,
+    bf2_f32,
+    bf16_pair,
+    bf16_round,
+    butterfly,
+    hw_exp2,
+    lane_gather,
+    ld_i32,
+    lds_bytes,
+    load_ptr64,
+    readlane,
+    row_sum,
+    rsrc,
+    traced,
+    uniform,
+    xshfl,
+)
+from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
+    BLOCKS,
+    LDS_BYTES,
+    THREADS,
+    WAVES,
+    key_tuple,
+    pair_layout,
+    source_digest,
+)
+from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ranks import peer_bases
+from vllm.models.kimi_k3.amd.specialized_decode.mono.common.sync import (
+    Mailbox,
+    preg,
+    publish,
+    sent_word,
+    shift,
+    sreg,
+)
+from vllm.models.kimi_k3.amd.specialized_decode.mono.run import lane_iota
+from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import gemv
+from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import pack
+from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
+from vllm.v1.attention.ops.flydsl_kernels.mma_utils import mma
+
+REGIONS = dk.REGIONS + ("srdy", "ardy")
+_SOURCES = hashlib.sha256(
+    Path(__file__).read_bytes()
+    + dk._SOURCES.encode()
+    + source_digest("run.py").encode()
+).hexdigest()[:16]
+_STREAM = fx.Stream(None)
+
+# SWA decode for one seven-row request. Each of 66 CTAs owns a KV
+# head / 64-key split. Three independent waves score 16 query columns
+# each. Rows, tiles, FP8 expansion and MFMA order follow flydsl_swa_gqa.
+SW_NS = 33
+SW_NP = 48
+SW_K = KV_HEADS * SW_NS
+SW_N = Q_HEADS * 8
+
+
+def sw_vec(addr, off):
+    return fx.Vector(
+        bo.buffer_load(rsrc(addr), off, vec_width=4, dtype=T.i32, cache_modifier=CM_DEV)
+    )
+
+
+@traced
+def sw_gather(c, a, sl, nq, t0, kvh):
+    # One 1 KiB E4M3 tile per wave, waves 0..3 load K and 4..7 load V.
+    # The K lanes are already in MFMA order. Widen once for all 3 Q tiles.
+    lane, wave, tid = c["lane"], c["wave"], c["tid"]
+    j = wave % 4
+    is_k = wave < 4
+    tb = fx.min(t0 + j, (sl - 1) >> 4) * 16
+    bs = a["cache_bs"]
+    lb = tb // bs
+    slot = tb - lb * bs
+    page = uniform(ld_i32(a["bt"], lb))
+    base = a["cache"] + fx.Int64(fx.Uint32(page)) * fx.Int64(a["cache_s0"])
+    base = base + fx.Int64(kvh * a["cache_s1"])
+    tok = is_k.select(lane % 16, lane // 4)
+    dim = is_k.select(lane // 16, (lane % 4) + 4)
+    off = ((slot + tok) * a["cache_s2"] + dim * 16) // 4
+    # Slots touched by this draft block may span two 64-key splits.
+    # All CTA waves choose the same branch, including the clamped tail.
+    if (t0 + 4) * 16 > sl - nq:
+        if tid < 2:
+            c["poll"]([(a["pending"], 12 + kvh + 2 * tid, 1)])
+        gpu.barrier()
+    raw = sw_vec(base, off)
+    lo, hi = _fp8x16_to_bf16([raw[t] for t in range(4)])
+    # K: two 64-lane b128 arrays. V: contiguous 32-byte records per lane
+    # for read_tr16. Each wave owns exactly 2048 bytes.
+    ptr = c["xl"] + wave * 512
+    dst = ptr + is_k.select(lane * 4, lane * 8)
+    fx.ptr_store(lo.bitcast(fx.Int32), dst)
+    fx.ptr_store(hi.bitcast(fx.Int32), dst + is_k.select(fx.Int32(256), fx.Int32(4)))
+    if tid < 6:
+        c["poll"]([(a["pending"], kvh * 6 + tid, 1)])
+    gpu.barrier()
+
+
+@traced
+def sw_tile(c, a, q0, nq, sl, t0, kvh, sp):
+    lane, wave = c["lane"], c["wave"]
+    col, g = lane % 16, lane // 16
+    n = wave * 16 + col
+    row = n // 6
+    hh = n - row * 6
+    row_c = (row < nq).select(row, 0)
+    qo = ((q0 + row_c) * OK + (kvh * 6 + hh) * 64 + g * 16) // 2
+    qa = sw_vec(a["query"], qo).bitcast(fx.BFloat16)
+    qb = sw_vec(a["query"], qo + 4).bitcast(fx.BFloat16)
+    sc = fx.Float32(0.125 * LOG2E) * ld_i32(a["ks"], 0).bitcast(fx.Float32)
+    pos = sl - nq + row
+    vt, vp = lane // 4, lane % 4
+    v_bytes = fx.recast_iter(fx.Uint8, c["xl"] + 2048)
+    ks = []
+    for i in range_constexpr(4):
+        ptr = c["xl"] + i * 512 + lane * 4
+        typ = fx.Vector.make_type(4, fx.Int32)
+        ka = fx.Vector(fx.ptr_load(ptr, result_type=typ)).bitcast(fx.BFloat16)
+        kb = fx.Vector(fx.ptr_load(ptr + 256, result_type=typ)).bitcast(fx.BFloat16)
+        ks.append((ka, kb))
+    qk = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 32, fx.BFloat16))
+    pv = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 16, fx.BFloat16))
+    zero = fx.Vector.filled(4, 0.0, fx.Float32)
+    neg = fx.Float32(float("-inf"))
+    mx = neg
+    scores = []
+    for i in range_constexpr(4):
+        ka, kb = ks[i]
+        score = mma(qk, mma(qk, zero, ka, qa), kb, qb) * sc
+        vals = []
+        for j in range_constexpr(4):
+            tok = (t0 + i) * 16 + g * 4 + j
+            vals.append(((tok <= pos) & (tok > pos - 2048)).select(score[j], neg))
+        v = fx.Vector.from_elements(vals, fx.Float32)
+        mx = fx.max(mx, v.reduce(fx.ReductionOp.MAX))
+        scores.append(v)
+    mx = fx.max(mx, mx.shuffle_xor(16, 64))
+    mx = fx.max(mx, mx.shuffle_xor(32, 64))
+    safe = (mx > neg).select(mx, fx.Float32(0.0))
+    acc = [zero for _ in range(4)]
+    lsum = fx.Float32(0.0)
+    for i in range_constexpr(4):
+        v_ops = []
+        for h in range_constexpr(4):
+            p = fx.to_llvm_ptr(v_bytes + (vt * 128 + vp * 8 + i * 2048 + h * 32))
+            raw = rocdl.ds_read_tr16_b64(T.vec(4, T.i16), p).result
+            v_ops.append(fx.Vector(raw).bitcast(fx.BFloat16))
+        probs = [
+            (scores[i][j] - safe).exp2(fastmath=arith.FastMathFlags.fast)
+            for j in range(4)
+        ]
+        fp = fx.Vector.from_elements(probs, fx.Float32)
+        lsum = lsum + fp.reduce(fx.ReductionOp.ADD)
+        prob = fp.to(fx.BFloat16)
+        for h in range_constexpr(4):
+            acc[h] = mma(pv, acc[h], v_ops[h], prob)
+    pair = kvh * SW_NP + n
+    for h in range_constexpr(4):
+        idx = (pair * SW_NS + sp) * 64 + h * 16 + g * 4
+        bo.buffer_store(acc[h], rsrc(a["po"]), idx, cache_modifier=CM_DEV)
+    lsum = lsum + lsum.shuffle_xor(16, 64)
+    lsum = lsum + lsum.shuffle_xor(32, 64)
+    if g == 0:
+        ml = fx.Vector.from_elements([mx, lsum], fx.Float32)
+        bo.buffer_store(
+            ml, rsrc(a["pml"]), (pair * SW_NS + sp) * 2, cache_modifier=CM_DEV
+        )
+
+
+def sw_fma(a, b, c):
+    return fx.Float32(fmath.fma(a, b, c))
+
+
+@traced
+def sw_combine(c, a, attn, q0, nq, nact, task):
+    # Wave w holds all 64 coordinates for head w, eight per lane, and all
+    # eight split residues. One CTA performs all six heads of a KV group.
+    tid, lane, wave = c["tid"], c["lane"], c["wave"]
+    row, kvh = task // 2, task % 2
+    if tid < nact:
+        c["poll"]([(a["srdy"], kvh * SW_NS + tid, 1)])
+    gpu.barrier()
+    if (row < nq) & (nact > 0) & (wave < 6):
+        idx = (kvh * SW_NP + row * 6 + wave) * SW_NS
+        ml = fx.Vector(
+            bo.buffer_load(
+                rsrc(a["pml"]),
+                (idx + fx.min(lane, nact - 1)) * 2,
+                vec_width=2,
+                dtype=T.f32,
+                cache_modifier=CM_DEV,
+            )
+        )
+        residue = lane // 8
+        coord = (lane % 8) * 8
+        po = []
+        for j in range_constexpr(5):
+            off = (idx + fx.min(residue + 8 * j, nact - 1)) * 64 + coord
+            rowops = []
+            for b in range_constexpr(2):
+                rowops.append(
+                    fx.Vector(
+                        bo.buffer_load(
+                            rsrc(a["po"]),
+                            off + b * 4,
+                            vec_width=4,
+                            dtype=T.f32,
+                            cache_modifier=CM_DEV,
+                        )
+                    )
+                )
+            po.append(rowops)
+        vsc = ld_i32(a["vs"], 0).bitcast(fx.Float32)
+        neg = fx.Float32(float("-inf"))
+        m = (lane < nact).select(ml[0], neg)
+        denom = (lane < nact).select(ml[1], fx.Float32(0.0))
+        mx = butterfly(m, (8, 4, 2, 1, 16, 32), fx.max)
+        w = hw_exp2(m - (mx > neg).select(mx, fx.Float32(0.0)))
+        z = sw_fma(denom, w, xshfl(denom * w, 8))
+        den = readlane(butterfly(z, (4, 2, 1, 16, 32)), 63)
+        scale = (den > 0.0).select(fx.Float32(1.0) / den, fx.Float32(0.0)) * vsc
+        ww = [
+            lane_gather(w.bitcast(fx.Int32), residue + 8 * j).bitcast(fx.Float32)
+            for j in range(5)
+        ]
+        vals = []
+        for b in range_constexpr(2):
+            for h in range_constexpr(4):
+                lo = sw_fma(ww[0], po[0][b][h], ww[1] * po[1][b][h])
+                hi = sw_fma(ww[2], po[2][b][h], ww[3] * po[3][b][h])
+                v = (lo + hi) + ww[4] * po[4][b][h]
+                # Fold residues in Triton's order (xor 2,1,4).
+                vals.append(butterfly(v, (16, 8, 32)) * scale)
+        if lane < 8:
+            y = (
+                fx.Vector.from_elements(vals, fx.Float32)
+                .to(fx.BFloat16)
+                .bitcast(fx.Int32)
+            )
+            off = ((q0 + row) * OK + (kvh * 6 + wave) * 64 + coord) // 2
+            bo.buffer_store(y, rsrc(attn), off, cache_modifier=CM_DEV)
+    publish(c["put"], a["ardy"], task, fx.Int32(1), tid == 0)
+
+
+@traced
+def swa_front(c, key, attn, a):
+    """Launch-local split and combine producers. Workers wait before o_proj."""
+    bid = c["bid"]
+    if bid < SW_K + key.tokens * KV_HEADS:
+        q0 = uniform(ld_i32(a["qsl"], 0))
+        nq = uniform(ld_i32(a["qsl"], 1)) - q0
+        sl = uniform(ld_i32(a["sl"], 0))
+        lo = fx.max(sl - nq - 2047, 0) >> 4
+        count = fx.max((((sl - 1) >> 4) - lo + 4) >> 2, 0)
+        nact = ((nq > 0) & (sl > 0)).select(count, 0)
+        if bid < SW_K:
+            kvh, sp = bid // SW_NS, bid % SW_NS
+            if sp < nact:
+                sw_gather(c, a, sl, nq, lo + sp * 4, kvh)
+                if c["wave"] < 3:
+                    sw_tile(c, a, q0, nq, sl, lo + sp * 4, kvh, sp)
+                publish(c["put"], a["srdy"], bid, fx.Int32(1), c["tid"] == 0)
+        else:
+            sw_combine(c, a, attn, q0, nq, nact, bid - SW_K)
+
+
+def scratch_layout(key: DraftPostBuild) -> dict:
+    """The mailboxes (tagged pairs), then the plain rows other CTAs read."""
+    s = key.tokens
+    lay = pair_layout(
+        (
+            ("msq1", NR * s),
+            ("msq2", NR * s),
+            ("gurdy", gu_tasks(key.inter)),
+            ("qkvrdy", BLOCKS),
+            ("srdy", SW_K),
+            ("ardy", SW_N),
+        ),
+        align=256,
+    )
+    end = max(o + n for o, n in lay.values())
+    for name, nbytes in (
+        ("res", s * HIDDEN * 2),
+        ("act", s * key.inter * 2),
+        # the qkv GEMV's f32 partials: [task][row][token]
+        ("qkvp", BLOCKS * ROWS * s * 4),
+        ("po", KV_HEADS * SW_NP * SW_NS * HEAD_DIM * 4),
+        ("pml", KV_HEADS * SW_NP * SW_NS * 8),
+    ):
+        end = -(-end // 256) * 256
+        lay[name] = (end, nbytes)
+        end += nbytes
+    return lay
+
+
+def scratch_bytes(key: DraftPostBuild) -> int:
+    return max(o + n for o, n in scratch_layout(key).values())
+
+
+def native(lane, wave, w, nbytes, row0, k, live):
+    """Read MFMA tiles. The reducers issue out-of-bounds loads."""
+    per, n = gemv.chunks(k)
+    r_w = rsrc(w, nbytes)
+    head = live.select(row0 * (k // 2) + lane * 4, fx.Int32(nbytes // 4))
+    out = []
+    for i in range(per):
+        ch = fx.min(wave + WAVES * i, n - 1)
+        base = head + ch * 1024
+        out.append(
+            [
+                fx.Vector(
+                    bo.buffer_load(
+                        r_w,
+                        base + 256 * q,
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=CM_NT,
+                    )
+                )
+                for q in range(4)
+            ]
+        )
+    return out
+
+
+@traced
+def push_pair(c, acc, task, peers):
+    """Send a single BF16 pair per lane, with the usual sentinel encoding."""
+    s, tid, red = c["S"], c["tid"], c["red"]
+    fx.ptr_store(acc, red + tid * 4)
+    gpu.barrier()
+    if tid < s * 8:
+        tt = tid // 8
+        r0 = 2 * (tid % 8)
+        v0 = bf16_round(row_sum(red, r0, tt))
+        v1 = bf16_round(row_sum(red, r0 + 1, tt))
+        word = sent_word(bf16_pair(v0, v1))
+        at = ((c["rank"] * s + tt) * HIDDEN + task * ROWS + r0) // 2
+        for p in range_constexpr(TP):
+            bo.buffer_store(word, rsrc(peers[p].value), at, cache_modifier=CM_SYS)
+    gpu.barrier()
+
+
+_STACK_BUILDS: dict = {}
+STACK_STRIDE = 2 * 1024 * 1024
+STACK_COLS = (
+    "attn",
+    "res_in",
+    "w_o",
+    "w_pn",
+    "w_gu",
+    "w_d",
+    "w_nn",
+    "res_out",
+    "out",
+    "w_qkv",
+    "w_qn",
+    "w_kn",
+    "cos_sin",
+    "positions",
+    "slots",
+    "kv",
+    "kv_s0",
+    "kv_s1",
+    "kv_s2",
+    "kv_bs",
+    "k_scale",
+    "v_scale",
+    "q_out",
+    "query",
+    "cache",
+    "cache_s0",
+    "cache_s1",
+    "cache_s2",
+    "cache_bs",
+    "ks",
+    "vs",
+    "bt",
+    "sl",
+    "qsl",
+    "zero",
+)
+STACK_WORDS = 6 * len(STACK_COLS)
+COLUMN = {name: i for i, name in enumerate(STACK_COLS)}
+
+
+def stack_word(tab, idx):
+    lo = uniform(fx.ptr_load(tab + 2 * idx))
+    hi = uniform(fx.ptr_load(tab + 2 * idx + 1))
+    return (fx.Int64(hi) << 32) | fx.Int64(fx.Uint32(lo))
+
+
+@traced
+def stage_native(c, key, a):
+    """The next layer's head on every CTA: qkv task bid (row group bid / 4, K
+    slice bid % 4; its weights in flight over the MSQ2 wait), the slice's
+    normed rows (``a["src"]`` x rstd x the next input_layernorm) in LDS, the
+    f32 partial -> QKVP; then the finisher CTAs' heads."""
+    s, lane, wave, bid = c["S"], c["lane"], c["wave"], c["bid"]
+    q = bid % KSPLIT
+    ops = gemv.tiled_loads(lane, wave, a["w_qkv"], bid * ROWS, QK_K)
+    wait_rstd(c, c["msq2"], key.out_eps)
+    stamp(c["tl_on"], c["tls"], c["tid"], 10)
+    build_x(c, a["src"], a["w_nn"], q * QK_K, QK_K, a["src_cm"])
+    acc = gemv.mfmas(lane, wave, c["xl"], QK_K + LDS_PAD, QK_K, s, ops)
+    store_part(c, acc, bid)
+    stamp(c["tl_on"], c["tls"], c["tid"], 11)
+    if bid >= HEAD0:
+        finish_head(c, key, a, bid - HEAD0)
+    stamp(c["tl_on"], c["tls"], c["tid"], 12)
+
+
+def build_stack(key: DraftPostBuild):
+    if key in _STACK_BUILDS:
+        return _STACK_BUILDS[key]
+    check(key)
+    assert key.kv_fp8 and key.pre and key.post and not key.embed
+    assert not gu_split(key.tokens)
+    assert not key.timeline and key.tokens == 7 and key.inter == 1792
+    assert scratch_bytes(key) <= STACK_STRIDE - 2048
+    s, inter = key.tokens, key.inter
+    lay = scratch_layout(key)
+    play = peer_layout()
+    half = peer_half_bytes()
+    xk = HIDDEN
+    xwords = max(
+        s * (xk + LDS_PAD) // 2,
+        s * (inter + LDS_PAD) // 2,
+        s * (OK + LDS_PAD) // 2,
+        s * (QK_K + LDS_PAD) // 2,
+    )
+
+    @fx.struct
+    class Lds:
+        red: fx.Array[fx.Float32, WAVES * 64 * 4, 16]
+        sq: fx.Array[fx.Float32, MAX_S * PAIRS, 16]
+        rstd: fx.Array[fx.Float32, 16, 16]
+        tls: fx.Array[fx.Int64, TL_POINTS, 16]
+        xl: fx.Array[fx.Int32, xwords, 16]
+        tab: fx.Array[fx.Int32, 2 * STACK_WORDS, 16]
+
+    assert lds_bytes(Lds) <= LDS_BYTES, lds_bytes(Lds)
+
+    keyed = key_tuple(key, _SOURCES)
+    name = "k3_dspark_stack_s7_fp8"
+
+    @traced
+    def iteration(env, slot):
+        table = env["table"]
+        idx = slot * len(STACK_COLS)
+        # Load a known zero to rematerialize the lane indices in the loop.
+        # Holding their derived values across the backedge spills VGPRs.
+        z64 = stack_word(table, idx + len(STACK_COLS) - 1)
+        z = fx.Int32(z64)
+        tid = (env["w64"] + lane_iota(z)) & (THREADS - 1)
+        bid = (env["bid"] + z) & (BLOCKS - 1)
+        lane, wave = tid % 64, tid // 64
+        peers, rank = env["peers"] + z64, env["rank"] + z
+        epoch, health, alarm = (
+            env["epoch"] + z64,
+            env["health"] + z64,
+            env["alarm"] + z64,
+        )
+        scratch = env["workspace"] + z64 + fx.Int64(slot) * STACK_STRIDE
+        mb = Mailbox(step_tag(epoch, slot) - 1, health, alarm, region_ids(REGIONS))
+        par = launch_parity(epoch, slot)
+        bases = peer_bases(peers, TP)
+        own = load_ptr64(peers, rank)
+        peer = {}
+        for region in ("ar1", "ar2"):
+            off = play[region][0]
+            peer[region] = [
+                shift(preg(b, off, region), fx.Int64(par) * half) for b in bases
+            ]
+            peer[region + "_own"] = shift(preg(own, off, region), fx.Int64(par) * half)
+        c = {
+            "S": s,
+            "tid": tid,
+            "bid": bid,
+            "lane": lane,
+            "wave": wave,
+            "rank": rank,
+            "mb": mb,
+            "put": mb.put,
+            "poll": mb.poll,
+            "red": env["red"],
+            "sq": env["sq"],
+            "rstd": env["rstd"],
+            "xl": env["xl"],
+            "act": scratch + fx.Int64(lay["act"][0]),
+            "qkvp": scratch + fx.Int64(lay["qkvp"][0]),
+            "msq2": sreg(scratch, lay["msq2"][0], "msq2"),
+            "qkvrdy": sreg(scratch, lay["qkvrdy"][0], "qkvrdy"),
+            "gurdy": sreg(scratch, lay["gurdy"][0], "gurdy"),
+        }
+        res = scratch + fx.Int64(lay["res"][0])
+        msq1 = sreg(scratch, lay["msq1"][0], "msq1")
+        msq2 = c["msq2"]
+        is_red = bid >= NW
+        is_w = bid < NW
+        rb = bid - NW  # a reducer's index
+        on, tls = key.timeline, env["tls"]
+        c["tl_on"], c["tls"] = on, tls
+        stamp_begin(on, tls, tid, TL_POINTS)
+
+        if slot > 0:
+            # Issue O projection reads ahead of attention.
+            # the gate_up weights only after them (every CU's loads share the
+            # memory, an earlier gate_up issue holds o_proj back); the
+            # reducers issue none (their AR polls would wait behind them)
+            o_n = HIDDEN * OK * 2
+            g_n = 2 * inter * HIDDEN * 2
+            d_n = HIDDEN * inter * 2
+            rocdl.sched_barrier(0)
+            oops = native(
+                lane,
+                wave,
+                stack_word(table, idx + COLUMN["w_o"]),
+                o_n,
+                bid * ROWS,
+                OK,
+                is_w,
+            )
+            oops1 = native(
+                lane,
+                wave,
+                stack_word(table, idx + COLUMN["w_o"]),
+                o_n,
+                (bid + NW) * ROWS,
+                OK,
+                is_w,
+            )
+            rocdl.sched_barrier(0)
+            # All 16 head producers of the previous stage publish the current
+            # row's mailbox tag, after draining both Q and KV writes.
+            if bid >= NW:
+                wait_flags(c, sreg(scratch, STACK_STRIDE - 2048, "qkvrdy"), NHEAD)
+            sa = {
+                "query": stack_word(table, idx + COLUMN["query"]),
+                "cache": stack_word(table, idx + COLUMN["cache"]),
+                "cache_s0": uniform(
+                    fx.ptr_load(table + 2 * (idx + COLUMN["cache_s0"]))
+                ),
+                "cache_s1": uniform(
+                    fx.ptr_load(table + 2 * (idx + COLUMN["cache_s1"]))
+                ),
+                "cache_s2": uniform(
+                    fx.ptr_load(table + 2 * (idx + COLUMN["cache_s2"]))
+                ),
+                "cache_bs": uniform(
+                    fx.ptr_load(table + 2 * (idx + COLUMN["cache_bs"]))
+                ),
+                "ks": stack_word(table, idx + COLUMN["ks"]),
+                "vs": stack_word(table, idx + COLUMN["vs"]),
+                "bt": stack_word(table, idx + COLUMN["bt"]),
+                "sl": stack_word(table, idx + COLUMN["sl"]),
+                "qsl": stack_word(table, idx + COLUMN["qsl"]),
+                "pending": sreg(scratch, STACK_STRIDE - 2048, "qkvrdy"),
+                "srdy": sreg(scratch, lay["srdy"][0], "srdy"),
+                "ardy": sreg(scratch, lay["ardy"][0], "ardy"),
+                "po": scratch + fx.Int64(lay["po"][0]),
+                "pml": scratch + fx.Int64(lay["pml"][0]),
+            }
+            swa_front(c, key, stack_word(table, idx + COLUMN["attn"]), sa)
+            if is_w:
+                wait_flags(c, sa["ardy"], s * KV_HEADS)
+                rows_store(
+                    c,
+                    row_loads(c, stack_word(table, idx + COLUMN["attn"]), OK, CM_DEV),
+                    OK,
+                )
+                acc_o = gemv.mfmas(lane, wave, c["xl"], OK + LDS_PAD, OK, s, oops)
+                push_pair(c, acc_o, bid, peer["ar1"])
+                acc_o1 = gemv.mfmas(lane, wave, c["xl"], OK + LDS_PAD, OK, s, oops1)
+                push_pair(c, acc_o1, bid + NW, peer["ar1"])
+            stamp(on, tls, tid, 1)
+
+            # ---- reducers: AR1 + residual -> RES, MSQ1
+            if is_red:
+                reduce_add(
+                    c,
+                    rb,
+                    peer["ar1_own"],
+                    stack_word(table, idx + COLUMN["res_in"]),
+                    CM_DEV,
+                    res,
+                    msq1,
+                )
+            stamp(on, tls, tid, 2)
+
+            # ---- workers: the gate_up weights in flight over the MSQ1 wait,
+            # the normed rows, gate_up -> ACT; the down weights in flight
+            # from right after the gate_up MFMAs
+            if is_w:
+                gops = native(
+                    lane,
+                    wave,
+                    stack_word(table, idx + COLUMN["w_gu"]),
+                    g_n,
+                    bid * ROWS,
+                    HIDDEN,
+                    is_w,
+                )
+                wait_rstd(c, msq1, key.eps)
+                stamp(on, tls, tid, 3)
+                build_x(c, res, stack_word(table, idx + COLUMN["w_pn"]))
+                acc_g = gemv.mfmas(
+                    lane, wave, c["xl"], HIDDEN + LDS_PAD, HIDDEN, s, gops
+                )
+                dops, dops1 = store_act(
+                    c,
+                    acc_g,
+                    bid,
+                    inter,
+                    lambda: (
+                        native(
+                            lane,
+                            wave,
+                            stack_word(table, idx + COLUMN["w_d"]),
+                            d_n,
+                            bid * ROWS,
+                            inter,
+                            is_w,
+                        ),
+                        native(
+                            lane,
+                            wave,
+                            stack_word(table, idx + COLUMN["w_d"]),
+                            d_n,
+                            (bid + NW) * ROWS,
+                            inter,
+                            is_w,
+                        ),
+                    ),
+                    2 * 4 * gemv.chunks(inter)[0],
+                )
+                stamp(on, tls, tid, 5)
+
+                # ---- down: every task's ACT, then both down tasks
+                wait_flags(c, c["gurdy"], gu_tasks(inter))
+                stamp(on, tls, tid, 6)
+                actl = row_loads(c, c["act"], inter, CM_DEV)
+                rows_store(c, actl, inter)
+                stamp(on, tls, tid, 7)
+                acc_d = gemv.mfmas(lane, wave, c["xl"], inter + LDS_PAD, inter, s, dops)
+                push_pair(c, acc_d, bid, peer["ar2"])
+                acc_d1 = gemv.mfmas(
+                    lane, wave, c["xl"], inter + LDS_PAD, inter, s, dops1
+                )
+                push_pair(c, acc_d1, bid + NW, peer["ar2"])
+                stamp(on, tls, tid, 8)
+
+            # Add the residual and publish the second mean square.
+            if is_red:
+                items = reduce_add(
+                    c,
+                    rb,
+                    peer["ar2_own"],
+                    res,
+                    CM_DEV,
+                    stack_word(table, idx + COLUMN["res_out"]),
+                    msq2,
+                )
+                stamp(on, tls, tid, 9)
+                if slot == 5:
+                    wait_rstd(c, msq2, key.out_eps)
+                    stamp(on, tls, tid, 10)
+                    for live, t, col, m0, m1 in items:
+                        w = fx.Int32(
+                            bo.buffer_load(
+                                rsrc(stack_word(table, idx + COLUMN["w_nn"])),
+                                col // 2,
+                                vec_width=1,
+                                dtype=T.i32,
+                            )
+                        )
+                        w0, w1 = bf2_f32(w)
+                        rs = fx.ptr_load(c["rstd"] + t)
+                        if live:
+                            bo.buffer_store(
+                                bf16_pair(m0 * rs * w0, m1 * rs * w1),
+                                rsrc(stack_word(table, idx + COLUMN["out"])),
+                                (t * HIDDEN + col) // 2,
+                            )
+        else:
+            # Compute the embeddings' sums of squares in the first iteration.
+            if is_red:
+                norm_parts(c, rb, stack_word(table, idx + COLUMN["res_in"]), msq2)
+
+        if slot < 5:
+            stage_native(
+                c,
+                key,
+                {
+                    "in_stack": True,
+                    "src": stack_word(table, idx + COLUMN["res_out"]),
+                    "src_cm": CM_DEV,
+                    "w_nn": stack_word(table, idx + COLUMN["w_nn"]),
+                    "w_qkv": stack_word(table, idx + COLUMN["w_qkv"]),
+                    "w_qn": stack_word(table, idx + COLUMN["w_qn"]),
+                    "w_kn": stack_word(table, idx + COLUMN["w_kn"]),
+                    "cos_sin": stack_word(table, idx + COLUMN["cos_sin"]),
+                    "positions": stack_word(table, idx + COLUMN["positions"]),
+                    "slots": stack_word(table, idx + COLUMN["slots"]),
+                    "kv": stack_word(table, idx + COLUMN["kv"]),
+                    "kv_s0": uniform(fx.ptr_load(table + 2 * (idx + COLUMN["kv_s0"]))),
+                    "kv_s1": uniform(fx.ptr_load(table + 2 * (idx + COLUMN["kv_s1"]))),
+                    "kv_s2": uniform(fx.ptr_load(table + 2 * (idx + COLUMN["kv_s2"]))),
+                    "kv_bs": uniform(fx.ptr_load(table + 2 * (idx + COLUMN["kv_bs"]))),
+                    "k_scale": stack_word(table, idx + COLUMN["k_scale"]),
+                    "v_scale": stack_word(table, idx + COLUMN["v_scale"]),
+                    "q_out": stack_word(table, idx + COLUMN["q_out"]),
+                },
+            )
+
+            if bid >= HEAD0:
+                notify = Mailbox(
+                    step_tag(epoch, slot + 1) - 1, health, alarm, region_ids(REGIONS)
+                )
+                signal = sreg(scratch, 2 * STACK_STRIDE - 2048, "qkvrdy")
+                publish(notify.put, signal, bid - HEAD0, fx.Int32(1), tid == 0)
+        gpu.barrier()
+
+    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+    def stack_kernel(
+        table: Int64,
+        workspace: Int64,
+        peers: Int64,
+        rank: Int32,
+        epoch: Int64,
+        health: Int64,
+        alarm: Int64,
+        layers: Int32,
+    ):
+        _ = keyed
+        tid = fx.thread_idx.x
+        alloc = fx.SharedAllocator()
+        lds = alloc.allocate(Lds).peek()
+        tab = lds.tab.ptr
+        if tid < STACK_WORDS:
+            x = fx.Vector(
+                bo.buffer_load(rsrc(table), 2 * tid, vec_width=2, dtype=T.i32)
+            )
+            fx.ptr_store(x[0], tab + 2 * tid)
+            fx.ptr_store(x[1], tab + 2 * tid + 1)
+        gpu.barrier()
+        env = {
+            "w64": uniform(tid),
+            "bid": fx.block_idx.x,
+            "workspace": workspace,
+            "table": tab,
+            "peers": peers,
+            "rank": rank,
+            "epoch": epoch,
+            "health": health,
+            "alarm": alarm,
+            "red": lds.red.ptr,
+            "sq": lds.sq.ptr,
+            "rstd": lds.rstd.ptr,
+            "xl": lds.xl.ptr,
+            "tls": lds.tls.ptr,
+        }
+        slot = fx.Int32(0)
+        while slot <= layers:
+            iteration(env, slot)
+            slot = slot + 1
+
+    @flyc.jit
+    def launch_stack(
+        table: Int64,
+        workspace: Int64,
+        peers: Int64,
+        rank: Int32,
+        epoch: Int64,
+        health: Int64,
+        alarm: Int64,
+        layers: Int32,
+        stream: fx.Stream = _STREAM,
+    ):
+        _ = keyed
+        stack_kernel(
+            table, workspace, peers, rank, epoch, health, alarm, layers
+        ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
+
+    _STACK_BUILDS[key] = launch_stack
+    return launch_stack
+
+
+class DraftStack:
+    """Static packed weights and private scratch for one serial TP8 runner."""
+
+    def __init__(self, runner, key: DraftPostBuild, weights):
+        assert len(weights) == 5
+        self.key = key
+        self.runner = runner
+        self.fn = build_stack(key)
+        self.weights = []
+        self.qkv = []
+        for w in weights:
+            gu = w["w_gu"]
+            # Each gate/up worker owns eight rows of each projection.
+            interleaved = gu.view(2, -1, 8, HIDDEN).transpose(0, 1).reshape_as(gu)
+            self.weights.append(
+                dict(
+                    w_o=pack(w["w_o"]),
+                    w_pn=w["w_pn"],
+                    w_gu=pack(interleaved),
+                    w_d=pack(w["w_d"]),
+                    w_nn=w["w_nn"],
+                )
+            )
+            self.qkv.append(pack(w["w_qkv"]))
+        device = runner.epoch.device
+        self.workspace = torch.zeros(6 * STACK_STRIDE, dtype=torch.uint8, device=device)
+        shape = (key.tokens, HIDDEN)
+        self.out = torch.empty(shape, device=device, dtype=torch.bfloat16)
+        self.res = [torch.empty_like(self.out) for _ in weights]
+        self.ao = [
+            torch.empty(
+                key.tokens, Q_HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16
+            )
+            for _ in weights
+        ]
+        self.queries = [torch.empty_like(a) for a in self.ao]
+        self.tables: dict = {}
+        self.captured_hosts: list[torch.Tensor] = []
+
+    def compile(self):
+        """Warm the single kernel signature before any rank enters the launch."""
+        old = os.environ.get("COMPILE_ONLY")
+        os.environ["COMPILE_ONLY"] = "1"
+        try:
+            self.fn(*[0] * 8, stream=torch.cuda.current_stream())
+        finally:
+            if old is None:
+                del os.environ["COMPILE_ONLY"]
+            else:
+                os.environ["COMPILE_ONLY"] = old
+
+    def _table(self, embedding, w_first, head, metadata):
+        # Slot 0 forms the first head. Slots 1..5 consume the preceding head
+        # and form the next one, ending with the final norm in slot 5.
+        rows = []
+        for slot in range(6):
+            row: dict = dict.fromkeys(STACK_COLS, 0)
+            if slot == 0:
+                row.update(res_in=embedding, res_out=embedding, w_nn=w_first)
+            else:
+                i = slot - 1
+                h = head[i]
+                kv = h["kv"]
+                bt, sl, qsl = metadata[i]
+                row.update(
+                    attn=self.ao[i],
+                    res_in=embedding if i == 0 else self.res[i - 1],
+                    res_out=self.res[i],
+                    out=self.out,
+                    query=h["q_out"],
+                    cache=kv,
+                    cache_bs=kv.shape[2],
+                    ks=h["k_scale"],
+                    vs=h["v_scale"],
+                    bt=bt,
+                    sl=sl,
+                    qsl=qsl,
+                    **self.weights[i],
+                )
+                for j in range(3):
+                    row[f"cache_s{j}"] = kv.stride(j)
+            if slot < 5:
+                row.update(head[slot])
+                row["w_qkv"] = self.qkv[slot]
+                kv = row["kv"]
+                row["kv_bs"] = kv.shape[2]
+                for j in range(3):
+                    row[f"kv_s{j}"] = kv.stride(j)
+            rows.append(
+                tuple(
+                    v if isinstance(v, int) else v.data_ptr()
+                    for v in (row[k] for k in STACK_COLS)
+                )
+            )
+        stamp = tuple(rows)
+        if stamp in self.tables:
+            return self.tables[stamp]
+        # Never overwrite a table referenced by an earlier graph. When
+        # capture sees new addresses, retain its pinned source for replay.
+        device = self.workspace.device
+        if torch.cuda.is_current_stream_capturing():
+            host = torch.tensor(rows, device="cpu", dtype=torch.long, pin_memory=True)
+            self.captured_hosts.append(host)
+            return host.to(device, non_blocking=True)
+        table = torch.tensor(rows, device=device, dtype=torch.long)
+        if len(self.tables) < 4:
+            self.tables[stamp] = table
+        return table
+
+    def forward(self, embedding, w_first, head, metadata):
+        table = self._table(embedding, w_first, head, metadata)
+        r = self.runner
+        _run_compiled(
+            self.fn,
+            table.data_ptr(),
+            self.workspace.data_ptr(),
+            r.peer_table.data_ptr(),
+            r.rank,
+            r.epoch.data_ptr(),
+            r.health.data_ptr(),
+            r.alarm,
+            5,
+            torch.cuda.current_stream(),
+        )
+        return self.out

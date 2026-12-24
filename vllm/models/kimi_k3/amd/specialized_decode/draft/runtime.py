@@ -365,6 +365,37 @@ def embed_table(m):
     return full
 
 
+def swa_supported(s, layer, md, kv):
+    """Host-only check for the single-request, 2048-key FP8 launch."""
+    impl = layer.impl
+    return (
+        s == 7
+        and md.max_query_len == 7
+        and impl._window == 2048
+        and impl.scale == 0.125
+        and md.query_start_loc.shape == (2,)
+        and md.query_start_loc.is_contiguous()
+        and md.seq_lens.numel() >= 1
+        and md.block_table.ndim == 2
+        and md.block_table.shape[0] >= 1
+        and md.block_table.stride(1) == 1
+        and all(
+            t.device == kv.device and t.dtype == torch.int32
+            for t in (md.query_start_loc, md.seq_lens, md.block_table)
+        )
+        and kv.dtype in (torch.uint8, torch.float8_e4m3fn)
+        and kv.ndim == 4
+        and kv.shape[1] == 2
+        and kv.shape[3] == 128
+        and kv.stride(3) == 1
+        and kv.data_ptr() % 16 == 0
+        and kv.shape[2] > 0
+        and kv.shape[2] % 16 == 0
+        and all(0 < st < 2**31 and st % 16 == 0 for st in kv.stride()[:3])
+        and kv.stride(2) * kv.shape[2] < 2**31
+    )
+
+
 class DraftMono:
     """Collective on the TP group: every rank builds it at the same point."""
 
@@ -413,6 +444,24 @@ class DraftMono:
             if heads and a.rotary_emb.cos_sin_cache.dtype != bf:
                 # as RotaryEmbedding's first call on a bf16 query
                 a.rotary_emb.cos_sin_cache = a.rotary_emb.cos_sin_cache.to(bf)
+        self.stack = None
+        if (
+            heads
+            and os_flag("K31_DRAFT_STACK", "0") == "1"
+            and self.inter == 1792
+            and len(layers) == 5
+            and all(
+                w["kv_fp8"]
+                and w["eps"] == self.weights[0]["eps"]
+                and w["out_eps"] == self.weights[0]["in_eps"]
+                for w in self.weights
+            )
+        ):
+            from vllm.models.kimi_k3.amd.specialized_decode.draft.stack import (
+                DraftStack,
+            )
+
+            self.stack = DraftStack(self.runner, self.key(7, 0, True), self.weights)
         self.served = 0
         self._why_ops: str | None = None
         # the last forward ran on the launches (its epoch was bumped): the
@@ -516,6 +565,8 @@ class DraftMono:
         import os
 
         dk = self.dk
+        if self.stack is not None:
+            self.stack.compile()
         keys = set().union(*(self.keys(s) for s in widths))
         old = os.environ.get("COMPILE_ONLY")
         os.environ["COMPILE_ONLY"] = "1"
@@ -654,6 +705,32 @@ class DraftMono:
         s = positions.shape[0]
         n = len(self.m.layers)
         w0 = self.weights[0]
+        if (
+            self.stack is not None
+            and input_embeds is not None
+            and input_embeds.shape == (7, self.dk.HIDDEN)
+            and input_embeds.dtype == torch.bfloat16
+            and input_embeds.is_contiguous()
+            and positions.dtype == torch.int64
+            and positions.is_contiguous()
+            and all(
+                swa_supported(s, layer, md, kv)
+                and slots.dtype == torch.int64
+                and slots.is_contiguous()
+                for md, layer, kv, slots in ctxs
+            )
+        ):
+            heads = [self.head_args(i, positions, ctx) for i, ctx in enumerate(ctxs)]
+            for i, head in enumerate(heads):
+                head["q_out"] = self.stack.queries[i]
+            metadata = [
+                (md.block_table, md.seq_lens, md.query_start_loc)
+                for md, _, _, _ in ctxs
+            ]
+            logger.info_once(
+                "DSpark TP8 FP8 draft stack active, five layers per launch"
+            )
+            return self.stack.forward(input_embeds, w0["in_w"], heads, metadata)
         head0 = self.head_args(0, positions, ctxs[0])
         if input_embeds is None:
             residual = self.emb[:s]
@@ -767,6 +844,8 @@ def setup(spec) -> None:
         )
         return
     why_markov = mono.setup_markov(spec)
+    if not tp_agree(mono.stack is not None, group):
+        mono.stack = None
     if not tp_agree(why_markov is None, group):
         mono.markov = None
     # Both Markov variants would use the same private peer allocation.

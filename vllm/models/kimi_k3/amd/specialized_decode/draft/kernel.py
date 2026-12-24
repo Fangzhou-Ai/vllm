@@ -681,7 +681,12 @@ def finish_head_rows(c, key, a, h, tw):
     word = bf16_pair(o, xshfl(o, 1)).bitcast(fx.Int32)
     even = (d % 2) == 0
     if is_q & live & even:
-        bo.buffer_store(word, rsrc(a["q_out"]), ((t * Q_HEADS + h) * HEAD_DIM + d) // 2)
+        # An in-launch SWA consumer can be on another CU.
+        offset = ((t * Q_HEADS + h) * HEAD_DIM + d) // 2
+        if const_expr(a.get("in_stack") is not None):
+            bo.buffer_store(word, rsrc(a["q_out"]), offset, cache_modifier=CM_DEV)
+        else:
+            bo.buffer_store(word, rsrc(a["q_out"]), offset)
     slot = ld_i32(a["slots"], 2 * t)
     if const_expr(key.kv_fp8):
         ks = ld_i32(a["k_scale"], 0).bitcast(fx.Float32)
@@ -701,7 +706,19 @@ def finish_head_rows(c, key, a, h, tw):
             + off * fx.Int64(a["kv_s2"])
             + fx.Int64(d + is_v.select(fx.Int32(HEAD_DIM), fx.Int32(0)))
         )
-        global_store(a["kv"] + e * (1 if key.kv_fp8 else 2), kv_word)
+        if const_expr(a.get("in_stack") is not None):
+            # One token per wave. Rebase to its page before the 32-bit buffer
+            # offset, since the cache may extend beyond four GiB.
+            origin = (
+                a["kv"]
+                + fx.Int64(uniform(slot) // a["kv_bs"]) * fx.Int64(a["kv_s0"])
+                + fx.Int64(kvh) * fx.Int64(a["kv_s1"])
+                + fx.Int64(uniform(slot) % a["kv_bs"]) * fx.Int64(a["kv_s2"])
+            )
+            col = d + is_v.select(fx.Int32(HEAD_DIM), fx.Int32(0))
+            bo.buffer_store(kv_word, rsrc(origin), col // 4, cache_modifier=CM_DEV)
+        else:
+            global_store(a["kv"] + e * (1 if key.kv_fp8 else 2), kv_word)
 
 
 @traced
