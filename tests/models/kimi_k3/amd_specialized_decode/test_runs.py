@@ -371,6 +371,7 @@ def _install(monkeypatch, limit, fail=(), reasons=(), stub=False, aux=(), restar
             qlen=8,
             nblocks=kernel.layer.prev_valid_blocks + (1 if bw else 0),
             state_len=10,
+            **over,
             **({"bw": 1} if bw else {}),
         ),
     )
@@ -399,6 +400,21 @@ def test_a_block_write_layer_starts_its_run(monkeypatch):
     # row a block-write row
     assert sorted((k.nblocks, k.bw) for k in compiled) == [(1, 0), (2, 1)]
     assert by[12].key.bw == 1 and by[12].key.nblocks == 2 and by[8].key.bw == 0
+
+
+def test_c1_group_heads_preserves_write_first_runs(monkeypatch):
+    monkeypatch.setenv(
+        "VLLM_KIMI_SD_RUN_BUILD", "kfast=3,dma_in=1,reorder=1,group_heads=1"
+    )
+    runs, by, _, compiled = _install(monkeypatch, 3)
+    assert runs is not None
+    assert sorted((k.nblocks, k.bw, k.group_heads) for k in compiled) == [
+        (1, 0, 1),
+        (2, 1, 0),
+    ]
+    assert by[8].key.group_heads == 1
+    assert by[12].key.bw == 1 and by[12].key.group_heads == 0
+    assert all(isinstance(by[i], RunMember) for i in (13, 14))
 
 
 def test_install_replaces_the_layers_of_a_run(monkeypatch):

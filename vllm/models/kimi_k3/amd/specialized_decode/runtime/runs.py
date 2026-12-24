@@ -1006,8 +1006,10 @@ def install(decode, kinds: dict[int, str]) -> Runs | None:
         min(limit, run.MAX_LAYERS),
         writes,
         breaks,
-        # (i: the run's first layer)
-        lambda i, j: (replace(keys0[i], bw=0) if i in first else keys0[i]) == keys0[j],
+        # Compare both builds under the first layer's write policy.
+        # Clearing bw on the leader cannot recover options (group_heads)
+        # already disabled by RunBuild for the entire write-first run.
+        lambda i, j: keys0[i] == (replace(keys0[j], bw=1) if i in first else keys0[j]),
         write_first=write_first,
     )
     runs = Runs(runner.scratch.device, limit, stub, over)
