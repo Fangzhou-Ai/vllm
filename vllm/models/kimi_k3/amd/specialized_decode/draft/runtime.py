@@ -222,6 +222,21 @@ class DraftRunner:
         own = self.peers.bytes[self.markov_off : self.markov_off + nbytes]
         return own.view(torch.uint64), self.peers.addresses + self.markov_off
 
+    def make_key_exchange(self) -> tuple[torch.Tensor, ...]:
+        """Call once before capture, with the persistent Markov option off.
+
+        The constructor already initialized the uncached peer region to
+        all ones and synchronized every device before the TP barrier.
+        Allocate this state once per runner so every captured graph uses
+        the same counter. Its final collective orders successive calls.
+        """
+        inbox, peers = self.markov_mbox(8 * 8 * 8)
+        assert inbox.numel() == 64 and inbox.data_ptr() % 8 == 0
+        assert peers.numel() == 8 and peers.dtype == torch.int64
+        owner = torch.full((8,), -1, dtype=torch.int32, device=inbox.device)
+        epoch = torch.zeros(1, dtype=torch.int32, device=inbox.device)
+        return inbox, peers, owner, epoch
+
     def step_begin(self) -> None:
         """Once a draft forward, before its first launch (a graph captures it)."""
         self.epoch.add_(1)
@@ -404,6 +419,7 @@ class DraftMono:
         # Markov launch's tags are this forward's
         self.mono_fwd = False
         self.markov: MarkovState | None = None
+        self.key_exchange: tuple[torch.Tensor, ...] | None = None
 
     def setup_markov(self, spec) -> str | None:
         """The persistent Markov launch's state, or why the stock lever keeps
@@ -753,6 +769,17 @@ def setup(spec) -> None:
     why_markov = mono.setup_markov(spec)
     if not tp_agree(why_markov is None, group):
         mono.markov = None
+    # Both Markov variants would use the same private peer allocation.
+    # Agree before enabling any inter-rank communication in a graph.
+    direct = (
+        mono.markov is None
+        and os_flag(MARKOV_ENV, "0") == "0"
+        and os_flag("K31_LOCAL_MARKOV", "0") == "1"
+        and os_flag("K31_LOCAL_MARKOV_EXCHANGE", "0") == "1"
+    )
+    if tp_agree(direct, group):
+        mono.key_exchange = mono.runner.make_key_exchange()
+        logger.info("DSpark compact TP8 Markov graph exchange initialized")
     spec._draft_mono = mono
     model.model.forward = mono.forward
     logger.info(

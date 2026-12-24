@@ -91,6 +91,69 @@ def _key_token(slots_ptr, NSUB: tl.constexpr):
 
 
 @triton.jit
+def _offer_tp_key(
+    slots, peers, owner, epoch, me, STEP: tl.constexpr, NSUB: tl.constexpr
+):
+    # Elect one already-running program. The leader never waits on the grid.
+    old = tl.atomic_xchg(owner + STEP, epoch, sem="relaxed", scope="gpu")
+    if old != epoch:
+        key = tl.max(tl.load(slots + (STEP - 1) * NSUB + tl.arange(0, NSUB)), 0)
+        # Token IDs are < 2**18. The next 14 bits of the complemented
+        # token are all ones. Replace them with a leading epoch tag while
+        # preserving all score bits and the ordering of valid keys.
+        tag = epoch.to(tl.uint64) << 50
+        payload = ((key >> 32) << 18) | (key & 0x3FFFF)
+        q = tl.arange(0, 8)
+        dst = tl.load(peers + q).to(tl.pointer_type(tl.uint64))
+        tl.store(dst + STEP * 8 + me, payload | tag, cache_modifier=".wt")
+
+
+@triton.jit
+def _previous_tp_token(
+    slots, peers, inbox, owner, ep, me, p, STEP: tl.constexpr, NSUB: tl.constexpr,
+):  # fmt: skip
+    """One rank maximum per peer. Separate launches order steps on each rank."""
+    epoch = tl.load(ep)
+    tag = epoch.to(tl.uint64)
+    # Fewer initial contenders. Any waiting program can elect a sender,
+    # including a grid in which none of these programs is scheduled yet.
+    if (p & 31) == 0:
+        _offer_tp_key(slots, peers, owner, epoch, me, STEP, NSUB)
+    # Use all 256 lanes for the readiness reduction, even though only 8
+    # words carry payload. A smaller vote can diverge across waves before
+    # the sender election's workgroup barrier and the GEMV directly below.
+    tx = tl.arange(0, 256)
+    mask = tx < 8
+    addr = inbox + STEP * 8 + tx
+    words = tl.load(addr, mask=mask, other=0, cache_modifier=".cv")
+    ok = tl.min(tl.where(mask, (words >> 50) == tag, True).to(tl.int32), 0)
+    spin = 0
+    while (ok == 0) & (spin < 4194304):
+        if spin == 64:
+            # If another rank is late, do not send an entire grid of
+            # atomics to an already claimed ticket. Keep the vote uniform
+            # over all four waves, as for the exchange itself.
+            mine = tx == me
+            sent = tl.min(tl.where(mine, (words >> 50) == tag, True).to(tl.int32), 0)
+            if sent == 0:
+                _offer_tp_key(slots, peers, owner, epoch, me, STEP, NSUB)
+        # Re-issue every poll even when the local pointer does not change.
+        zero = tl.inline_asm_elementwise(
+            "v_mov_b32 $0, 0", "=v", [], dtype=tl.int32, is_pure=False, pack=1
+        )
+        words = tl.load(addr + zero, mask=mask, other=0, cache_modifier=".cv")
+        ok = tl.min(tl.where(mask, (words >> 50) == tag, True).to(tl.int32), 0)
+        spin += 1
+    if ok == 0:
+        # Never continue with a stale token after an incomplete TP exchange.
+        tl.inline_asm_elementwise(
+            "s_trap 2", "=v", [], dtype=tl.int32, is_pure=False, pack=1
+        )
+    winner = tl.max(words, 0)
+    return (0x3FFFF - (winner & 0x3FFFF)).to(tl.int64)
+
+
+@triton.jit
 def _k31_markov_step_kernel(
     slots_ptr,  # [>= rows, NSLOT, NSUB] uint64 packed maxima, zero when unused
     input_ids_ptr,
@@ -125,6 +188,11 @@ def _k31_markov_step_kernel(
     TP_SPLIT: tl.constexpr = False,
     NKEY: tl.constexpr = 1,
     LOCAL_BASE: tl.constexpr = False,
+    inbox_ptr=None,
+    peers_ptr=None,
+    owner_ptr=None,
+    epoch_ptr=None,
+    DIRECT: tl.constexpr = False,
 ):
     r64 = tl.program_id(0).to(tl.int64)
     p = tl.program_id(1)
@@ -134,12 +202,31 @@ def _k31_markov_step_kernel(
     v = v_off + vl
     rslots = slots_ptr + r64 * NSLOT * NSUB
     if STEP == 0:
+        if DIRECT:  # noqa: SIM102 - specialize out the optional pointer
+            if p == 0:
+                # The counter is shared by serial graph replays. The initial
+                # all-ones peer sentinel is never a valid 14-bit epoch.
+                tag = tl.load(epoch_ptr) + 1
+                tl.store(epoch_ptr, tl.where(tag >= 0x3FFF, 0, tag))
         prev = tl.load(input_ids_ptr + tl.load(anchor_idx_ptr + r64)).to(tl.int64)
     elif TP_SPLIT:
-        prev = _key_token(keys_ptr, NKEY)
+        if DIRECT:
+            prev = _previous_tp_token(
+                rslots,
+                peers_ptr,
+                inbox_ptr,
+                owner_ptr,
+                epoch_ptr,
+                v_off // vocab,
+                p,
+                STEP,
+                NSUB,
+            )
+        else:
+            prev = _key_token(keys_ptr, NKEY)
         if p == 0:
             tl.store(tokens_ptr + r64 * tokens_stride + (STEP - 1), prev)
-            # Step STEP - 1's slots are all-gathered: nobody reads them now.
+            # The gather or the elected local sender has read these slots.
             jj = tl.arange(0, NSUB)
             tl.store(rslots + (STEP - 1) * NSUB + jj, tl.zeros([NSUB], tl.uint64))
     else:
@@ -393,6 +480,7 @@ def run(
     *,
     local_base: bool = False,
     pack_last: bool = False,
+    exchange: tuple[torch.Tensor, ...] | None = None,
 ) -> bool:
     """The Markov loop of ``_sample_sequential`` from its base logits
     ([num_reqs, k, V], or [1, k, V/TP] with local_base) on.
@@ -405,6 +493,9 @@ def run(
     the logits slices once after the last step. With ``pack_last``, the
     final packed keys ride in that logits gather for the local-base TP8
     probabilistic path. The caller must gather raw bytes without casting.
+    With ``exchange``, a sender shares the previous step's local maximum
+    using the draft peer allocation. Each invocation must run in matching
+    order on all ranks and serialize with earlier users of the same buffers.
     Every logit, noise draw and
     token is the whole-vocabulary launch's (``tp_split_why_not`` first)."""
     n_spec = spec.num_speculative_steps
@@ -450,7 +541,7 @@ def run(
     if tp is not None:
         _run_tp(spec, base_logits, w1, w2, greedy, cache, row_mapping, idx_map,
                 sample_pos, tokens, slots, nslot, tp, local_base,
-                pack_last)  # fmt: skip
+                pack_last, exchange)  # fmt: skip
         return True
     for step in range(n_spec):
         _k31_markov_step_kernel[(num_reqs, nb)](
@@ -500,7 +591,7 @@ def run(
 
 def _run_tp(
     spec, base_logits, w1, w2, greedy, cache, row_mapping, idx_map, sample_pos,
-    tokens, slots, nslot, tp, local_base=False, pack_last=False,
+    tokens, slots, nslot, tp, local_base=False, pack_last=False, exchange=None,
 ) -> None:  # fmt: skip
     """``run``'s launches for one request with the vocabulary split over TP."""
     tp_rank, tp_size, gather = tp
@@ -523,6 +614,15 @@ def _run_tp(
     else:
         loc = None if greedy else _local_logits(base_logits.device, n_spec, nv)
     keys = None
+    direct = exchange is not None
+    if direct:
+        # The compact exchange reserves 18 bits for a global token ID.
+        # Each of the four wave64 waves participates in the tag vote.
+        assert local_base and tp_size == 8 and n_spec == 7 and nv == 20480
+        assert NSUB == 64 and NUM_WARPS == 4 and nslot == 8
+        inbox, peers, owner, epoch = exchange
+    else:
+        inbox = peers = owner = epoch = None
     for step in range(n_spec):
         _k31_markov_step_kernel[(1, nv // BLOCK)](
             slots,
@@ -557,11 +657,17 @@ def _run_tp(
             NSUB=NSUB,
             TP_SPLIT=True,
             LOCAL_BASE=local_base,
+            inbox_ptr=inbox,
+            peers_ptr=peers,
+            owner_ptr=owner,
+            epoch_ptr=epoch,
+            DIRECT=direct,
             NKEY=tp_size * NSUB,
             num_warps=NUM_WARPS,
         )
-        # Every rank's NSUB slots of the step (64-bit keys as int32 pairs).
-        if not packed or step + 1 < n_spec:
+        # Retain a final collective (keys or packed logits). Each rank must
+        # finish consuming the inbox before any peer begins the next call.
+        if (not direct and step + 1 < n_spec) or (not packed and step + 1 == n_spec):
             shard = slots[0, step : step + 1].view(torch.int32)
             keys = gather(shard).view(torch.uint64)
     gathered = None if greedy else gather(loc)

@@ -876,3 +876,134 @@ def _bench_worker(
 )
 def test_draft_post_tp8_bench(monkeypatch: pytest.MonkeyPatch) -> None:
     multi_process_parallel(monkeypatch, 8, 1, _bench_worker)
+
+
+def _compact_exchange_checks(
+    runner, comm, markov_sample, device, rank, cpu_group, repeats=64, skew_ms=5
+):
+    """Alternate two graphs sharing only the runner's exchange state."""
+    exchange = runner.make_key_exchange()
+    inbox, peers, owner, epoch = exchange
+    assert inbox.shape == (64,) and peers.shape == (8,)
+    assert not (inbox.view(torch.int64) != -1).any()
+    assert not (owner != -1).any() and epoch.item() == 0
+    assert int(peers[rank].item()) == inbox.data_ptr()
+    guard = runner.markov_mbox(1024)[0][64:].view(torch.int64)
+    assert not (guard != -1).any()
+    tag = 0x3FFA
+    epoch.fill_(tag)  # Cross the 14-bit wrap on the fifth invocation.
+
+    def gather(x):
+        raw = x.view(-1, x.shape[-1]).view(torch.int32)
+        assert comm.should_custom_ag(raw)
+        result = comm.custom_all_gather(raw, dim=1)
+        assert result is not None
+        return result.view(x.dtype).view(*x.shape[:-1], -1)
+
+    def sample(spec, local, direct):
+        assert markov_sample.run(
+            spec,
+            1,
+            local,
+            (rank, 8, gather),
+            local_base=True,
+            pack_last=direct,
+            exchange=exchange if direct else None,
+        )
+
+    def check_state(expected):
+        assert epoch.item() == expected
+        assert (owner[1:7] == expected).all()
+        assert owner[0].item() == owner[7].item() == -1
+        words = inbox.view(torch.int64).reshape(8, 8)
+        assert (((words[1:7] >> 50) & 0x3FFF) == expected).all()
+        assert (words[0] == -1).all() and (words[7] == -1).all()
+        assert (guard == -1).all()
+
+    def check_result(got, ref):
+        assert torch.equal(got.draft_tokens, ref.draft_tokens)
+        if ref.draft_logits is not None:
+            assert torch.equal(
+                got.draft_logits.values.view(torch.int16),
+                ref.draft_logits.values.view(torch.int16),
+            )
+
+    pairs = []
+    rng = torch.Generator(device=device).manual_seed(2232 + rank)
+    for greedy in (False, True):
+        spec = _markov_spec(device, greedy, seed=142 + int(greedy))
+        ref, got = _fresh(spec), _fresh(spec)
+        local = _randn(rng, 1, NSPEC, VOCAB // 8)
+        sample(ref, local, False)
+        # No eager direct invocation. Compile the variant during capture,
+        # as the graph-only lever does, without running a peer wait.
+        graph = torch.cuda.CUDAGraph()
+        with comm.capture(), torch.cuda.graph(graph):
+            sample(got, local, True)
+        assert epoch.item() == tag
+        pairs.append((ref, got, local, graph))
+
+    for iteration in range(repeats):
+        which = (0, 1, 1, 0)[iteration % 4]
+        ref, got, local, graph = pairs[which]
+        local.normal_(generator=rng)
+        ref.input_buffers.input_ids[0] = (iteration * 11329) % VOCAB
+        ref.seeds.fill_(33426 + iteration)
+        ref.sample_pos.add_(1)
+        ref.temperature.fill_(0.65 if iteration % 3 else 1.0)
+        got.draft_tokens.fill_(-1)
+        if got.draft_logits is not None:
+            got.draft_logits.values.fill_(float("nan"))
+        sample(ref, local, False)
+        torch.accelerator.synchronize()
+        dist.barrier(group=cpu_group)
+        if iteration < 16 and rank == iteration % 8:
+            time.sleep(skew_ms / 1000)
+        graph.replay()
+        tag = (tag + 1) % 0x3FFF
+        check_state(tag)
+        check_result(got, ref)
+        if iteration:
+            other_ref, other_got, _, _ = pairs[1 - which]
+            check_result(other_got, other_ref)
+
+    # Exercise the final collective's reuse guarantee with back-to-back
+    # launches and no host-side barrier between different graphs.
+    for _ in range(repeats):
+        for _, _, _, graph in pairs:
+            graph.replay()
+            tag = (tag + 1) % 0x3FFF
+    check_state(tag)
+    for ref, got, _, _ in pairs:
+        check_result(got, ref)
+    dist.barrier(group=cpu_group)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def _compact_exchange_worker(
+    monkeypatch, tp_size, pp_size, rank, distributed_init_port
+):
+    device = _init_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
+    from vllm.distributed import get_tp_group
+    from vllm.distributed.device_communicators.aiter_custom_all_reduce import (
+        AiterCustomAllreduce,
+    )
+
+    from vllm.models.kimi_k3.amd.ops import markov_sample
+    from vllm.models.kimi_k3.amd.specialized_decode.draft.runtime import DraftRunner
+
+    cpu_group = get_tp_group().cpu_group
+    runner = DraftRunner(device, INTER)
+    comm = AiterCustomAllreduce(cpu_group, device)
+    try:
+        _compact_exchange_checks(runner, comm, markov_sample, device, rank, cpu_group)
+    finally:
+        comm.close()
+        runner.peers.close()
+
+
+@needs_gfx950
+@multi_gpu_test(num_gpus=8)
+def test_compact_markov_exchange_tp8(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two graphs swap execution order and wrap the shared tag under rank skew."""
+    multi_process_parallel(monkeypatch, 8, 1, _compact_exchange_worker)
