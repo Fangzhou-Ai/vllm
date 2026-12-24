@@ -418,7 +418,13 @@ class DraftMono:
     """Collective on the TP group: every rank builds it at the same point."""
 
     def __init__(
-        self, model, device: torch.device, heads: bool, *, advance: bool = False
+        self,
+        model,
+        device: torch.device,
+        heads: bool,
+        *,
+        advance: bool = False,
+        tagged_qkv: bool = False,
     ) -> None:
         from vllm.models.kimi_k3.amd.specialized_decode.draft import kernel as dk
 
@@ -487,6 +493,7 @@ class DraftMono:
                 self.weights,
                 gather=self.table is not None,
                 advance=advance,
+                tagged_qkv=tagged_qkv,
             )
         self.served = 0
         self._why_ops: str | None = None
@@ -899,7 +906,10 @@ def setup(spec) -> None:
     why_heads = head_reason(model)
     heads = tp_agree(why_heads is None, group)
     advance = tp_agree(os_flag("K31_DRAFT_EPOCH", "0") == "1", group)
-    mono = DraftMono(model, spec.device, heads, advance=advance)
+    tagged_qkv = (
+        heads and advance and tp_agree(os_flag("K31_DRAFT_QKV", "0") == "1", group)
+    )
+    mono = DraftMono(model, spec.device, heads, advance=advance, tagged_qkv=tagged_qkv)
     if not tp_agree(mono.table is not None, group):
         mono.table = None
         if mono.stack is not None:

@@ -47,6 +47,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.draft.kernel import (
     DraftPostBuild,
     check,
     finish_head,
+    finish_head_rows,
     gu_split,
     gu_tasks,
     launch_parity,
@@ -132,6 +133,10 @@ SW_NP = 48
 SW_K = KV_HEADS * SW_NS
 SW_N = Q_HEADS * 8
 GU_EARLY_STEPS = 6
+# The last 32 workgroups reduce the down projection. Keep the K/V
+# producers and all sixteen finishers off those workgroups.
+QKV_FINISH = 208
+QKV_XOR = 128
 
 
 def sw_vec(addr, off):
@@ -348,7 +353,7 @@ def swa_front(c, key, attn, a):
             sw_combine(c, a, attn, q0, nq, nact, bid - SW_K)
 
 
-def scratch_layout(key: DraftPostBuild) -> dict:
+def scratch_layout(key: DraftPostBuild, *, tagged_qkv: bool = False) -> dict:
     """The mailboxes (tagged pairs), then the plain rows other CTAs read."""
     s = key.tokens
     lay = pair_layout(
@@ -366,8 +371,8 @@ def scratch_layout(key: DraftPostBuild) -> dict:
     for name, nbytes in (
         ("res", s * HIDDEN * 2),
         ("act", s * key.inter * 2),
-        # the qkv GEMV's f32 partials: [task][row][token]
-        ("qkvp", BLOCKS * ROWS * s * 4),
+        # [task][row][token] FP32 or [task][token][row] FP32 + epoch.
+        ("qkvp", BLOCKS * ROWS * s * (8 if tagged_qkv else 4)),
         ("po", KV_HEADS * SW_NP * SW_NS * HEAD_DIM * 4),
         ("pml", KV_HEADS * SW_NP * SW_NS * 8),
     ):
@@ -377,8 +382,9 @@ def scratch_layout(key: DraftPostBuild) -> dict:
     return lay
 
 
-def scratch_bytes(key: DraftPostBuild) -> int:
-    return max(o + n for o, n in scratch_layout(key).values())
+def scratch_bytes(key: DraftPostBuild, *, tagged_qkv: bool = False) -> int:
+    lay = scratch_layout(key, tagged_qkv=tagged_qkv)
+    return max(o + n for o, n in lay.values())
 
 
 def native(lane, wave, w, nbytes, row0, k, live, *, start=0, stop=None):
@@ -670,14 +676,26 @@ def qkv_rows(c, src, w0, k0, cm):
 
 
 @traced
+def send_qkv(c, acc, task):
+    """Every lane writes its current slot, including padded tokens."""
+    tid, red = c["tid"], c["red"]
+    fx.ptr_store(acc, red + (c["wave"] * 64 + c["lane"]) * 4)
+    gpu.barrier()
+    if tid < c["S"] * ROWS:
+        value = row_sum(red, tid % ROWS, tid // ROWS)
+        c["put"](c["qkvp"], task * c["S"] * ROWS + tid, value)
+
+
+@traced
 def stage_native(c, key, a):
-    """The next layer's head on every CTA: qkv task bid (row group bid / 4, K
+    """The next layer's head on every CTA: qkv task (row group task / 4, K
     slice bid % 4; its weights in flight over the MSQ2 wait), the slice's
     normed rows (``a["src"]`` x rstd x the next input_layernorm) in LDS, the
     f32 partial -> QKVP; then the finisher CTAs' heads."""
     s, lane, wave, bid = c["S"], c["lane"], c["wave"], c["bid"]
     q = bid % KSPLIT
-    ops = gemv.tiled_loads(lane, wave, a["w_qkv"], bid * ROWS, QK_K)
+    task = bid ^ fx.Int32(QKV_XOR) if c["tagged_qkv"] else bid
+    ops = gemv.tiled_loads(lane, wave, a["w_qkv"], task * ROWS, QK_K)
     # Prefetch only immutable weights before MSQ. Inactive lanes read
     # the last complete packet and never access activations or write LDS.
     j = fx.min(c["tid"] % 256, 223) * 8
@@ -687,16 +705,31 @@ def stage_native(c, key, a):
     stamp(c["tl_on"], c["tls"], c["tid"], 10)
     qkv_rows(c, a["src"], nn, q * QK_K, a["src_cm"])
     acc = gemv.mfmas(lane, wave, c["xl"], QK_K + LDS_PAD, QK_K, s, ops)
-    store_part(c, acc, bid)
+    if const_expr(c["tagged_qkv"]):
+        send_qkv(c, acc, task)
+    else:
+        store_part(c, acc, bid)
     stamp(c["tl_on"], c["tls"], c["tid"], 11)
-    if bid >= HEAD0:
+    if const_expr(c["tagged_qkv"]):
+        if (bid >= QKV_FINISH) & (bid < QKV_FINISH + NHEAD):
+            finish_head_rows(c, key, a, bid - QKV_FINISH, wave)
+    elif bid >= HEAD0:
         finish_head(c, key, a, bid - HEAD0)
     stamp(c["tl_on"], c["tls"], c["tid"], 12)
 
 
-def build_stack(key: DraftPostBuild, gather: bool = False, advance: bool = False):
-    if (key, gather, advance) in _STACK_BUILDS:
-        return _STACK_BUILDS[key, gather, advance]
+def build_stack(
+    key: DraftPostBuild,
+    gather: bool = False,
+    advance: bool = False,
+    *,
+    tagged_qkv: bool = False,
+):
+    if tagged_qkv and not advance:
+        raise ValueError("Tagged QKV requires the private stack epoch")
+    cache_key = (key, gather, advance, tagged_qkv)
+    if cache_key in _STACK_BUILDS:
+        return _STACK_BUILDS[cache_key]
     check(key)
     assert key.kv_fp8 and key.pre and key.post and not key.embed
     assert not gu_split(key.tokens)
@@ -706,12 +739,16 @@ def build_stack(key: DraftPostBuild, gather: bool = False, advance: bool = False
     assert TP == 8 and ROWS == 16 and AR_TASKS == NR * AR_GROUP == 448
     assert PAIRS == AR_GROUP * 8 and AR_GROUP * AR_PITCH <= THREADS * AR_WIDTH
     assert dk.ar_half_pairs() >= TP * AR_TASKS * AR_PITCH
-    assert scratch_bytes(key) <= STACK_STRIDE - 2048
+    size = scratch_bytes(key, tagged_qkv=tagged_qkv)
+    assert size <= STACK_STRIDE - 2048
+    if tagged_qkv:
+        assert (BLOCKS, KSPLIT, NHEAD, HEAD_DIM, NW) == (256, 4, 16, 64, 224)
+        assert QKV_FINISH + NHEAD <= NW and QKV_XOR == BLOCKS // 2
     if advance:
-        assert scratch_bytes(key) <= EPOCH_BYTES_OFFSET
+        assert size <= EPOCH_BYTES_OFFSET
         assert dk.LAUNCH_SLOTS % 2 == 0 and BLOCKS * 4 <= 2048
     s, inter = key.tokens, key.inter
-    lay = scratch_layout(key)
+    lay = scratch_layout(key, tagged_qkv=tagged_qkv)
     play = peer_layout()
     half = peer_half_bytes()
     xk = HIDDEN
@@ -739,6 +776,9 @@ def build_stack(key: DraftPostBuild, gather: bool = False, advance: bool = False
         name += "_epoch"
         keyed += (("epoch", True),)
     name += "_embed" if gather else ""
+    if tagged_qkv:
+        name += "_qkv"
+        keyed += (("tagged_qkv", True),)
 
     @traced
     def iteration(env, slot):
@@ -789,7 +829,10 @@ def build_stack(key: DraftPostBuild, gather: bool = False, advance: bool = False
             "rstd": env["rstd"],
             "xl": env["xl"],
             "act": scratch + fx.Int64(lay["act"][0]),
-            "qkvp": scratch + fx.Int64(lay["qkvp"][0]),
+            "tagged_qkv": tagged_qkv,
+            "qkvp": sreg(scratch, lay["qkvp"][0], "qkvrdy")
+            if tagged_qkv
+            else scratch + fx.Int64(lay["qkvp"][0]),
             "msq2": sreg(scratch, lay["msq2"][0], "msq2"),
             "qkvrdy": sreg(scratch, lay["qkvrdy"][0], "qkvrdy"),
             "gurdy": sreg(scratch, lay["gurdy"][0], "gurdy"),
@@ -1075,10 +1118,16 @@ def build_stack(key: DraftPostBuild, gather: bool = False, advance: bool = False
                 },
             )
 
-            if bid >= HEAD0:
+            # Publish only after Q/K/V stores have drained, as for the
+            # ordinary stack. The next slot still waits on the same 16 tags.
+            start = QKV_FINISH if tagged_qkv else HEAD0
+            ready = bid >= start
+            if const_expr(tagged_qkv):
+                ready = ready & (bid < start + NHEAD)
+            if ready:
                 notify = Mailbox(tag + 1, health, alarm, region_ids(REGIONS))
                 signal = sreg(scratch, 2 * STACK_STRIDE - 2048, "qkvrdy")
-                publish(notify.put, signal, bid - HEAD0, fx.Int32(1), tid == 0)
+                publish(notify.put, signal, bid - start, fx.Int32(1), tid == 0)
         gpu.barrier()
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -1170,7 +1219,7 @@ def build_stack(key: DraftPostBuild, gather: bool = False, advance: bool = False
             table, workspace, peers, rank, epoch, health, alarm, layers
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
-    _STACK_BUILDS[key, gather, advance] = launch_stack
+    _STACK_BUILDS[cache_key] = launch_stack
     return launch_stack
 
 
@@ -1178,15 +1227,26 @@ class DraftStack:
     """Static packed weights and private scratch for one serial TP8 runner."""
 
     def __init__(
-        self, runner, key: DraftPostBuild, weights, *, gather=False, advance=False
+        self,
+        runner,
+        key: DraftPostBuild,
+        weights,
+        *,
+        gather=False,
+        advance=False,
+        tagged_qkv=False,
     ):
         assert len(weights) == 5
         self.key = key
         self.runner = runner
         self.advance = advance
-        self.fn = build_stack(key, advance=advance)
+        # Both signatures alternate on a single workspace and epoch.
+        self.tagged_qkv = tagged_qkv
+        self.fn = build_stack(key, advance=advance, tagged_qkv=tagged_qkv)
         self.embed_fn = (
-            build_stack(key, gather=True, advance=advance) if gather else None
+            build_stack(key, gather=True, advance=advance, tagged_qkv=tagged_qkv)
+            if gather
+            else None
         )
         self.weights = []
         self.qkv = []

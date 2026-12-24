@@ -499,10 +499,36 @@ def _stack_epoch_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_po
     _stack_case(monkeypatch, tp_size, pp_size, rank, distributed_init_port, True)
 
 
-def _stack_case(monkeypatch, tp_size, pp_size, rank, distributed_init_port, advance):
+@ray.remote(num_gpus=1, max_calls=1)
+@torch.inference_mode()
+def _stack_qkv_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    _stack_case(
+        monkeypatch,
+        tp_size,
+        pp_size,
+        rank,
+        distributed_init_port,
+        True,
+        tagged_qkv=True,
+    )
+
+
+def _stack_case(
+    monkeypatch,
+    tp_size,
+    pp_size,
+    rank,
+    distributed_init_port,
+    advance,
+    *,
+    tagged_qkv=False,
+):
     from vllm.models.kimi_k3.amd.specialized_decode.draft.stack import (
         BLOCKS,
         EPOCH_BYTES_OFFSET,
+        STACK_STRIDE,
+        TAG_SLOTS,
+        scratch_layout,
     )
 
     device = _init_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
@@ -560,6 +586,7 @@ def _stack_case(monkeypatch, tp_size, pp_size, rank, distributed_init_port, adva
         [dict(w, w_qkv=h["w_qkv"]) for w, h in zip(weights, head)],
         gather=True,
         advance=advance,
+        tagged_qkv=tagged_qkv,
     )
     stack.compile()
     private = stack.workspace[
@@ -700,6 +727,13 @@ def _stack_case(monkeypatch, tp_size, pp_size, rank, distributed_init_port, adva
         assert runner.epoch.item() == before + 2
         if advance:
             assert torch.all(private == first_step + 2 * (case + 1))
+        if tagged_qkv:
+            offset, size = scratch_layout(middle, tagged_qkv=True)["qkvp"]
+            epoch = (first_step + 2 * (case + 1)) % (1 << 22)
+            for slot in range(layers):
+                start = slot * STACK_STRIDE + offset
+                tags = stack.workspace[start : start + size].view(torch.int32)[1::2]
+                assert torch.all(tags == epoch * TAG_SLOTS + slot + 1)
         assert torch.equal(gathered, embedding), (rank, length, "embedding")
         assert torch.equal(got, out), (rank, length, "lookup output")
         assert torch.equal(cache.view(torch.uint8), ref_cache.view(torch.uint8))
@@ -707,6 +741,34 @@ def _stack_case(monkeypatch, tp_size, pp_size, rank, distributed_init_port, adva
             assert torch.equal(h["q_out"], ref_head[i]["q_out"])
             assert torch.equal(stack.ao[i].view_as(ao[i]), ao[i])
             assert torch.equal(stack.res[i], res[i])
+
+
+def test_draft_stack_qkv_layout() -> None:
+    """The permutation preserves each K split and keeps K/V off the reducers."""
+    from vllm.models.kimi_k3.amd.specialized_decode.draft import stack
+
+    key = replace(_key(7, pre=True), kv_fp8=True)
+    with pytest.raises(ValueError, match="epoch"):
+        stack.build_stack(key, tagged_qkv=True)
+    plain = stack.scratch_layout(key)
+    tagged = stack.scratch_layout(key, tagged_qkv=True)
+    offset, size = tagged["qkvp"]
+    assert offset % 256 == 0 and size == stack.BLOCKS * key.tokens * stack.ROWS * 8
+    assert plain["qkvp"] == (offset, size // 2)
+    end = 0
+    for start, length in sorted(tagged.values()):
+        assert start >= end
+        end = start + length
+    assert end == stack.scratch_bytes(key, tagged_qkv=True)
+    assert end <= stack.EPOCH_BYTES_OFFSET
+
+    tasks = [bid ^ stack.QKV_XOR for bid in range(stack.BLOCKS)]
+    assert sorted(tasks) == list(range(stack.BLOCKS))
+    for bid, task in enumerate(tasks):
+        assert bid % stack.KSPLIT == task % stack.KSPLIT
+        if task * stack.ROWS // stack.KSPLIT >= stack.Q_HEADS * stack.HEAD_DIM:
+            assert bid < stack.NW
+    assert 0 <= stack.QKV_FINISH <= stack.NW - stack.NHEAD
 
 
 def test_draft_stack_o_tiles() -> None:
@@ -795,6 +857,13 @@ def test_draft_stack_tp8_fp8_swa_replay(monkeypatch: pytest.MonkeyPatch) -> None
 def test_draft_stack_tp8_fused_step(monkeypatch: pytest.MonkeyPatch) -> None:
     """Alternate lookup, plain and standalone launches across a tag wrap."""
     multi_process_parallel(monkeypatch, 8, 1, _stack_epoch_worker)
+
+
+@needs_gfx950
+@multi_gpu_test(num_gpus=8)
+def test_draft_stack_tp8_tagged_qkv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check plain and lookup signatures and every split tag through epoch wrap."""
+    multi_process_parallel(monkeypatch, 8, 1, _stack_qkv_worker)
 
 
 # ---------------------------------------------------------------- Markov

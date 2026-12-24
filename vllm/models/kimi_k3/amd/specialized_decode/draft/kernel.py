@@ -650,17 +650,30 @@ def finish_head_rows(c, key, a, h, tw):
     d = lane
     rg = 4 * h + d // ROWS
     r = d % ROWS
-    v = fx.Float32(0.0)
-    for q in range_constexpr(KSPLIT):
-        v = v + fx.Float32(
-            bo.buffer_load(
-                rsrc(c["qkvp"]),
-                ((rg * KSPLIT + q) * ROWS + r) * s + t,
-                vec_width=1,
-                dtype=T.f32,
-                cache_modifier=CM_DEV,
-            )
+    if const_expr(c.get("tagged_qkv", False)):
+        # One coherent (FP32, tag) pair per split. Do not reassociate the sum.
+        words = c["poll"](
+            [
+                (c["qkvp"], ((rg * KSPLIT + i) * s + t) * ROWS + r, 1)
+                for i in range(KSPLIT)
+            ],
+            batch=KSPLIT,
         )
+        v = fx.Float32(0.0)
+        for q in range_constexpr(KSPLIT):
+            v = v + words[q][0].bitcast(fx.Float32)
+    else:
+        v = fx.Float32(0.0)
+        for q in range_constexpr(KSPLIT):
+            v = v + fx.Float32(
+                bo.buffer_load(
+                    rsrc(c["qkvp"]),
+                    ((rg * KSPLIT + q) * ROWS + r) * s + t,
+                    vec_width=1,
+                    dtype=T.f32,
+                    cache_modifier=CM_DEV,
+                )
+            )
     v = bf16_round(v)
     is_q = h < Q_HEADS
     is_v = h >= Q_HEADS + KV_HEADS
