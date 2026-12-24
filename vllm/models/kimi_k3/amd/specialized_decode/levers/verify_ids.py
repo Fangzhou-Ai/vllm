@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Use the verifier inputs prepared by Kimi's delayed C1 combine."""
+
+import torch
+
+from vllm.logger import init_logger
+from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
+from vllm.v1.worker.gpu.sample.output import SamplerOutput
+from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
+from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
+    RejectionSampler,
+    get_max_chunk_logits,
+)
+
+logger = init_logger(__name__)
+
+
+@triton.jit
+def _combine_verify_ids(ids, last, drafts, lens, prefill, indices, samples):
+    row = tl.arange(0, 8)
+    seq_len = tl.load(lens)
+    prefix = tl.load(prefill)
+    first = tl.load(ids)
+    anchor = tl.load(last).to(tl.int32)
+    draft = tl.load(drafts + row - 1, mask=row > 0, other=0).to(tl.int32)
+    proposed = tl.where(row == 0, anchor, draft)
+    # The target replay expects the prompt tail unchanged, as in
+    # _combine_sampled_and_draft_tokens_kernel. The verifier receives -1
+    # for every placeholder past the first input, as in gather_draft_sampled.
+    valid = seq_len - 8 >= prefix
+    update = tl.where(row == 0, valid, seq_len > prefix)
+    tl.store(ids + row, proposed, mask=update)
+    tl.store(indices + row, row)
+    held = tl.where(row == 0, first, -1)
+    tl.store(samples + row, tl.where(valid, proposed, held))
+
+
+def prepare(runner, ids, last, drafts, lens, prefix, indices, steps, num_logits, nnew):
+    # Only called during same-request C1 pure decode on sideprep's full graph.
+    # This fixes query_start_loc and cu_num_logits to [0, 8] and the single
+    # request slot to zero. prepare_pos_seq_lens therefore wrote
+    # positions[i] == seq_len - 8 + i. Every expanded local index equals i.
+    if (
+        num_logits != 8
+        or steps != 7
+        or nnew != 1
+        or runner.max_num_reqs != 1
+        or runner.decode_query_len != 8
+        or runner.pcp_manager is not None
+        or runner.batch_sharder is not None
+        or runner.adaptive_verification is not None
+        or runner.fast_prefill is not None
+        or ids.numel() < 8
+        or ids.dtype != torch.int32
+        or not ids.is_contiguous()
+        or last.numel() != 1
+        or drafts.shape != (1, 7)
+        or not drafts.is_contiguous()
+        or lens.numel() != 1
+        or prefix.numel() != 1
+    ):
+        return None
+    # The exact indices tensor lives with the input batch through sampling.
+    # A different batch or an operation replacing this tensor loses the marker.
+    samples = ids.new_empty(8)
+    indices._sd_verify_ids = samples
+
+    def launch():
+        _combine_verify_ids[(1,)](
+            ids, last, drafts, lens, prefix, indices, samples, num_warps=1
+        )
+
+    return launch
+
+
+def sample(verify, logits, batch, cache, samples):
+    """One whole verification chunk, with the standard sampler and counts."""
+    if (
+        type(verify) is not RejectionSampler
+        or verify.num_speculative_steps != 7
+        or verify.enable_adaptive_verification
+        or verify.watermark_key is not None
+        or verify.fly_window_size != 0
+        or type(cache) is not DraftLogitsCache
+        or cache.row_mapping is not None
+        or batch.num_reqs != 1
+        or batch.num_reqs_after_padding != 1
+        or batch.num_tokens != 8
+        or batch.num_tokens_after_padding != 8
+        or batch.num_draft_tokens != 7
+        or batch.has_structured_output_reqs
+        or batch.has_prefill
+        or batch.pcp is not None
+        or batch.idx_mapping_np.shape != (1,)
+        or batch.idx_mapping_np[0] != 0
+        or batch.cu_num_logits_np.shape != (2,)
+        or batch.cu_num_logits_np[0] != 0
+        or batch.cu_num_logits_np[1] != 8
+        or logits.shape[0] != 8
+        or get_max_chunk_logits(logits.shape[1]) < 8
+        or batch.positions.shape != (8,)
+        or batch.positions.dtype != torch.int64
+        or not batch.positions.is_contiguous()
+    ):
+        return None
+    sampler = verify.sampler
+    if (
+        type(sampler) is not Sampler
+        or sampler.return_sampling_mask
+        or sampler.compute_nans
+        or sampler.trace_replay_state is not None
+        or len(sampler.logits_processors) != 3
+        or sampler.sampling_states.num_logprobs[0] != NO_LOGPROBS
+    ):
+        return None
+    # Keep all processors, mask and RNG logic in _verify. The sole chunk
+    # starts at row zero. Its cu_num_logits is already relative to that row.
+    _, sampled, count = verify._verify(
+        logits,
+        cache,
+        samples,
+        batch.positions,
+        batch.cu_num_logits,
+        batch.idx_mapping,
+        batch.idx_mapping_np,
+        batch.expanded_idx_mapping,
+        batch.expanded_local_pos,
+        batch.seq_lens_cpu_upper_bound.numpy(),
+        samples,
+    )
+    count, rejected = get_num_sampled_and_rejected(
+        count,
+        batch.seq_lens,
+        batch.cu_num_logits,
+        batch.idx_mapping,
+        sampler.req_states.prefill_len.gpu,
+    )
+    logger.info_once("K31_VERIFY_IDS reused the combined C1 IDs in verification")
+    return SamplerOutput(
+        sampled_token_ids=sampled,
+        logprobs_tensors=None,
+        num_nans=None,
+        num_sampled=count,
+        num_rejected=rejected,
+    )

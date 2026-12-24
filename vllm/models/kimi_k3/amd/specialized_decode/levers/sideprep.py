@@ -20,8 +20,8 @@ What the running drafter reads that the prep writes is kept apart:
   forward does not read them);
 - ``combine_sampled_and_draft_tokens`` (input ids from this step's drafts,
   logits indices) launches right before the target replay, after the drafter.
-Every launch is the stock one with the stock arguments: bitwise the same
-inputs. Any step that is not a one-request FULL replay waits for the drafter
+With K31_VERIFY_IDS=1, the delayed C1 combine can also produce the verifier's
+IDs. Any step that is not a one-request FULL replay waits for the drafter
 before its prep (stock order). Under decode_backend=latency_specialized only."""
 
 import functools
@@ -319,6 +319,30 @@ def _wrap_combine(stock):
         logits_indices = torch.empty(
             num_logits, dtype=torch.int64, device=input_ids.device
         )
+
+        if (
+            os.getenv("K31_VERIFY_IDS", "0") == "1"
+            and p.rejoin
+            and num_reqs == 1
+            and r is not None
+        ):
+            from vllm.models.kimi_k3.amd.specialized_decode.levers import verify_ids
+
+            fused = verify_ids.prepare(
+                r,
+                input_ids,
+                last_sampled_tokens,
+                draft_tokens,
+                seq_lens,
+                prefill_len,
+                logits_indices,
+                steps,
+                num_logits,
+                num_new_sampled_tokens,
+            )
+            if fused is not None:
+                p.pending = fused
+                return logits_indices
 
         def launch():
             _combine_sampled_and_draft_tokens_kernel[(num_reqs,)](

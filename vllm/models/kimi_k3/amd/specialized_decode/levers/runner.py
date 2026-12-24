@@ -308,6 +308,19 @@ def _sample_identity(self, hidden_states, input_batch, grammar_output):
         # Rejection sampling for spec decoding.
         assert self.rejection_sampler is not None
         assert self.speculator is not None
+        samples = getattr(input_batch.logits_indices, "_sd_verify_ids", None)
+        if samples is not None and grammar_output is None:
+            from vllm.models.kimi_k3.amd.specialized_decode.levers import verify_ids
+
+            checked = verify_ids.sample(
+                self.rejection_sampler,
+                logits,
+                input_batch,
+                self.speculator.draft_logits,
+                samples,
+            )
+            if checked is not None:
+                return checked, checked.num_sampled, checked.num_rejected
         sampler_output = self.rejection_sampler(
             logits,
             input_batch,
