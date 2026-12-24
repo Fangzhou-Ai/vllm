@@ -44,6 +44,7 @@ def install() -> None:
     wrap(GPUModelRunner, "execute_model", _wrap_execute_model)
     wrap(GPUModelRunner, "prepare_inputs", _wrap_prepare_inputs)
     wrap(GPUModelRunner, "sample", _wrap_sample)
+    wrap(GPUModelRunner, "postprocess_sampled", _wrap_postprocess_sampled)
 
 
 def _wrap_release_graphs(stock):
@@ -320,6 +321,14 @@ def _sample_identity(self, hidden_states, input_batch, grammar_output):
                 samples,
             )
             if checked is not None:
+                if os.getenv("K31_VERIFY_POST", "0") == "1":
+                    checked.num_rejected._sd_verify_post = (
+                        input_batch.idx_mapping,
+                        checked.sampled_token_ids,
+                        checked.num_sampled,
+                        input_batch.query_start_loc,
+                        input_batch.seq_lens,
+                    )
                 return checked, checked.num_sampled, checked.num_rejected
         sampler_output = self.rejection_sampler(
             logits,
@@ -331,3 +340,49 @@ def _sample_identity(self, hidden_states, input_batch, grammar_output):
 
     assert sampler_output is not None
     return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
+
+
+def _wrap_postprocess_sampled(stock):
+    @functools.wraps(stock)
+    def postprocess_sampled(
+        self,
+        idx_mapping,
+        sampled_tokens,
+        num_sampled,
+        num_rejected,
+        query_start_loc=None,
+        draft_tokens=None,
+    ):
+        mark = getattr(num_rejected, "_sd_verify_post", None)
+        if mark is not None:
+            # A private, single-use marker on a fresh per-step tensor. No
+            # runner-global pointer survives a failure or a fallback.
+            del num_rejected._sd_verify_post
+            idx, sampled, count, starts, lens = mark
+            if (
+                draft_tokens is None
+                and idx is idx_mapping
+                and sampled is sampled_tokens
+                and count is num_sampled
+                and starts is query_start_loc
+                and preparation_on(EAGERPREP)
+            ):
+                from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+                    post_verify,
+                )
+
+                if post_verify.try_update(
+                    self, idx, sampled, count, num_rejected, starts, lens
+                ):
+                    return None
+        return stock(
+            self,
+            idx_mapping,
+            sampled_tokens,
+            num_sampled,
+            num_rejected,
+            query_start_loc,
+            draft_tokens,
+        )
+
+    return postprocess_sampled
