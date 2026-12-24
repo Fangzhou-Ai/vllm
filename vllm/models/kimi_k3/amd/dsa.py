@@ -430,14 +430,20 @@ def _select_shard(
 ):
     from vllm.distributed import get_tp_group
 
-    from .specialized_decode.levers.tpgather import all_gather_last
-
     group = get_tp_group()
     if group.world_size != 8:
         return False
     rank = group.rank_in_group
     payload, scales = quantized
     logits = _score_shard(payload, scales, cache, weights, table, starts, ends, rank)
+    return _consume_shard_logits(group, logits, ends, selected, max_model_len)
+
+
+def _consume_shard_logits(group, logits, ends, selected, max_model_len):
+    """Same pull, direct and gathered top-k paths for D1a and split scoring."""
+    from .specialized_decode.levers.tpgather import all_gather_last
+
+    rank = group.rank_in_group
     if _PULL_INDEX and _DIRECT_INDEX and _COMPACT_TOPK:
         from .specialized_decode.runtime.pull import try_publish
 

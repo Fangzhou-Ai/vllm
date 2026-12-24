@@ -46,7 +46,13 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import const_expr, gpu, range_constexpr
+from aiter.ops.flydsl.kernels.mqa_logits.pa_mqa_logits_fp4_rowgroup import (
+    _add,
+    _fma,
+    _permlane_swap,
+    _vop,
+)
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import Int32, Int64, T
 
@@ -91,8 +97,10 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.debug import (
     stamp_flush,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.mx import (
+    FP4,
     clamp_fp8,
     code_ceil,
+    mfma_scaled,
     pow2,
     rcp_pow2,
 )
@@ -187,7 +195,7 @@ assert X_TASKS > 0 and XA0 + X_TASKS <= NA and QB0 >= MAX_S and UK0 + UK_TASKS =
 assert IQ_TASKS == BLOCKS and NOPE % WAVES == 0 and QL % (4 * 384) == 0
 
 _STREAM = fx.Stream(None)
-REGIONS = ("part", "wgt", "msq", "xrdy", "qa", "qcr", "qn", "ikr", "iqa")
+REGIONS = ("part", "wgt", "msq", "xrdy", "qa", "qcr", "qn", "ikr", "iqa", "idr")
 _SOURCES = source_digest(".")
 
 
@@ -210,6 +218,7 @@ class DsaPreBuild:
     iw_scale: float = 1.0
     opt: int = DSA_PRE_OPT
     tiled: bool = False
+    score_ctas: int = 0  # 256 for one rank-owned TP8 causal row
 
 
 ABI = KernelAbi(
@@ -258,6 +267,12 @@ ABI = KernelAbi(
         "health",
         "alarm",
         "tl",
+        "score_logits",
+        "score_table",
+        "score_end",
+        "score_last",
+        "score_row",
+        "score_pitch",
     )
 )
 
@@ -265,6 +280,7 @@ ABI = KernelAbi(
 def scratch_layout(key: DsaPreBuild) -> dict:
     s, ns = key.tokens, key.nblocks + 1
     pairs = {
+        "idr": BLOCKS if key.score_ctas else 0,
         "part": NA * s * ns * 2,
         "wgt": s * (ns + 1),
         "msq": NA * s,
@@ -449,6 +465,7 @@ def stage_proj(c, task, ops, t0, n):
                 fx.Vector.from_elements([v0 * ws, v1 * ws], fx.Float32),
                 rsrc(a["iw_out"]),
                 t * IVN + col,
+                cache_modifier=c["score_cm"],
             )
     gpu.barrier()
 
@@ -535,11 +552,19 @@ def stage_ikey(c, t, y, pre_slot=None):
         off = islot % IK_PAGE
         base = a["ik_cache"] + fx.Int64(islot // IK_PAGE) * a["ik_cs"]
         bo.buffer_store(
-            fx.Int32(h).to(fx.Uint16), rsrc(base), (g * 1024 + off * 16) // 2 + tid % 8
+            fx.Int32(h).to(fx.Uint16),
+            rsrc(base),
+            (g * 1024 + off * 16) // 2 + tid % 8,
+            cache_modifier=c["score_cm"],
         )
         if tid % 8 == 0:
             at = IK_SCALES + g * 64 + (off % 16) * 4 + off // 16
-            bo.buffer_store(fx.Int32(code).to(fx.Uint8), rsrc(base), at)
+            bo.buffer_store(
+                fx.Int32(code).to(fx.Uint8),
+                rsrc(base),
+                at,
+                cache_modifier=c["score_cm"],
+            )
     m1 = fx.Int32(-1)
     bo.buffer_store(
         fx.Vector.from_elements([m1, m1, m1, m1], fx.Int32),
@@ -732,16 +757,29 @@ def stage_iq(c, task, ops, lds_qc=False):
         acc = gemv.mfmas(lane, wave, c["xl"], QCROW, QL, n, ops)
         fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
         gpu.barrier()
-        r2 = tid % 8
-        tt = fx.min(tid // 8, n - 1)
-        v0 = row_sum(red, 2 * r2, tt)
-        v1 = row_sum(red, 2 * r2 + 1, tt)
-        if tid < 8 * n:
-            at = (t0 + tt) * IQN + task * ROWS + 2 * r2
-            bo.buffer_store(bf16_pair(v0, v1), rsrc(a["iq_out"]), at // 2)
-        if const_expr(c["idx"]):
-            iq_fp4(c, task, t0 + tt, bf16r(v0), bf16r(v1), tid < 8 * n)
-        gpu.barrier()
+        if const_expr(c["score_ctas"]):
+            if tid < 64:
+                r2 = tid % 8
+                tt = fx.min(tid // 8, n - 1)
+                v0 = row_sum(red, 2 * r2, tt)
+                v1 = row_sum(red, 2 * r2 + 1, tt)
+                at = (t0 + tt) * IQN + task * ROWS + 2 * r2
+                bo.buffer_store(bf16_pair(v0, v1), rsrc(a["iq_out"]), at // 2)
+                iq_fp4(c, task, t0 + tt, bf16r(v0), bf16r(v1), tid < 8 * n)
+        else:
+            r2 = tid % 8
+            tt = fx.min(tid // 8, n - 1)
+            v0 = row_sum(red, 2 * r2, tt)
+            v1 = row_sum(red, 2 * r2 + 1, tt)
+            if tid < 8 * n:
+                at = (t0 + tt) * IQN + task * ROWS + 2 * r2
+                bo.buffer_store(bf16_pair(v0, v1), rsrc(a["iq_out"]), at // 2)
+            if const_expr(c["idx"]):
+                iq_fp4(c, task, t0 + tt, bf16r(v0), bf16r(v1), tid < 8 * n)
+        if const_expr(c["score_ctas"]):
+            publish(c["put"], c["idr"], c["bid"], fx.Int32(1), tid == 0)
+        else:
+            gpu.barrier()
 
 
 @traced
@@ -764,11 +802,157 @@ def iq_fp4(c, task, t, v0, v1, live):
     g = (task % 8) // 2
     if live:
         at = t * (IQN // 2) + task * 8 + r2
-        bo.buffer_store(fx.Int32(b).to(fx.Uint8), rsrc(a["iq_pay"]), at)
+        bo.buffer_store(
+            fx.Int32(b).to(fx.Uint8),
+            rsrc(a["iq_pay"]),
+            at,
+            cache_modifier=c["score_cm"],
+        )
     if live & (r2 == 0):
         sc = (half == 0).select(code, fx.Int32(0))
         at = t * 256 + g * 64 + (h % 16) * 4 + 2 * half + h // 16
-        bo.buffer_store(fx.Int32(sc).to(fx.Uint8), rsrc(a["iq_sc"]), at)
+        bo.buffer_store(
+            fx.Int32(sc).to(fx.Uint8),
+            rsrc(a["iq_sc"]),
+            at,
+            cache_modifier=c["score_cm"],
+        )
+
+
+# ---------------------------------------------------------------- FP4 scoring
+def score_load(c, p, last, table, pages):
+    """The 64 keys and four scale planes of one page, as in fp4_indexer_logits."""
+    lane, a = c["lane"], c["args"]
+    ln, g = lane & 15, (lane >> 4) & 3
+    page = fx.Int32(
+        bo.buffer_load(
+            table, fx.min(p, pages - 1), vec_width=1, dtype=T.i32, is_scalar=True
+        )
+    )
+    phys = fx.min(fx.max(uniform(page), fx.Int32(0)), last)
+    address = a["ik_cache"] + fx.Int64(phys) * a["ik_cs"]
+    live = (p < pages).select(fx.Int32(1), fx.Int32(0))
+    r = rsrc(address, fx.Int64(live * IK_SCALES))
+    scales = rsrc(address + IK_SCALES, fx.Int64(live * 256))
+    sc = bo.buffer_load(
+        scales, g * 16 + ln, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
+    )
+    keys = [
+        bo.buffer_load(
+            r,
+            g * 256 + ln * 4 + nt * 64,
+            vec_width=4,
+            dtype=T.i32,
+            cache_modifier=CM_DEV,
+        )
+        for nt in range(4)
+    ]
+    return keys + [sc]
+
+
+def score_tile(c, p, keys, q, qs, wt, out):
+    """Keep the shipped lane FMA order, permlane reductions and score address."""
+    zero = fx.Vector.filled(4, 0.0, fx.Float32)
+
+    def mm(nt):
+        rocdl.s_setprio(1)
+        kv, kvs = fx.Vector(keys[nt]), fx.Int32(keys[4])
+        accs = [
+            mfma_scaled(q[mi], kv, zero, qs, kvs, FP4, FP4, mi, nt) for mi in range(2)
+        ]
+        rocdl.s_setprio(0)
+        return accs
+
+    tile = []
+    accs = mm(0)
+    for nt in range(4):
+        cur = accs
+        if nt < 3:
+            accs = mm(nt + 1)
+            rocdl.sched_barrier(0)
+        total = None
+        for mi in range(2):
+            for e in range(4):
+                v = fx.max(fx.Float32(cur[mi][e]), fx.Float32(0.0))
+                w = wt[mi][e]
+                total = (
+                    _vop("v_mul_f32 $0, $1, $2", v, w)
+                    if total is None
+                    else _fma(v, w, total)
+                )
+        tile.append(total)
+    x, y = _permlane_swap(rocdl.permlane32_swap, tile[0], tile[2])
+    lo = _add(x, y)
+    x, y = _permlane_swap(rocdl.permlane32_swap, tile[1], tile[3])
+    hi = _add(x, y)
+    x, y = _permlane_swap(rocdl.permlane16_swap, lo, hi)
+    bo.buffer_store(fx.Float32(_add(x, y)), out, p * IK_PAGE + c["lane"])
+
+
+@traced
+def score_stage(
+    c, score_logits, score_table, score_end, score_last, score_row, score_pitch
+):
+    """A wave owns one row across a strided subset of logical pages at DCP1."""
+    lane, tid, a = c["lane"], c["tid"], c["args"]
+    ln, g = lane & 15, (lane >> 4) & 3
+    j = uniform(c["bid"] * WAVES + c["wave"])
+    parts = c["score_ctas"] * WAVES
+    n = uniform(fx.min(fx.max(ld_i32(score_end, 0), fx.Int32(0)), score_pitch))
+    pages = (n + IK_PAGE - 1) // IK_PAGE
+    table = rsrc(score_table)
+
+    # Each publishing CTA has completed its Q bytes and scales. This includes
+    # the eight cache writers and both head-weight writers. Polling uses the
+    # same fail-stop deadline as the surrounding 256-CTA D1a kernel.
+    if tid < BLOCKS:
+        c["poll"]([(c["idr"], tid, 1)])
+    gpu.barrier()
+    if j < pages:
+        q = [
+            fx.Vector(
+                bo.buffer_load(
+                    rsrc(a["iq_pay"]),
+                    ((score_row * IVN + 16 * mi + ln) * 64 + 16 * g) // 4,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
+                )
+            )
+            for mi in range(2)
+        ]
+        qs = fx.Int32(
+            bo.buffer_load(
+                rsrc(a["iq_sc"]),
+                (score_row * 4 + g) * 16 + ln,
+                vec_width=1,
+                dtype=T.i32,
+                cache_modifier=CM_DEV,
+            )
+        )
+        wt = [
+            fx.Vector(
+                bo.buffer_load(
+                    rsrc(a["iw_out"]),
+                    score_row * IVN + 16 * mi + 4 * g,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
+                )
+            ).bitcast(fx.Float32)
+            for mi in range(2)
+        ]
+        out = rsrc(score_logits, fx.Int64(n * 4))
+        chunks = (pages - j + 4 * parts - 1) // (4 * parts)
+        for it in range(0, fx.Int32(chunks), 1):
+            p = j + (4 * parts) * fx.Int32(it)
+            keys = [
+                score_load(c, p + k * parts, score_last, table, pages) for k in range(4)
+            ]
+            score_tile(c, p, keys[0], q, qs, wt, out)
+            for k in range_constexpr(1, 4):
+                if p + k * parts < pages:
+                    score_tile(c, p + k * parts, keys[k], q, qs, wt, out)
 
 
 # ---------------------------------------------------------------- W_UK (bf16)
@@ -908,6 +1092,17 @@ def build(key: DsaPreBuild):
     lay = scratch_layout(key)
     xrow = HIDDEN + LDS_PAD
     assert 1 <= s <= 16 and key.nblocks >= 1
+    if key.score_ctas:
+        assert (
+            key.score_ctas == BLOCKS
+            and s == 8
+            and key.delta
+            and key.idx
+            and key.opt == 253
+            and key.tiled
+            and not key.dump
+            and not key.timeline
+        )
     token = bool(key.opt & OPT_TOKEN) and s == 8
 
     @fx.struct
@@ -936,7 +1131,7 @@ def build(key: DsaPreBuild):
 
     keyed = key_tuple(key, _SOURCES)
     name = (
-        f"k3_mono_dsa_pre_s{s}_nb{key.nblocks}_d{int(key.delta)}"
+        f"k3_mono_dsa_pre_sc{key.score_ctas}_s{s}_nb{key.nblocks}_d{int(key.delta)}"
         f"{'_tile' if key.tiled else ''}"
         f"_t{int(key.timeline)}{'_dump' if key.dump else ''}"
         f"{'_idx' if key.idx else ''}{f'_o{key.opt}' if key.opt else ''}"
@@ -988,6 +1183,12 @@ def build(key: DsaPreBuild):
         health: Int64,
         alarm: Int64,
         tl: Int64,
+        score_logits: Int64,
+        score_table: Int64,
+        score_end: Int64,
+        score_last: Int32,
+        score_row: Int32,
+        score_pitch: Int32,
     ):
         _ = keyed
         tid = fx.thread_idx.x
@@ -1014,6 +1215,10 @@ def build(key: DsaPreBuild):
             "dump": key.dump,
             "idx": key.idx,
             "iw_scale": key.iw_scale,
+            "score_ctas": key.score_ctas,
+            # Same-grid consumers can run on a different XCD. The writer
+            # must use device scope as well as draining before publication.
+            "score_cm": CM_DEV if key.score_ctas else 0,
             "tiled": key.tiled,
             "opt": key.opt,
             "ar_tok": 3 if token else 0,
@@ -1129,6 +1334,17 @@ def build(key: DsaPreBuild):
             stamp(on, tls, tid, 8)
             if bid >= UK0:
                 stage_uk(c, bid - UK0)
+        if const_expr(key.score_ctas):  # noqa: SIM102
+            if bid < key.score_ctas:
+                score_stage(
+                    c,
+                    score_logits,
+                    score_table,
+                    score_end,
+                    score_last,
+                    score_row,
+                    score_pitch,
+                )
         stamp(on, tls, tid, 9)
         stamp_flush(on, tls, tl, tid, bid, TL_POINTS)
 
@@ -1178,6 +1394,12 @@ def build(key: DsaPreBuild):
         health: Int64,
         alarm: Int64,
         tl: Int64,
+        score_logits: Int64,
+        score_table: Int64,
+        score_end: Int64,
+        score_last: Int32,
+        score_row: Int32,
+        score_pitch: Int32,
         stream: fx.Stream = _STREAM,
     ):
         _ = keyed
@@ -1226,6 +1448,12 @@ def build(key: DsaPreBuild):
             health,
             alarm,
             tl,
+            score_logits,
+            score_table,
+            score_end,
+            score_last,
+            score_row,
+            score_pitch,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     ABI.check(dsa_pre, launch)
@@ -1345,6 +1573,10 @@ def dsa_pre(
     iq_pay=None,
     iq_sc=None,
     iw_out=None,
+    score_logits=None,
+    score_table=None,
+    score_end=None,
+    score_row=0,
 ):
     """Host launcher. ``w_uk`` vLLM's ``W_UK_T`` [12, 128, 512] bf16 (latent
     contiguous); ``kv_cache`` [blocks, block_size, 656] one-byte records;
@@ -1382,6 +1614,18 @@ def dsa_pre(
         ):
             assert o.dtype == dt and o.is_contiguous(), o.dtype
             assert tuple(o.shape) == shape, (tuple(o.shape), shape)
+    if key.score_ctas:
+        assert ik_cache is not None and ik_cache.size(0) > 0
+        assert score_logits.dtype == torch.float32 and score_logits.is_contiguous()
+        assert score_table.ndim == score_logits.ndim == 2
+        assert score_table.size(0) == score_logits.size(0) == 1
+        assert score_table.device == prefix.device == score_end.device
+        assert score_logits.device == prefix.device
+        assert 0 < score_table.size(1) <= 16400
+        assert score_table.dtype == torch.int32 and score_table.is_contiguous()
+        assert score_end.dtype == torch.int32 and score_end.numel() == 1
+        assert score_logits.numel() == score_table.numel() * 64
+        assert 0 <= score_row < 8
     run_launch(
         build(key),
         prefix.data_ptr(),
@@ -1428,5 +1672,11 @@ def dsa_pre(
         health.data_ptr(),
         alarm,
         ptr(tl),
+        ptr(score_logits),
+        ptr(score_table),
+        ptr(score_end),
+        0 if ik_cache is None else ik_cache.size(0) - 1,
+        score_row,
+        0 if score_logits is None else score_logits.numel(),
         torch.cuda.current_stream(),
     )

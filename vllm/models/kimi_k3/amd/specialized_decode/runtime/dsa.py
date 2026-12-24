@@ -642,6 +642,81 @@ def prologue_reasons(layer, kv_cache=None) -> list[str]:
     return dsa_pre.check_inputs(kv_cache=kv_cache, **t)
 
 
+def _score_enabled(layer) -> bool:
+    """Only the narrow, tiled K3.1 path with one folded consumer per TP rank."""
+    import os
+
+    if os.getenv("K31_DSA_PRE_SCORE") != "1" or layer.tiled_pre is None:
+        return False
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.pull import supports
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import DSA_PROJECTIONS
+
+    return (
+        pre_opt() == 253
+        and supports(layer, layer.runner)
+        and all(k in layer.tiled_pre for k in DSA_PROJECTIONS)
+    )
+
+
+def _score_row(ind, md, device):
+    """One full causal row per rank, matching the sharded indexer's decode tile."""
+    from vllm.distributed import get_tp_group
+    from vllm.models.kimi_k3.amd.dsa import _SHARD_INDEXER
+    from vllm.models.kimi_k3.amd.ops.fp4_indexer import decode_tile_size
+
+    dec = md.decode
+    table = md.block_table
+    if (
+        not _SHARD_INDEXER
+        or ind.dcp_scores is not None
+        or md.num_prefills
+        or not md.num_decodes
+        or md.num_decode_tokens != 8
+        or dec is None
+        or dec.requires_padding
+        or dec.query_start_loc is None
+        or dec.query_start_loc.numel() != 2
+        or dec.seq_lens.numel() != 8
+        or dec.seq_lens.dtype != torch.int32
+        or dec.seq_lens.device != device
+        or not dec.seq_lens.is_contiguous()
+        or table is None
+        or table.dtype != torch.int32
+        or table.device != device
+        or table.ndim != 2
+        or table.size(0) < 1
+        or table.size(1) not in (16384, 16400)
+        or table.stride(1) != 1
+    ):
+        return None
+    pitch = table.shape[1] * 64
+    if (
+        decode_tile_size(
+            ind.max_model_len,
+            pitch,
+            ind.topk_indices_buffer.shape[1],
+            ind.index_num_heads,
+        )
+        < 8
+    ):
+        return None
+    group = get_tp_group()
+    if group.world_size != 8:
+        return None
+    rank = group.rank_in_group
+    ends = dec.seq_lens.view(-1)
+    return (
+        group,
+        ends,
+        dict(
+            score_logits=torch.empty((1, pitch), dtype=torch.float32, device=device),
+            score_table=table[:1],
+            score_end=ends[rank : rank + 1],
+            score_row=rank,
+        ),
+    )
+
+
 def indexer_tail(w, iq, ik, iv, prep=None) -> None:
     """``KimiK3DSAIndexer.forward`` past its projections (D1a's ``iq``, ``ik``,
     ``iv``): ``kimi_fp4_indexer`` (the key store, scoring, top-k). ``prep``:
@@ -996,6 +1071,7 @@ class DsaM1Layer(MlaOpsLayer):
                     "not support: " + "; ".join(why)
                 )
         self.idx = self.pre and indexer_prep_on(self.wrapper)
+        self.score_ctas = 0
         if self.pre:
             logger.info_once(
                 "Kimi-K3 specialized decode: D1a runs the MXFP4 indexer prep: %s",
@@ -1090,7 +1166,7 @@ class DsaM1Layer(MlaOpsLayer):
         """D1a a chunk of rows a launch past its rows."""
         return False
 
-    def _pre_key(self, delta: bool, tokens: int | None = None):
+    def _pre_key(self, delta: bool, tokens: int | None = None, *, score=False):
         from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre
 
         layer, w = self.layer, self.wrapper
@@ -1111,6 +1187,7 @@ class DsaM1Layer(MlaOpsLayer):
             ),
             opt=pre_opt(),
             tiled=self.tiled_pre is not None,
+            score_ctas=self.score_ctas if score else 0,
         )
 
     def builds(self) -> list:
@@ -1122,6 +1199,11 @@ class DsaM1Layer(MlaOpsLayer):
             out = [*(self.front.key(d) for d in (True, False)), *out]
         # a layer after another always has a pending delta
         pre = [self._pre_key(True, n) for n in sorted({n for _, n, _ in self.chunks})]
+        # The tiled views were prepared after layer construction. Freeze
+        # this choice together with both the regular and fused prebuilds.
+        if _score_enabled(self):
+            self.score_ctas = 256
+            pre.append(self._pre_key(True, score=True))
         return [*pre, *out] if self.pre else out
 
     def w_v(self) -> torch.Tensor:
@@ -1289,10 +1371,13 @@ class DsaM1Layer(MlaOpsLayer):
         ik = prefix.new_empty(s, dsa_pre.IKD)
         iv = prefix.new_empty(s, dsa_pre.IVN)
         idx, prep = {}, None
+        scored = None
         if self.idx:
             ind = w.indexer
             ik_cache = ind.k_cache.kv_cache
             islots = get_forward_context().attn_metadata[ind.k_cache.prefix]
+            if self.score_ctas and delta is not None and s == 8:
+                scored = _score_row(ind, islots, prefix.device)
             islots = islots.slot_mapping[:s]
             why = dsa_pre.idx_reasons(ik_cache, islots, ind.topk_indices_buffer, s)
             assert not why, why
@@ -1322,7 +1407,7 @@ class DsaM1Layer(MlaOpsLayer):
         for r, n, slot in self.chunks:
             rs = slice(r, r + n)
             dsa_pre.dsa_pre(
-                self._pre_key(delta is not None, n),
+                self._pre_key(delta is not None, n, score=scored is not None),
                 prefix=prefix[rs],
                 delta=None if delta is None else delta[rs],
                 blocks=blocks[rs],
@@ -1340,8 +1425,21 @@ class DsaM1Layer(MlaOpsLayer):
                 layer=slot,
                 **runner.launch_args(),
                 **{k: v if k == "ik_cache" else v[rs] for k, v in idx.items()},
+                **(scored[2] if scored is not None else {}),
             )
-        if not w.skip_topk:
+        if scored is not None:
+            from vllm.models.kimi_k3.amd.dsa import _consume_shard_logits
+
+            group, ends, score = scored
+            _consume_shard_logits(
+                group,
+                score["score_logits"],
+                ends,
+                w.indexer.topk_indices_buffer[:8],
+                w.indexer.max_model_len,
+            )
+            logger.info_once("K31_DSA_PRE_SCORE fused one TP8 row into D1a")
+        elif not w.skip_topk:
             indexer_tail(w, iq, ik, iv, prep)
         a.impl.record_logical_topk_ready()
         a.prepare_kv_cache_update(md)

@@ -528,3 +528,76 @@ def test_d1a_indexer_prep(S: int) -> None:
     torch.accelerator.synchronize()
     for name in plain:
         assert torch.equal(out[name], plain[name]), name
+
+
+@needs_gfx950
+@torch.inference_mode()
+def test_d1a_sharded_score() -> None:
+    """Check fresh keys across two pages with changing causal bounds."""
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.ops.fp4_indexer import cache_views
+    from vllm.models.kimi_k3.amd.ops.fp4_indexer_logits import fp4_indexer_logits
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre as d
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import tiled
+
+    w = _inputs(8, 4)
+    for name in tiled.DSA_PROJECTIONS:
+        w[name] = tiled.pack(w[name])
+    key = d.DsaPreBuild(
+        8, 4, True, idx=True, iw_scale=0.0125, opt=253, tiled=True, score_ctas=256
+    )
+    for mismatch in (
+        {"tokens": 16},
+        {"idx": False},
+        {"tiled": False},
+        {"delta": False},
+        {"opt": 29},
+        {"score_ctas": 320},
+    ):
+        with pytest.raises(AssertionError):
+            d.build(replace(key, **mismatch))
+    scratch = torch.zeros(d.scratch_bytes(key), dtype=torch.uint8, device="cuda")
+    epoch, health, flags = _state()
+    storage, idx = _indexer_state(8, 9)
+    table = torch.tensor([[1, 0, 3, 2]], device="cuda", dtype=torch.int32)
+    pos = torch.arange(63, 71, device="cuda")
+    idx["islots"].copy_(table[0, pos // 64].long() * 64 + pos % 64)
+    storage[:, IK_LO + 4096 : IK_HI].fill_(127)
+    starts = torch.tensor([0, 8], device="cuda", dtype=torch.int32)
+    end = torch.tensor([71], device="cuda", dtype=torch.int32)
+    logits = torch.empty(1, 256, device="cuda", dtype=torch.float32)
+    idx.update(score_logits=logits, score_table=table, score_end=end, score_row=7)
+
+    def launch():
+        epoch.add_(1)
+        return _launch(key, w, scratch, epoch, health, flags, idx)
+
+    launch()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = launch()
+    for n in (71, 69, 255, 128, 71):
+        w["prefix"].neg_()
+        end.fill_(n)
+        logits.fill_(float("inf"))
+        storage[:, IK_LO : IK_LO + 4096].zero_()
+        for name in ("iq_pay", "iq_sc", "iw"):
+            out[name].zero_()
+        graph.replay()
+        ref = torch.full_like(logits, float("inf"))
+        fp4_indexer_logits(
+            out["iq_pay"][7:],
+            out["iq_sc"][7:],
+            *cache_views(idx["ik_cache"]),
+            table,
+            out["iw"][7:],
+            starts,
+            end,
+            ref,
+            rows=1,
+            row_cap=1,
+        )
+        assert not health.any() and not flags.any()
+        assert torch.isfinite(ref[:, :n]).all() and ref[:, :n].any()
+        assert torch.equal(logits.view(torch.int32), ref.view(torch.int32))
