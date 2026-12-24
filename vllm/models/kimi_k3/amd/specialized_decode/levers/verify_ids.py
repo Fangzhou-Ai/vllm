@@ -176,6 +176,61 @@ def prepare(runner, ids, last, drafts, lens, prefix, indices, steps, num_logits,
     return launch
 
 
+def _counts_enabled(verify):
+    # The synthetic and real rejection paths both end in insert_resampled.
+    return (
+        os.getenv("K31_VERIFY_COUNTS") == "1"
+        and type(verify) is RejectionSampler
+        and verify.num_speculative_steps == 7
+        and not verify.enable_adaptive_verification
+        and verify.watermark_key is None
+        and verify.fly_window_size == 0
+        and not verify.use_block_verification
+        and type(verify.sampler) is Sampler
+        and verify.sampler.trace_replay_state is None
+    )
+
+
+def _count_metadata(verify, logits, batch, cache):
+    if not logits.is_cuda or not _counts_enabled(verify):
+        return None
+    sampler = verify.sampler
+    lens = batch.seq_lens
+    prefill = sampler.req_states.prefill_len.gpu
+    expanded = batch.expanded_idx_mapping
+    starts = batch.cu_num_logits
+    if (
+        lens.shape != (1,)
+        or lens.dtype != torch.int32
+        or prefill.shape != (1,)
+        or prefill.dtype != torch.int32
+        or starts.shape != (2,)
+        or starts.dtype != torch.int32
+        or not starts.is_contiguous()
+        or expanded.shape != (8,)
+        or expanded.dtype != torch.int64
+        or not expanded.is_contiguous()
+    ):
+        return None
+    if os.getenv("K31_VERIFY_WARMUP") == "1":
+        # Match the warmed signature, including aligned pointer specialization.
+        key = (
+            min(logits.shape[1], cache.values.shape[-1]),
+            sampler.use_fp64_gumbel,
+            logits.device,
+        )
+        if (
+            getattr(verify, "_sd_counts_warm", None) != key
+            or starts.data_ptr() % 16
+            or expanded.data_ptr() % 16
+            or lens.data_ptr() % 16
+            or prefill.data_ptr() % 16
+            or sampler.sampling_states.temperature.gpu.data_ptr() % 16
+        ):
+            return None
+    return lens, prefill, lens.new_empty(1)
+
+
 def sample(verify, logits, batch, cache, samples):
     """One whole verification chunk, with the standard sampler and counts."""
     if (
@@ -218,6 +273,7 @@ def sample(verify, logits, batch, cache, samples):
         return None
     # Keep all processors, mask and RNG logic in _verify. The sole chunk
     # starts at row zero. Its cu_num_logits is already relative to that row.
+    counts = _count_metadata(verify, logits, batch, cache)
     _, sampled, count = verify._verify(
         logits,
         cache,
@@ -230,14 +286,19 @@ def sample(verify, logits, batch, cache, samples):
         batch.expanded_local_pos,
         batch.seq_lens_cpu_upper_bound.numpy(),
         samples,
+        count_metadata=counts,
     )
-    count, rejected = get_num_sampled_and_rejected(
-        count,
-        batch.seq_lens,
-        batch.cu_num_logits,
-        batch.idx_mapping,
-        sampler.req_states.prefill_len.gpu,
-    )
+    if counts is not None:
+        rejected = counts[2]
+        logger.info_once("K31_VERIFY_COUNTS finalized counts during resample insertion")
+    else:
+        count, rejected = get_num_sampled_and_rejected(
+            count,
+            batch.seq_lens,
+            batch.cu_num_logits,
+            batch.idx_mapping,
+            sampler.req_states.prefill_len.gpu,
+        )
     logger.info_once("K31_VERIFY_IDS reused the combined C1 IDs in verification")
     return SamplerOutput(
         sampled_token_ids=sampled,
@@ -329,3 +390,46 @@ def warmup(runner) -> None:
         num_warps=1,
     )
     logger.info_once("K31_VERIFY_WARMUP compiled table commit and DSpark query")
+
+    verify = getattr(runner, "rejection_sampler", None)
+    if (
+        verify is not None
+        and _counts_enabled(verify)
+        and verify.sampler is runner.sampler
+    ):
+        _warmup_counts(verify, runner.vocab_size, sampled, count, starts, lens)
+
+
+def _warmup_counts(verify, vocab_size, sampled, count, starts, lens):
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
+        RESAMPLE_BLOCK_SIZE,
+        _insert_resampled_kernel,
+    )
+
+    sampler = verify.sampler
+    fp64 = sampler.use_fp64_gumbel
+    blocks = triton.cdiv(vocab_size, RESAMPLE_BLOCK_SIZE)
+    argmax = sampled.new_empty((1, blocks))
+    maxima = count.new_empty(
+        (1, blocks), dtype=torch.float64 if fp64 else torch.float32
+    )
+    _insert_resampled_kernel.warmup(
+        sampled,
+        sampled.stride(0),
+        count,
+        argmax,
+        argmax.stride(0),
+        maxima,
+        maxima.stride(0),
+        blocks,
+        starts,
+        sampled.new_empty(8),
+        sampler.sampling_states.temperature.gpu,
+        PADDED_RESAMPLE_NUM_BLOCKS=triton.next_power_of_2(blocks),
+        seq_lens_ptr=lens,
+        prefill_len_ptr=sampler.req_states.prefill_len.gpu,
+        num_rejected_ptr=count.new_empty(1),
+        grid=(1,),
+    )
+    verify._sd_counts_warm = (vocab_size, fp64, sampled.device)
+    logger.info_once("K31_VERIFY_WARMUP compiled fused resample counts")

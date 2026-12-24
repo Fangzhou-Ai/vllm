@@ -339,3 +339,122 @@ def test_verify_table_after_prep(monkeypatch):
         assert torch.equal(ids, expected)
         assert torch.equal(indices, ref_i)
         assert torch.equal(indices._sd_verify_ids, ref_s)
+
+
+def test_verify_count_guards(monkeypatch):
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import verify_ids as vi
+
+    sampler = _fake(
+        vi.Sampler,
+        trace_replay_state=None,
+        req_states=NS(prefill_len=NS(gpu=torch.tensor([512], dtype=torch.int32))),
+        sampling_states=NS(temperature=NS(gpu=torch.ones(1))),
+        use_fp64_gumbel=False,
+    )
+    verify = _fake(
+        vi.RejectionSampler,
+        num_speculative_steps=7,
+        enable_adaptive_verification=False,
+        watermark_key=None,
+        fly_window_size=0,
+        use_block_verification=False,
+        sampler=sampler,
+    )
+    batch = NS(
+        seq_lens=torch.tensor([520], dtype=torch.int32),
+        cu_num_logits=torch.tensor([0, 8], dtype=torch.int32),
+        expanded_idx_mapping=torch.zeros(8, dtype=torch.int64),
+    )
+    logits = NS(shape=(8, 163840), is_cuda=True, device=torch.device("cuda:0"))
+    cache = NS(values=NS(shape=(1, 7, 163840)))
+
+    def plan():
+        return vi._count_metadata(verify, logits, batch, cache)
+
+    monkeypatch.delenv("K31_VERIFY_COUNTS", raising=False)
+    assert plan() is None
+    monkeypatch.setenv("K31_VERIFY_COUNTS", "1")
+    monkeypatch.setenv("K31_VERIFY_WARMUP", "1")
+    assert plan() is None
+    verify._sd_counts_warm = (163840, False, logits.device)
+    counts = plan()
+    assert (
+        counts[0] is batch.seq_lens and counts[1] is sampler.req_states.prefill_len.gpu
+    )
+    assert counts[2].shape == (1,) and counts[2].dtype == torch.int32
+    for obj, field, value in (
+        (verify, "num_speculative_steps", 6),
+        (verify, "enable_adaptive_verification", True),
+        (verify, "watermark_key", 9),
+        (verify, "fly_window_size", 1),
+        (verify, "use_block_verification", True),
+        (sampler, "trace_replay_state", object()),
+        (sampler, "use_fp64_gumbel", True),
+        (cache.values, "shape", (1, 7, 8192)),
+        (logits, "is_cuda", False),
+        (batch, "seq_lens", batch.seq_lens.long()),
+        (batch, "cu_num_logits", torch.zeros(3, dtype=torch.int32)[1:]),
+        (batch, "expanded_idx_mapping", batch.expanded_idx_mapping.int()),
+    ):
+        with patch.object(obj, field, value):
+            assert plan() is None, field
+    monkeypatch.setenv("K31_VERIFY_WARMUP", "0")
+    del verify._sd_counts_warm
+    assert plan() is not None
+
+
+@pytest.mark.skipif(
+    not torch.version.hip or not torch.cuda.is_available(), reason="requires ROCm"
+)
+@torch.inference_mode()
+def test_verify_count_insertion():
+    from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
+        _insert_resampled_kernel,
+    )
+
+    indices = torch.arange(160, device="cuda").view(1, -1)
+    maxima = indices.float()
+    maxima[0, 0] = float("nan")
+    maxima[0, 158] = 159
+    starts = torch.tensor([0, 8], device="cuda", dtype=torch.int32)
+    slot = torch.zeros(1, device="cuda", dtype=torch.int64)
+    expanded = slot.repeat(8)
+    temp = torch.ones(1, device="cuda")
+    prefix = starts.new_tensor([512])
+    lens = starts.new_empty(1)
+    for n in range(8):
+        for greedy in (False, True):
+            temp.fill_(0.0 if greedy else 1.0)
+            for delta in (-1, 0, 8):
+                lens.fill_(512 + delta)
+                expected = None
+                for fused in (False, True):
+                    sampled = indices.new_full((1, 8), -1)
+                    count = starts.new_tensor([n])
+                    rejected = starts.new_full((1,), -1)
+                    extra = (lens, prefix, rejected) if fused else ()
+                    _insert_resampled_kernel[(1,)](
+                        sampled,
+                        8,
+                        count,
+                        indices,
+                        160,
+                        maxima,
+                        160,
+                        160,
+                        starts,
+                        expanded,
+                        temp,
+                        256,
+                        *extra,
+                    )
+                    if not fused:
+                        count, rejected = get_num_sampled_and_rejected(
+                            count, lens, starts, slot, prefix
+                        )
+                        expected = (sampled, count, rejected)
+                    else:
+                        assert expected is not None
+                        for x, y in zip((sampled, count, rejected), expected):
+                            assert torch.equal(x, y)
