@@ -273,6 +273,15 @@ and TP8 on gfx950, the following switches are opt-in.
 
 - `K31_LOCAL_MARKOV=1` keeps each rank's 20,480 base logits local during
   Markov sampling. The final biased logits and token maxima are gathered.
+- Add `K31_MARKOV_CACHE_READ=1` to the C1 graph recipe with `K31_LOCAL_MARKOV`,
+  `K31_LOCAL_MARKOV_EXCHANGE`, `K31_PACK_LAST` and `K31_MARKOV_CHAIN` enabled.
+  Keep `VLLM_K31_DRAFT_MONO_MARKOV` off. On the 256-CU gfx950 draft runner,
+  80 programs read the tagged BF16 logits while 160 programs sample the
+  seven positions. This replaces the final gather and cache write launch.
+  It requires one request, probabilistic drafts and a contiguous BF16
+  cache. The ranks select a common supported protocol before capture.
+  Replay the graphs in the same order on every rank, with no concurrent
+  users of the draft runner. After a peer timeout restart all eight ranks.
 - `K31_FUSED_TOPP=1` enables the AMD top-p mask on up to eight rows for
   vocabulary size 163,840, independently of the other AKR switches.
 - Add `K31_TOPP_WAVE=1` to `K31_FUSED_TOPP=1` for four-wave reduction

@@ -1128,6 +1128,48 @@ def test_draft_post_tp8_bench(monkeypatch: pytest.MonkeyPatch) -> None:
     multi_process_parallel(monkeypatch, 8, 1, _bench_worker)
 
 
+def test_markov_cache_read_layout() -> None:
+    from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+
+    from vllm.models.kimi_k3.amd.specialized_decode.draft import cache_read
+
+    rows = DraftLogitsCache(1, NSPEC, VOCAB, dtype=bf, fill=0.0, device="cpu")
+    cache = rows.values
+    mapping = torch.zeros(1, dtype=torch.int32, device="cpu")
+    valid = cache_read.supports_cache
+    assert valid(cache, rows.row_mapping) and valid(cache, mapping)
+    assert not valid(cache, mapping.to(device="meta"))
+    assert not valid(cache.half(), None)
+    assert not valid(cache[:, :-1], None)
+    assert not valid(cache[:, :, :-1], None)
+    assert not valid(cache.expand(2, -1, -1), None)
+    assert not valid(cache, mapping.long())
+    assert not valid(cache, mapping.expand(2))
+    misaligned = cache.new_empty(cache.numel() + 1)[1:].view_as(cache)
+    assert misaligned.is_contiguous() and not valid(misaligned, None)
+    padded = cache.new_empty((1, NSPEC, VOCAB + 1))[:, :, :-1]
+    assert not valid(padded, None)
+    assert not valid(cache.as_strided(cache.size(), (1, VOCAB, 1)), None)
+    assert cache_read.WORDS * 8 == 589824
+
+
+def test_markov_cache_read_weights() -> None:
+    from vllm.models.kimi_k3.amd.specialized_decode.draft.cache_read import (
+        supports_weight,
+    )
+
+    # Only metadata is inspected. Avoid allocating the 160 MiB matrix.
+    device = torch.device("meta")
+    w = torch.empty((VOCAB, 512), device=device, dtype=bf)
+    assert supports_weight(w, device)
+    assert not supports_weight(None, device)
+    assert not supports_weight(w, torch.device("cpu"))
+    assert not supports_weight(w.float(), device)
+    assert not supports_weight(w[: VOCAB // 8], device)
+    assert not supports_weight(w[:, :256].contiguous(), device)
+    assert not supports_weight(w.T.contiguous().T, device)
+
+
 def _compact_exchange_checks(
     runner,
     comm,
@@ -1139,11 +1181,12 @@ def _compact_exchange_checks(
     skew_ms=5,
     *,
     chain=False,
+    cache_read=False,
 ):
     """Alternate two graphs sharing only the runner's exchange state."""
-    exchange = runner.make_key_exchange(chain=chain)
+    exchange = runner.make_key_exchange(chain=chain, cache_read=cache_read)
     inbox, peers, owner, epoch = exchange
-    size = 6 * 256 if chain else 64
+    size = 73728 if cache_read else 6 * 256 if chain else 64
     assert inbox.shape == (size,) and peers.shape == (8,)
     assert not (inbox.view(torch.int64) != -1).any()
     assert not (owner != -1).any() and epoch.item() == 0
@@ -1174,7 +1217,16 @@ def _compact_exchange_checks(
     def check_state(expected):
         assert epoch.item() == expected
         if chain:
-            words = inbox.view(torch.int64).reshape(6, 256)
+            words = inbox[: 6 * 256].view(torch.int64).reshape(6, 256)
+            if cache_read:
+                raw = inbox.view(torch.int64)
+                final = raw[6 * 256 : 7 * 256]
+                tag = (expected - 1) % 0x3FFF
+                assert ((final[:248] >> 50) & 0x3FFF == tag).all()
+                assert (final[160:240] & ((1 << 50) - 1) == 0).all()
+                assert (raw[6 * 256 + 248 : 2048] == -1).all()
+                assert ((raw[2048:] >> 32) == tag).all()
+                assert (owner == -1).all()
             used = (expected - 1) % 0x3FFF
             assert (((words[:, :168] >> 50) & 0x3FFF) == used).all()
             assert (words[:, 168:] == -1).all() and (guard == -1).all()
@@ -1199,6 +1251,9 @@ def _compact_exchange_checks(
     for index, greedy in enumerate((False, not chain)):
         spec = _markov_spec(device, greedy, seed=142 + index)
         ref, got = _fresh(spec), _fresh(spec)
+        if cache_read and index:
+            mapping = torch.zeros(1, dtype=torch.int32, device=device)
+            ref.draft_logits.row_mapping = got.draft_logits.row_mapping = mapping
         local = _randn(rng, 1, NSPEC, VOCAB // 8)
         sample(ref, local, False)
         # No eager direct invocation. Compile the variant during capture,
@@ -1270,6 +1325,21 @@ def _compact_exchange_worker(
         dist.barrier(group=cpu_group)
         _compact_exchange_checks(
             runner, comm, markov_sample, device, rank, cpu_group, chain=True
+        )
+        torch.accelerator.synchronize()
+        dist.barrier(group=cpu_group)
+        runner.markov_mbox(589824)[0].view(torch.int64).fill_(-1)
+        torch.accelerator.synchronize()
+        dist.barrier(group=cpu_group)
+        _compact_exchange_checks(
+            runner,
+            comm,
+            markov_sample,
+            device,
+            rank,
+            cpu_group,
+            chain=True,
+            cache_read=True,
         )
     finally:
         comm.close()

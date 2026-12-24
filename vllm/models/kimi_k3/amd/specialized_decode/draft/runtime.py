@@ -222,7 +222,9 @@ class DraftRunner:
         own = self.peers.bytes[self.markov_off : self.markov_off + nbytes]
         return own.view(torch.uint64), self.peers.addresses + self.markov_off
 
-    def make_key_exchange(self, *, chain: bool = False) -> tuple[torch.Tensor, ...]:
+    def make_key_exchange(
+        self, *, chain: bool = False, cache_read: bool = False
+    ) -> tuple[torch.Tensor, ...]:
         """Call once before capture, with the persistent Markov option off.
 
         The constructor already initialized the uncached peer region to
@@ -233,6 +235,13 @@ class DraftRunner:
         # Reserve a separate pitch per intermediate step. Each row has
         # 160 program maxima and eight TP maxima at the start of its 256 words.
         words = 6 * 256 if chain else 64
+        if cache_read:
+            from vllm.models.kimi_k3.amd.specialized_decode.draft.cache_read import (
+                WORDS,
+            )
+
+            assert chain
+            words = WORDS
         inbox, peers = self.markov_mbox(words * 8)
         assert inbox.numel() == words and inbox.data_ptr() % 8 == 0
         assert peers.numel() == 8 and peers.dtype == torch.int64
@@ -831,6 +840,32 @@ def widths(spec) -> list[int]:
     return [q * n for n in range(1, spec.max_num_reqs + 1) if q * n <= dk.MAX_S]
 
 
+def _markov_exchange_level(spec, device: torch.device) -> int:
+    """Nested protocols for the graph exchange, from compact keys to cache reads."""
+    if os_flag("K31_MARKOV_CHAIN", "0") != "1" or os_flag("K31_PACK_LAST", "0") != "1":
+        return 0
+    if os_flag("K31_MARKOV_CACHE_READ", "0") != "1":
+        return 1
+
+    from vllm.models.kimi_k3.amd.specialized_decode.draft import cache_read
+
+    cache = spec.draft_logits
+    head = getattr(spec.model.model, "markov_head", None)
+    if (
+        spec.max_num_reqs != 1
+        or spec.num_speculative_steps != 7
+        or cache is None
+        or cache.values.device != device
+        or not cache_read.supports_cache(cache.values, cache.row_mapping)
+    ):
+        return 1
+    for name in ("markov_w1", "markov_w2"):
+        weight = getattr(getattr(head, name, None), "weight", None)
+        if not cache_read.supports_weight(weight, device):
+            return 1
+    return 2
+
+
 def setup(spec) -> None:
     """From the DSpark speculator's ``load_model`` (collective on the TP group,
     after the weights load and the drafter routes, before any capture)."""
@@ -883,12 +918,12 @@ def setup(spec) -> None:
         and os_flag("K31_LOCAL_MARKOV_EXCHANGE", "0") == "1"
     )
     if tp_agree(direct, group):
-        chain = tp_agree(
-            os_flag("K31_MARKOV_CHAIN", "0") == "1"
-            and os_flag("K31_PACK_LAST", "0") == "1",
-            group,
+        from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_min
+
+        level = tp_min(_markov_exchange_level(spec, mono.runner.epoch.device), group)
+        mono.key_exchange = mono.runner.make_key_exchange(
+            chain=level >= 1, cache_read=level == 2
         )
-        mono.key_exchange = mono.runner.make_key_exchange(chain=chain)
         logger.info("DSpark compact TP8 Markov graph exchange initialized")
     spec._draft_mono = mono
     model.model.forward = mono.forward

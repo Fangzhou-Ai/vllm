@@ -609,6 +609,23 @@ def _run_tp(
         and NSUB == 64
         and nv % CBLOCK == 0
     )
+    if exchange is not None and exchange[0].numel() > 6 * 256:
+        from vllm.models.kimi_k3.amd.specialized_decode.draft import cache_read
+        from vllm.models.kimi_k3.amd.specialized_decode.draft.markov import CHAIN_WARPS
+
+        # TP agreement fixes a single protocol for this runner's lifetime.
+        inbox, peers, _, epoch = exchange
+        assert inbox.numel() == cache_read.WORDS and packed
+        assert w1.shape[1] == 512 and w2.shape[1] == 512
+        assert cache_read.supports_cache(cache, row_mapping)
+        logger.info_once("DSpark TP8 Markov chain with concurrent cache reads")
+        cache_read._k31_markov_cache_read[(240,)](
+            inbox, peers, epoch, spec.input_buffers.input_ids, spec._anchor_idx,
+            tokens, w1, w2, base_logits, base_logits.stride(1), idx_map, sample_pos,
+            spec.temperature, spec.seeds, tp_rank, cache, cache.stride(0),
+            cache.stride(1), row_mapping, num_warps=CHAIN_WARPS,
+        )  # fmt: skip
+        return
     if packed:
         loc, slots = _packed_logits(base_logits.device, n_spec, nv, nslot)
     else:
