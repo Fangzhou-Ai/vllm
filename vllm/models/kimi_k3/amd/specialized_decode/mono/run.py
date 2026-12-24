@@ -488,6 +488,8 @@ class RunBuild:
     # 1 or 2 prepends a folded DSA K2 row with ordinary or pulled indices.
     # Only the runtime may enable it, after verifying the adjacent pair.
     join: int = 0
+    # Store the adjacent DSpark snapshot in the first KDA prefix pass.
+    snapshot: int = 0
 
     def __post_init__(self):
         if self.tokens != 8 or self.qlen != 8 or self.state_len != 10:
@@ -1499,6 +1501,7 @@ def build(key: RunBuild):
     assert k2.k2_sent(kk2) and (key.opt & k2.OPT_SENT_FINAL)
     assert s <= 8 or (key.opt & k2.OPT_FIN_ONE)
     assert key.late in (0, 1, 2)
+    assert key.snapshot == 0 or (key.join and key.snapshot == 1)
     if key.join:
         assert key.join in (1, 2) and s == L == 8
         assert key.handoff and key.dma_in and key.tab and key.omap
@@ -1670,6 +1673,7 @@ def build(key: RunBuild):
         + (f"_kf{key.kfast}" if key.kfast else "")
         + ("_dma" if key.dma_in else "")
         + (f"_join{key.join}" if key.join else "")
+        + ("_aux" if key.snapshot else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (f"_hf{key.handoff}" if key.handoff else "")
         + (f"_ln{lean_of(key)}" if lean_of(key) else "")
@@ -1737,6 +1741,7 @@ def build(key: RunBuild):
             "wave": wave,
             "delta": True,
             "delta_lds": env["hand"],
+            "snapshot": (li == 1) if key.snapshot else None,
             "eps": key.eps,
             "out_eps": key.out_eps,
             "onorm_eps": key.onorm_eps,

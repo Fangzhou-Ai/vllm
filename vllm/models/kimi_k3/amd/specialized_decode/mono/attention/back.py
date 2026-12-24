@@ -449,6 +449,9 @@ def stage_slice_pre(c, task, ld):
     bw, rs = c.get("bw"), c.get("reset_rt")
     assert bw is None or (c["vals_all"] and nb >= 2 and not c.get("reset", False))
     assert rs is None or not c.get("reset", False)
+    # A joined first KDA consumes FINAL from peers. Its otherwise
+    # unused delta field points at the auxiliary hidden-state output.
+    snapshot = c.get("snapshot")
     c0 = task * COLS
     n = s * ns * QC
     w = _f4(ld["w"])
@@ -477,6 +480,11 @@ def stage_slice_pre(c, task, ld):
                 pre = [(rs != 0).select(dl[j], pre[j]) for j in range(4)]
         if live & is_pre:
             bo.buffer_store(bf4_words(pre), rsrc(a["prefix"]), (t * HIDDEN + col) // 2)
+        if const_expr(snapshot is not None):  # noqa: SIM102
+            if live & is_pre & snapshot:
+                bo.buffer_store(
+                    bf4_words(pre), rsrc(a["delta"]), (t * HIDDEN + col) // 2
+                )
         if const_expr(bw is not None and not c.get("skip_block", False)):  # noqa: SIM102 (traced: `and` does not combine traced values)
             if live & is_pre & (bw != 0):
                 bo.buffer_store(

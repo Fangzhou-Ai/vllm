@@ -1283,7 +1283,16 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 partial = layer._akr_mlp_deferred
             if (layer_idx + 1) in self.aux_hidden_state_layers:
                 delta = akr_attnres.reduce(prefix_delta) if partial else prefix_delta
-                if outputs is None:
+                if kernel is not None and not isinstance(delta, torch.Tensor):
+                    # Reserve this snapshot now. The adjacent KDA run writes
+                    # the rounded prefix as it consumes the pending FINAL.
+                    aux = (
+                        torch.empty_like(hidden_states)
+                        if outputs is None
+                        else outputs[1][len(aux_hidden_states)]
+                    )
+                    prefix_delta = delta.with_snapshot(hidden_states, aux)
+                elif outputs is None:
                     aux = hidden_states + delta
                 else:
                     # This prefix is a snapshot, never a residual input.

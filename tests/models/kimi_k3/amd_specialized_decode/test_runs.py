@@ -114,11 +114,20 @@ def test_build_overrides(monkeypatch):
         with pytest.raises(ValueError, match="VLLM_KIMI_SD_RUN_BUILD"):
             build_overrides(names)
     # the step's shape and the checks-only fields are not build knobs
-    for shape in ("tokens=8", "nblocks=3", "dbg=1", "timeline=1", "bw=1", "join=2"):
+    for shape in (
+        "tokens=8",
+        "nblocks=3",
+        "dbg=1",
+        "timeline=1",
+        "bw=1",
+        "join=2",
+        "snapshot=1",
+    ):
         monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", shape)
         with pytest.raises(ValueError, match="VLLM_KIMI_SD_RUN_BUILD"):
             build_overrides(
-                names | {"tokens", "nblocks", "dbg", "timeline", "bw", "join"}
+                names
+                | {"tokens", "nblocks", "dbg", "timeline", "bw", "join", "snapshot"}
             )
 
 
@@ -493,6 +502,25 @@ def test_dsa_final_handoff_requires_matching_consumer(monkeypatch, capturing):
     with pytest.raises(RuntimeError, match="consumer changed"):
         head.launch(None, None, prefix, blocks, runs_mod.PendingFinal(2, head))
     _check_dsa_join()
+    monkeypatch.setenv("K31_JOIN", "1")
+    monkeypatch.setenv("K31_JOIN_AUX", "1")
+    runs_mod._link_handoffs({3: prev}, [head], {4}, None)
+    assert prev.next_snapshot
+    assert prev.post(None, prefix, blocks, None, None) is None
+    assert not seen[-1]  # The join is inactive. Materialize the delta.
+
+
+def test_join_snapshot_layout():
+    prefix = torch.zeros(8, 7168, dtype=torch.bfloat16)
+    out = torch.empty_like(prefix)
+    entry = SimpleNamespace(key=SimpleNamespace(snapshot=1))
+    marker = runs_mod.PendingFinal(3, None, entry)
+    assert marker.with_snapshot(prefix, out).snapshot is out
+    for bad in (prefix, out.float(), out[:7], torch.empty_like(out.T).contiguous().T):
+        with pytest.raises(RuntimeError, match="layout"):
+            marker.with_snapshot(prefix, bad)
+    with pytest.raises(RuntimeError, match="Unexpected"):
+        marker._replace(entry=None).with_snapshot(prefix, out)
 
 
 def _check_dsa_join():

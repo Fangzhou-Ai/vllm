@@ -1367,7 +1367,17 @@ def _kda_run_opt_worker(
     m = _k2_inputs(rank, device)
     table = torch.zeros(run.MAX_LAYERS, run.ROW_WORDS, dtype=torch.int64, device=device)
 
-    def launch(opt, kfast, ugp=1, *, nlayers=1, dma_in=0, entry=None, join=False):
+    def launch(
+        opt,
+        kfast,
+        ugp=1,
+        *,
+        nlayers=1,
+        dma_in=0,
+        entry=None,
+        join=False,
+        snapshot=False,
+    ):
         # Regenerate the same seeded, strided states for each in-place update.
         inputs = [
             _kda_inputs(nb=4, nacc=4 + i, dim_first=False, S=8, L=8)
@@ -1429,11 +1439,19 @@ def _kda_run_opt_worker(
                 layer=128 + 35,
             )
             states.append(inputs[0]["blocks"])
+            if snapshot:
+                aux = torch.full_like(prefix, float("nan"))
+                states.append(aux)
             if join:
                 key = runs.joined_key(key, producer, nlayers)
                 assert key is not None
+                if snapshot:
+                    key = replace(key, snapshot=1)
+                    rows[0][run.ROW_FIELDS.index("delta")] = aux.data_ptr()
                 desc = runs.DsaEntry.prepare(key, producer, params)
                 rows = desc.prepend(rows)
+        if snapshot and not join:
+            rows[0][run.ROW_FIELDS.index("delta")] = params["out"].data_ptr()
         run.fill_table(table, rows)
         k1s = torch.zeros(run.k1s_bytes(key), dtype=torch.uint8, device=device)
         compile_run(run, key)
@@ -1444,6 +1462,8 @@ def _kda_run_opt_worker(
                 layer.k2_launch(
                     producer, **params, **runner.launch_args(), **runner.peer_args()
                 )
+                if snapshot:
+                    torch.add(prefix, params["out"], out=aux)
             run.run_launch(
                 key,
                 table=table,
@@ -1545,6 +1565,20 @@ def _kda_run_opt_worker(
     entry = (producer, m1b, dsa_in)
     want = launch(opt, kfast=3, ugp=6, nlayers=3, dma_in=1, entry=entry)
     got = launch(opt, kfast=3, ugp=6, nlayers=3, dma_in=1, entry=entry, join=True)
+    for i, (a, b) in enumerate(zip(got, want)):
+        assert torch.equal(a, b), i
+
+    # Materialize the ordinary BF16 delta and capture its prefix sum.
+    # A joined run must capture that same sum before the block restart.
+    from dataclasses import replace
+
+    regular = replace(producer, reduce=True)
+    compile_build(regular)
+    entry = (regular, m1b, dsa_in)
+    args = dict(kfast=3, ugp=6, nlayers=3, dma_in=1, snapshot=True)
+    want = launch(opt, entry=entry, **args)
+    entry = (producer, m1b, dsa_in)
+    got = launch(opt, entry=entry, join=True, **args)
     for i, (a, b) in enumerate(zip(got, want)):
         assert torch.equal(a, b), i
 

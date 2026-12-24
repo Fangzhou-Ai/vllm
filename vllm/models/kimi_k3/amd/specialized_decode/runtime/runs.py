@@ -54,7 +54,18 @@ def run_limit() -> int:
 
 
 _NOT_OVERRIDABLE = frozenset(
-    ("tokens", "qlen", "nblocks", "state_len", "bw", "dbg", "timeline", "tiled", "join")
+    (
+        "tokens",
+        "qlen",
+        "nblocks",
+        "state_len",
+        "bw",
+        "dbg",
+        "timeline",
+        "tiled",
+        "join",
+        "snapshot",
+    )
 )
 
 
@@ -242,6 +253,21 @@ class PendingFinal(NamedTuple):
     slot: int
     consumer: "KdaRun"
     entry: DsaEntry | None = None
+    snapshot: torch.Tensor | None = None
+
+    def with_snapshot(self, prefix, out):
+        if self.entry is None or not self.entry.key.snapshot:
+            raise RuntimeError("Unexpected auxiliary boundary at Kimi FINAL")
+        if (
+            out.shape != prefix.shape
+            or out.shape != (8, 7168)
+            or out.dtype != torch.bfloat16
+            or out.device != prefix.device
+            or not out.is_contiguous()
+            or out.data_ptr() == prefix.data_ptr()
+        ):
+            raise RuntimeError("Invalid Kimi auxiliary snapshot layout")
+        return self._replace(snapshot=out)
 
     def validate(self, consumer):
         if self.consumer is not consumer or self.slot + 1 != consumer.layer.layer_idx:
@@ -390,6 +416,12 @@ class KdaRun:
             entry = prefix_delta.entry
             if entry.key != self.join_key:
                 raise RuntimeError("Kimi DSA join was not compiled for this run")
+            if entry.key.snapshot:
+                if prefix_delta.snapshot is None:
+                    raise RuntimeError("Missing Kimi auxiliary snapshot destination")
+                rows[0][run.ROW_FIELDS.index("delta")] = (
+                    prefix_delta.snapshot.data_ptr()
+                )
             rows = entry.prepend(rows)
             key = entry.key
         if torch.cuda.is_current_stream_capturing():
@@ -629,9 +661,12 @@ def _link_handoffs(by, heads, aux, cpu):
 
     built = {}
     linked = []
+    join_aux = tp_agree(
+        os.getenv("K31_JOIN") == "1" and os.getenv("K31_JOIN_AUX") == "1", cpu
+    )
     for head in heads:
         first = head.layer.layer_idx
-        if not head.key.handoff or first in aux:
+        if not head.key.handoff or (first in aux and not join_aux):
             continue
         dsa = by.get(first - 1)
         eligible = (
@@ -667,6 +702,7 @@ def _link_handoffs(by, heads, aux, cpu):
             built[key] = ready
         if tp_agree(built[key], cpu):
             dsa.next_run = head
+            dsa.next_snapshot = first in aux
             linked.append(first - 1)
     logger.info("Kimi FINAL handoff from DSA layers %s", linked)
 
@@ -686,6 +722,7 @@ def joined_key(base, entry, count: int):
         or base.dbg
         or base.timeline
         or base.join
+        or base.snapshot
         or base.nblocks <= base.bw
     ):
         return None
@@ -718,8 +755,8 @@ def configure_joins(runner, by, cpu):
 
     compiled = {}
     linked: list[int] = []
-    # _link_handoffs already excluded auxiliary-state boundaries, unsupported
-    # shapes and stubs and obtained rank agreement on every next_run.
+    # _link_handoffs excluded unsupported shapes and stubs and obtained
+    # rank agreement on every next_run, including snapshot boundaries.
     for i in sorted(by):
         dsa = by[i]
         if type(dsa) is not DsaM1Layer or dsa.next_run is None:
@@ -730,6 +767,8 @@ def configure_joins(runner, by, cpu):
         key = joined_key(head.key, entry, len(head.layers))
         if not tp_agree(key is not None, cpu):
             continue
+        if dsa.next_snapshot:
+            key = replace(key, snapshot=1)
         if key not in compiled:
             try:
                 compile_run(run, key)

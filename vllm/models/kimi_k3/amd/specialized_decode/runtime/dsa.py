@@ -1046,6 +1046,7 @@ class DsaM1Layer(MlaOpsLayer):
         self.wrapper = layer.self_attn.mla_attn
         self.q = runner.num_spec + 1
         self.next_run = None
+        self.next_snapshot = False
         dcp = runner.dcp > 1
         # DCP8: vLLM's sparse attention on the rank's shard (no attention build)
         self.key = None if dcp else dsa_key(runner, width)
@@ -1349,6 +1350,10 @@ class DsaM1Layer(MlaOpsLayer):
             or verify_on()
         ):
             key = None
+        # At a capture boundary a plain handoff cannot supply the snapshot.
+        # Materialize the delta for the original add if the join is inactive.
+        if key is None and self.next_snapshot:
+            pending = None
         out = _k2(
             self.layer, self.runner, core, prefix_sum, block_residual,
             m1b_in=m1b_in, dsa=self.key, dsa_in=dsa_in,
