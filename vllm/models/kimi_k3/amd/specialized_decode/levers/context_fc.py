@@ -8,6 +8,7 @@ from typing import Any
 import torch
 
 from vllm.logger import init_logger
+from vllm.models.kimi_k3.amd.specialized_decode.levers import context_cat
 
 logger = init_logger(__name__)
 
@@ -73,7 +74,12 @@ def project(fc, output):
         return None
     # The private concatenation belongs to this graph. The speculator's
     # persistent staging buffer remains available to all fallback paths.
-    local = fc.quant_method.apply(fc, torch.cat(aux, dim=-1))
+    packed = context_cat.take(fc, output[0], aux)
+    if packed is None:
+        packed = torch.cat(aux, dim=-1)
+    elif torch.cuda.is_current_stream_capturing():
+        logger.info_once("K31_CONTEXT_CAT captured the final AttnRes and DSpark pack")
+    local = fc.quant_method.apply(fc, packed)
     if (
         local.shape != (8, 896)
         or local.dtype != torch.bfloat16

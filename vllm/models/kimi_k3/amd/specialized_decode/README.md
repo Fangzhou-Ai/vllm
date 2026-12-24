@@ -537,6 +537,13 @@ seven-proposal DSpark setup. Reuse requires a matching graph replay,
 the same FC parameters and the same five auxiliary output buffers.
 Otherwise DSpark computes the projection on its context stream.
 
+`K31_CONTEXT_CAT=1` also packs the five auxiliary tensors during the
+final eight-row AttnRes register-tile launch when `K31_CONTEXT_FC=1`
+is active. The FC reads this graph-private input in the next launch.
+It requires contiguous, disjoint BF16 tensors and eight residual blocks.
+Existing model output hooks or unsupported layouts retain the separate
+concatenation. The option defaults off.
+
 `K31_SHARED_PREP_STREAM=1` permits context work on the idle target
 preparation stream on eligible `K31_DRAFT_REJOIN=1` steps. Both
 options default off.

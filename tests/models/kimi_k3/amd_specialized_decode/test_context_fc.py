@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Check local DSpark FC capture, replay identity and cleanup on CPU."""
+"""Check DSpark FC capture, replay identity and auxiliary packing."""
 
 from contextlib import contextmanager
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
+import pytest
 import torch
 
 from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+    context_cat,
     context_fc,
     runner,
     target_head,
@@ -113,3 +115,95 @@ def test_capture_scope(monkeypatch):
     assert manager._sd_context_fc is None
     monkeypatch.delenv("K31_CONTEXT_FC")
     assert capture(r) is None
+
+
+def test_context_cat_layout():
+    """Reject noncanonical layouts and even partially overlapping snapshots."""
+
+    def make(*shape):
+        return torch.empty(*shape, dtype=torch.bfloat16)
+
+    prefix, delta, out = (make(8, 7168) for _ in range(3))
+    norm, qk = make(7168), make(7168)
+    bank = make(8, 8, 7168)
+    pool = make(6, 8, 7168)
+    aux = list(pool[:5].unbind())
+
+    def valid(rows):
+        return context_cat._layout(prefix, delta, bank, norm, qk, out, rows)
+
+    assert valid(aux)
+    overlap = pool.view(-1)[8 : 8 + 8 * 7168].view_as(prefix)
+    for first in (
+        delta,
+        prefix,
+        out,
+        overlap,
+        aux[-1],
+        aux[0].float(),
+        bank[:, 0],
+        prefix[:7],
+    ):
+        assert not valid([first, *aux[1:]])
+    assert not valid(aux[:-1])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="C1 graph replay")
+@torch.inference_mode()
+def test_context_cat_replay(monkeypatch):
+    """Preserve prefix and hidden bits and all five FC inputs through replay."""
+    from vllm.models.kimi_k3.amd.ops.attn_res import attn_res
+
+    monkeypatch.setenv("VLLM_K3_ATTN_RES_REGTILE", "1")
+    monkeypatch.setenv("K31_CONTEXT_CAT", "1")
+    rng = torch.Generator(device="cuda").manual_seed(138)
+
+    def rand(*shape):
+        return torch.randn(*shape, dtype=torch.bfloat16, device="cuda", generator=rng)
+
+    init = rand(8, 7168)
+    prefix = init.clone()
+    delta, out = rand(8, 7168), torch.empty_like(prefix)
+    bank = rand(8, 8, 7168)
+    norm, qk = rand(7168), rand(7168) * 0.02
+    aux = [rand(8, 7168) for _ in range(5)]
+    model = torch.nn.Identity()
+    fc = torch.nn.Linear(35840, 896, bias=False, dtype=torch.bfloat16, device="cuda")
+
+    def launch():
+        return context_cat.finish(prefix, delta, bank, norm, qk, out, aux, 8, 1e-5)
+
+    assert launch() is None
+    # Initialize the linear backend before capture.
+    fc(torch.cat(aux, dim=-1))
+    with context_cat.capture(fc, model, model):
+        got = launch()
+        assert got is out
+        assert context_cat.take(fc, out, aux[::-1]) is None
+        assert context_cat.take(fc, out, aux) is None
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            got = launch()
+            assert got is out
+            packed = context_cat.take(fc, out, aux)
+            assert packed is not None
+            actual = fc(packed)
+    assert launch() is None
+    for _ in range(5):
+        init.normal_(generator=rng)
+        prefix.copy_(init)
+        bank.normal_(generator=rng)
+        for x in aux:
+            x.normal_(generator=rng)
+        expected = attn_res(init, delta, bank, norm, qk, None, 8, -1, 1e-5, 0.0)
+        assert isinstance(expected, torch.Tensor)
+        joined = torch.cat(aux, dim=-1)
+        want = fc(joined)
+        graph.replay()
+        for left, right in (
+            (prefix, init),
+            (out, expected),
+            (packed, joined),
+            (actual, want),
+        ):
+            assert torch.equal(left.view(torch.int16), right.view(torch.int16))

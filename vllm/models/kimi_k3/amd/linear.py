@@ -1342,11 +1342,27 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 attn_res_block_num,
             )
         else:
-            hidden_states = _apply_attn_res(
-                *final_args,
-                delta=prefix_delta,
-                out=outputs[0] if outputs is not None else None,
-            )
+            out = outputs[0] if outputs is not None else None
+            fused = None
+            if step is not None:
+                from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+                    context_cat,
+                )
+
+                fused = context_cat.finish(
+                    hidden_states,
+                    prefix_delta,
+                    residual,
+                    self.output_attn_res_norm.weight,
+                    self.output_attn_res_proj.weight.squeeze(0),
+                    out,
+                    aux_hidden_states,
+                    attn_res_block_num,
+                    self.output_attn_res_norm.variance_epsilon,
+                )
+            if fused is None:
+                fused = _apply_attn_res(*final_args, delta=prefix_delta, out=out)
+            hidden_states = fused
         # NOTE: the final norm is applied in compute_logits instead of here
         # (unless akr_final.applied).
         if aux_hidden_states:

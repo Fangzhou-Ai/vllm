@@ -9,7 +9,7 @@ from typing import Any
 import torch
 
 from vllm.logger import init_logger
-from vllm.models.kimi_k3.amd.specialized_decode.levers import context_fc
+from vllm.models.kimi_k3.amd.specialized_decode.levers import context_cat, context_fc
 
 logger = init_logger(__name__)
 
@@ -73,7 +73,7 @@ def _append(manager, model, linear, desc):
 
     # The hook also compiles the projection during warmup. It exists only
     # during the one target capture, never on dynamic, draft, or eager calls.
-    with model.register_forward_hook(project):
+    with context_cat.capture(fc, model, linear), model.register_forward_hook(project):
         yield
     if captured is None:
         logger.info("Kimi target head hook did not capture a projection")
