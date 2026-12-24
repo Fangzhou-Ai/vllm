@@ -45,7 +45,6 @@ from vllm.models.kimi_k3.amd.specialized_decode.draft.kernel import (
     TL_POINTS,
     TP,
     DraftPostBuild,
-    build_x,
     check,
     finish_head,
     gu_split,
@@ -573,6 +572,64 @@ def stack_word(tab, idx):
     return (fx.Int64(hi) << 32) | fx.Int64(fx.Uint32(lo))
 
 
+def gu_lane(tid):
+    """The two gate/up packet offsets in BF16 columns, then the live predicate."""
+    k = tid * 8
+    return k, k + 3584, tid < 448
+
+
+def qkv_lane(tid):
+    """QKV packet offset in its K slice, first token and live predicate."""
+    return (tid % 256) * 8, tid // 256, tid % 256 < 224
+
+
+def norm_word(w, col):
+    """Eight contiguous BF16 norm weights. Keep the raw packet until use."""
+    return fx.Vector(bo.buffer_load(rsrc(w), col // 2, vec_width=4, dtype=T.i32))
+
+
+def norm_rows(c, src, cm, k0, kn, k, weight, start, count, stride):
+    """Rows in registers use one norm packet and keep the original LDS pitch."""
+    wv = dk._f8(weight)
+    for i in range(count):
+        t = start + i * stride
+        v = fx.Vector(
+            bo.buffer_load(
+                rsrc(src),
+                (t * HIDDEN + k0 + k) // 2,
+                vec_width=4,
+                dtype=T.i32,
+                cache_modifier=cm,
+            )
+        )
+        rs = fx.ptr_load(c["rstd"] + t)
+        xv = dk._f8(v)
+        x = dk._w4([xv[j] * rs * wv[j] for j in range(8)])
+        fx.ptr_store(x, c["xl"] + (t * (kn + LDS_PAD) + k) // 2)
+
+
+@traced
+def gu_rows(c, src, w0, w1):
+    """Seven whole waves each own two 8-column vectors at every row."""
+    k0, k1, live = gu_lane(c["tid"])
+    if live:
+        norm_rows(c, src, CM_DEV, 0, HIDDEN, k0, w0, 0, 7, 1)
+        norm_rows(c, src, CM_DEV, 0, HIDDEN, k1, w1, 0, 7, 1)
+    gpu.barrier()
+
+
+@traced
+def qkv_rows(c, src, w0, k0, cm):
+    """Two 224-lane groups own alternating rows of this K slice."""
+    tid = c["tid"]
+    k, first, live = qkv_lane(tid)
+    if live:
+        norm_rows(c, src, cm, k0, QK_K, k, w0, first, 3, 2)
+        if tid < 224:
+            norm_rows(c, src, cm, k0, QK_K, k, w0, 6, 1, 1)
+    gpu.barrier()
+
+
 @traced
 def stage_native(c, key, a):
     """The next layer's head on every CTA: qkv task bid (row group bid / 4, K
@@ -582,9 +639,14 @@ def stage_native(c, key, a):
     s, lane, wave, bid = c["S"], c["lane"], c["wave"], c["bid"]
     q = bid % KSPLIT
     ops = gemv.tiled_loads(lane, wave, a["w_qkv"], bid * ROWS, QK_K)
+    # Prefetch only immutable weights before MSQ. Inactive lanes read
+    # the last complete packet and never access activations or write LDS.
+    j = fx.min(c["tid"] % 256, 223) * 8
+    nn = norm_word(a["w_nn"], q * QK_K + j)
+    rocdl.sched_barrier(0)
     wait_rstd(c, c["msq2"], key.out_eps)
     stamp(c["tl_on"], c["tls"], c["tid"], 10)
-    build_x(c, a["src"], a["w_nn"], q * QK_K, QK_K, a["src_cm"])
+    qkv_rows(c, a["src"], nn, q * QK_K, a["src_cm"])
     acc = gemv.mfmas(lane, wave, c["xl"], QK_K + LDS_PAD, QK_K, s, ops)
     store_part(c, acc, bid)
     stamp(c["tl_on"], c["tls"], c["tid"], 11)
@@ -600,6 +662,7 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
     assert key.kv_fp8 and key.pre and key.post and not key.embed
     assert not gu_split(key.tokens)
     assert not key.timeline and key.tokens == 7 and key.inter == 1792
+    assert THREADS == 512 and HIDDEN == 7168 and QK_K == 1792
     assert TP == 8 and ROWS == 16 and AR_TASKS == NR * AR_GROUP == 448
     assert PAIRS == AR_GROUP * 8 and AR_GROUP * AR_PITCH <= THREADS * AR_WIDTH
     assert dk.ar_half_pairs() >= TP * AR_TASKS * AR_PITCH
@@ -628,7 +691,7 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
     assert lds_bytes(Lds) <= LDS_BYTES, lds_bytes(Lds)
 
     keyed = key_tuple(key, _SOURCES) + (("gather", gather),)
-    name = "k3_dspark_stack_s7_fp8" + ("_embed" if gather else "")
+    name = "k3_dspark_stack_s7_fp8_early" + ("_embed" if gather else "")
 
     @traced
     def iteration(env, slot):
@@ -801,9 +864,16 @@ def build_stack(key: DraftPostBuild, gather: bool = False):
                     is_w,
                     start=GU_EARLY_STEPS,
                 )
+                pn = stack_word(table, idx + COLUMN["w_pn"])
+                # As in stage_native, clamp both prefetches independently
+                # of the live predicate. Residual loads follow wait_rstd.
+                j = fx.min(tid, 447) * 8
+                pn0 = norm_word(pn, j)
+                pn1 = norm_word(pn, j + 3584)
+                rocdl.sched_barrier(0)
                 wait_rstd(c, msq1, key.eps)
                 stamp(on, tls, tid, 3)
-                build_x(c, res, stack_word(table, idx + COLUMN["w_pn"]))
+                gu_rows(c, res, pn0, pn1)
                 rocdl.sched_barrier(0)
                 # Start down reads after normalization. Limiting live
                 # values leaves room for concurrent side-stream copies.

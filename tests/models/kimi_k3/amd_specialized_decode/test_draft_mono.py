@@ -681,6 +681,31 @@ def _stack_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
             assert torch.equal(stack.res[i], res[i])
 
 
+def test_draft_stack_norm_packets() -> None:
+    """Each live lane must use its prefetched columns and cover each row once."""
+    from vllm.models.kimi_k3.amd.specialized_decode.draft import stack
+
+    gu: list[int] = []
+    qkv: list[tuple[int, int]] = []
+    for tid in range(stack.THREADS):
+        lo, hi, live = stack.gu_lane(tid)
+        if live:
+            # The prefetch clamps only the inactive eighth wave.
+            assert lo == min(tid, 447) * 8 and hi == lo + 3584
+            gu.extend((lo, hi))
+
+        col, first, live = stack.qkv_lane(tid)
+        if live:
+            assert col == min(tid % 256, 223) * 8
+            assert (first == 0) == (tid < 224)
+            qkv.extend((row, col) for row in range(first, 7, 2))
+
+    assert sorted(gu) == list(range(0, stack.HIDDEN, 8))
+    assert sorted(qkv) == [
+        (row, col) for row in range(7) for col in range(0, stack.QK_K, 8)
+    ]
+
+
 def test_draft_embedding_admission(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
 
