@@ -14,6 +14,7 @@ drafter's own calls run outside it."""
 
 import contextlib
 import functools
+import os
 import threading
 
 import numpy as np
@@ -22,6 +23,7 @@ import torch
 from vllm.models.kimi_k3.amd.specialized_decode.levers import (
     DRAFTMETA,
     EAGERPREP,
+    is_active,
     preparation_on,
     wrap,
 )
@@ -34,11 +36,106 @@ _local = threading.local()
 
 
 def install() -> None:
+    from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
+    wrap(ModelCudaGraphManager, "capture", _wrap_target_capture)
     wrap(GPUModelRunner, "execute_model", _wrap_execute_model)
     wrap(GPUModelRunner, "prepare_inputs", _wrap_prepare_inputs)
     wrap(GPUModelRunner, "sample", _wrap_sample)
+
+
+def _wrap_target_capture(stock):
+    """Allow a single FULL target graph to write its own output buffers."""
+
+    @functools.wraps(stock)
+    def capture(self, *args, **kwargs):
+        if (
+            not is_active()
+            or os.getenv("K31_TARGET_OUTPUTS", "0") != "1"
+            or not _single_target_graph(self)
+        ):
+            return stock(self, *args, **kwargs)
+        previous = getattr(_local, "capture", None)
+        _local.capture = self
+        _local.output_count = 0
+        try:
+            result = stock(self, *args, **kwargs)
+            if _local.output_count:
+                from vllm.logger import init_logger
+
+                init_logger(__name__).info(
+                    "Kimi target graph uses persistent output buffers (%d auxiliary)",
+                    _local.output_count,
+                )
+            return result
+        finally:
+            _local.capture = previous
+            _local.output_count = 0
+
+    return capture
+
+
+def _single_target_graph(manager) -> bool:
+    from vllm.config.compilation import CUDAGraphMode
+
+    descs = manager._capture_descs.get(CUDAGraphMode.FULL, ())
+    if (
+        len(descs) != 1
+        or manager._capture_mem_samples is not None
+        or not manager.is_last_pp_rank
+        or manager.max_num_reqs != 1
+        or manager.vllm_config.parallel_config.pipeline_parallel_size != 1
+    ):
+        return False
+    desc = descs[0]
+    return (
+        desc.num_tokens == 8
+        and desc.num_reqs == 1
+        and desc.uniform_token_count == 8
+        and desc.num_active_loras == 0
+        and desc.num_ubatches == 1
+    )
+
+
+def target_output_buffers(
+    prefix: torch.Tensor, num_aux: int
+) -> tuple[torch.Tensor, list[torch.Tensor]] | None:
+    """Use the persistent buffers allocated by the manager during warmup.
+
+    Only the FULL capture runs the specialized forward with runtime mode
+    NONE and an active graph capture. The manager's normal output copies
+    become self-copies. No tensor from a graph pool changes ownership.
+    """
+    manager = getattr(_local, "capture", None)
+    if manager is None or not manager.use_aux_hidden_state_outputs:
+        return None
+    if prefix.shape != (8, 7168) or prefix.dtype != torch.bfloat16:
+        return None
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.forward_context import get_forward_context
+
+    if (
+        not torch.cuda.is_current_stream_capturing()
+        or get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
+    ):
+        return None
+    final = manager.hidden_states
+    aux = manager.aux_hidden_states
+    if final is None or not aux or len(aux) != num_aux:
+        return None
+    for t in (final, *aux):
+        if (
+            t.ndim != 2
+            or t.shape[0] < 8
+            or t.shape[1] != 7168
+            or not t.is_contiguous()
+            or t.dtype != prefix.dtype
+            or t.device != prefix.device
+        ):
+            return None
+    _local.output_count = num_aux
+    return final[:8], [t[:8] for t in aux]
 
 
 def in_target_step() -> bool:

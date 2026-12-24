@@ -273,6 +273,7 @@ def _apply_attn_res(
     output_norm: RMSNorm | None = None,
     block_write_idx: int = -1,
     quant_key: QuantKey | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor | QuantizedActivation:
     fuse_quant = quant_key == kFp8DynamicTokenSym and not envs.VLLM_BATCH_INVARIANT
     result = attn_res(
@@ -289,6 +290,7 @@ def _apply_attn_res(
         quant_dtype=cast(torch.dtype, kFp8DynamicTokenSym.dtype)
         if fuse_quant
         else None,
+        out=out,
     )
     if fuse_quant:
         assert isinstance(result, tuple)
@@ -1234,6 +1236,16 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 return hidden_states, aux_hidden_states
             return hidden_states
 
+        outputs = None
+        if step is not None:
+            from vllm.models.kimi_k3.amd.specialized_decode.levers.runner import (
+                target_output_buffers,
+            )
+
+            outputs = target_output_buffers(
+                hidden_states, len(self.aux_hidden_state_layers)
+            )
+
         attn_res_block_num = cdiv(self.end_layer, self.config.attn_res_block_size)
         block_residual = hidden_states.new_empty(
             hidden_states.size(0), attn_res_block_num, hidden_states.size(1)
@@ -1270,12 +1282,16 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 )
                 partial = layer._akr_mlp_deferred
             if (layer_idx + 1) in self.aux_hidden_state_layers:
+                delta = akr_attnres.reduce(prefix_delta) if partial else prefix_delta
+                if outputs is None:
+                    aux = hidden_states + delta
+                else:
+                    # This prefix is a snapshot, never a residual input.
+                    aux = torch.add(
+                        hidden_states, delta, out=outputs[1][len(aux_hidden_states)]
+                    )
                 self._maybe_add_hidden_state(
-                    aux_hidden_states,
-                    layer_idx + 1,
-                    hidden_states
-                    + (akr_attnres.reduce(prefix_delta) if partial else prefix_delta),
-                    residual,
+                    aux_hidden_states, layer_idx + 1, aux, residual
                 )
 
         last_deferred = partial
@@ -1315,7 +1331,11 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 attn_res_block_num,
             )
         else:
-            hidden_states = _apply_attn_res(*final_args, delta=prefix_delta)
+            hidden_states = _apply_attn_res(
+                *final_args,
+                delta=prefix_delta,
+                out=outputs[0] if outputs is not None else None,
+            )
         # NOTE: the final norm is applied in compute_logits instead of here
         # (unless akr_final.applied).
         if aux_hidden_states:
