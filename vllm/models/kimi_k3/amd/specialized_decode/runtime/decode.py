@@ -45,6 +45,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime.dsa import (
 from vllm.models.kimi_k3.amd.specialized_decode.runtime.guards import (
     FailStop,
     cache_reasons,
+    dense_tail_reasons,
     mla_weight_reasons,
     weight_reasons,
 )
@@ -164,6 +165,9 @@ class SpecializedDecode:
     def __init__(self, backbone, config: DecodeConfig):
         tp, dcp = get_tp_group(), get_dcp_group()
         dense = tp_agree(os.environ.get("K31_DENSE_PREFIX") == "1", tp.cpu_group)
+        dense_tail = dense and tp_agree(
+            os.environ.get("K31_DENSE_TAIL") == "1", tp.cpu_group
+        )
         if dense and (
             tp.world_size != 8
             or backbone.start_layer != 0
@@ -193,6 +197,8 @@ class SpecializedDecode:
             ]
         elif dense:
             reasons = weight_reasons(backbone, dense_prefix=True)
+            if dense_tail:
+                reasons.extend(dense_tail_reasons(backbone.layers[0]))
         else:
             reasons = weight_reasons(backbone)
         if dcp.world_size > 1 and (
@@ -260,9 +266,12 @@ class SpecializedDecode:
             for w in config.widths
         }
         if dense:
-            # Its MLP stays on the original dense kernels. Keep this layer
-            # outside 'kinds' so KDA runs still begin on the first MoE layer.
-            self.kernels[8][0] = WholeLayer(backbone.layers[0], runner, 8)
+            # Keep layer zero outside 'kinds' so runs start on the first MoE.
+            first = WholeLayer(backbone.layers[0], runner, 8)
+            if dense_tail:
+                first.enable_dense_tail()
+                logger.info("K31_DENSE_TAIL enabled for the first KDA layer")
+            self.kernels[8][0] = first
             logger.info("K31_DENSE_PREFIX enabled for the first KDA layer")
         self.kda: list[WholeLayer] = [
             k for k in self.kernels[config.widths[0]].values()

@@ -37,6 +37,34 @@ def _need(reasons: list[str]):
     return need
 
 
+def dense_tail_reasons(first) -> list[str]:
+    """Validate the dense FFN and output projection after the layer-zero K1."""
+    reasons: list[str] = []
+    need = _need(reasons)
+    bf = torch.bfloat16
+    mlp, attn = first.mlp, first.self_attn
+    need("layer 0 o_proj", attn.o_proj.weight, (7168, 1536), bf)
+    need("layer 0 mlp_res_proj", first.mlp_res_proj.weight, (1, 7168), bf)
+    need("layer 0 mlp_res_norm", first.mlp_res_norm.weight, (7168,), bf)
+    need("layer 0 post norm", first.post_attention_layernorm.weight, (7168,), bf)
+    need("layer 0 gate/up", mlp.gate_up_proj.weight, (8448, 7168), bf)
+    need("layer 0 down", mlp.down_proj.weight, (7168, 4224), bf)
+    if (
+        mlp.get_input_quant_key() is not None
+        or getattr(mlp.act_fn, "beta", None) != 4.0
+        or getattr(mlp.act_fn, "linear_beta", None) != 25.0
+        or not attn.o_proj.reduce_results
+        or not mlp.down_proj.reduce_results
+        or any(
+            p.bias is not None for p in (mlp.gate_up_proj, mlp.down_proj, attn.o_proj)
+        )
+    ):
+        reasons.append(
+            "K31_DENSE_TAIL needs bias-free BF16, SiTU(4,25) and TP reduction"
+        )
+    return reasons
+
+
 def weight_reasons(model, dense_prefix: bool = False) -> list[str]:
     """``model``: the loaded ``KimiLinearModel``; every kernel layer's weights as
     K1 and K2 read them, and the MoE backend that lays them out. The MLA layers'

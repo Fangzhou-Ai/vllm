@@ -285,6 +285,7 @@ def compile_build(key) -> None:
     FlyDSL's compile-only mode returns before the launch."""
     import os
 
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import dense
     from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
     from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import (
         dsa_attn,
@@ -296,6 +297,7 @@ def compile_build(key) -> None:
     )
 
     mod = {
+        dense.DenseBuild: dense,
         dsa_attn.DsaAttnBuild: dsa_attn,
         dsa_front.DsaFrontBuild: dsa_front,
         dsa_pre.DsaPreBuild: dsa_pre,
@@ -333,6 +335,30 @@ class _Layer:
 
 class WholeLayer(_Layer):
     tiled_w_in: torch.Tensor | None = None
+    dense_tail: tuple[Any, dict[str, torch.Tensor]] | None = None
+
+    def enable_dense_tail(self) -> None:
+        """Keep the ordinary dense parameters for prefill and fallback."""
+        from vllm.models.kimi_k3.amd.specialized_decode.mono.dense import DenseBuild
+        from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import pack
+
+        layer = self.layer
+        assert layer.layer_idx == 0 and self.width == 8
+        key = DenseBuild(
+            eps=layer.mlp_res_norm.variance_epsilon,
+            out_eps=layer.post_attention_layernorm.variance_epsilon,
+        )
+        self.dense_tail = (
+            key,
+            {
+                "w_o": layer.self_attn.o_proj.weight,
+                "ares_nw": layer.mlp_res_norm.weight,
+                "ares_qk": layer.mlp_res_proj.weight.view(-1),
+                "in_nw": layer.post_attention_layernorm.weight,
+                "w_gu": pack(layer.mlp.gate_up_proj.weight),
+                "w_down": pack(layer.mlp.down_proj.weight),
+            },
+        )
 
     def input_weight(self):
         if self.tiled_w_in is not None:
@@ -367,7 +393,8 @@ class WholeLayer(_Layer):
 
         q = self.runner.num_spec + 1
         if self.layer.layer_idx == 0:
-            return [self._k1_key(q, kda.CONV_W - 1 + self.runner.num_spec, False)]
+            k1 = self._k1_key(q, kda.CONV_W - 1 + self.runner.num_spec, False)
+            return [k1] if self.dense_tail is None else [k1, self.dense_tail[0]]
         # the conv state keeps CONV_W - 1 + num_spec entries; a layer after
         # another always has a pending delta
         k1 = self._k1_key(q, kda.CONV_W - 1 + self.runner.num_spec, True)
@@ -453,6 +480,14 @@ class WholeLayer(_Layer):
                 ring=attn.replayssm_ring if key.ring else None,
                 **runner.launch_args(),
             )
+        if self.dense_tail is not None:
+            from vllm.models.kimi_k3.amd.specialized_decode.mono import dense
+
+            build, weights = self.dense_tail
+            prefix = torch.empty_like(prefix_sum)
+            out = torch.empty_like(prefix)
+            dense.launch(build, runner, core, block_residual, weights, prefix, out)
+            return prefix, block_residual, out
         if layer.layer_idx == 0:
             from vllm.models.kimi_k3.amd.linear import _apply_attn_res
 

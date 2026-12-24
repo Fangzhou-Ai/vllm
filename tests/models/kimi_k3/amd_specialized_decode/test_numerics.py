@@ -1159,6 +1159,42 @@ def _init_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
     return device
 
 
+def _dense_tail_check(runner, rank, device):
+    """Layer zero restarts its prefix and reads only block zero. Exercise rearming."""
+    from vllm.models.kimi_k3.amd.ops.attn_res import attn_res
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import dense
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import pack
+
+    w = _k2_inputs(rank, device)
+    core, blocks = w.pop("core"), w.pop("blocks")
+    prefix = w.pop("prefix")
+    out = torch.empty_like(prefix)
+    gen = torch.Generator(device=device).manual_seed(8841 + rank)
+    gu = _randn(gen, 8448, 7168, scale=0.02)
+    down = _randn(gen, 7168, 4224, scale=0.02)
+    w.update(w_gu=pack(gu), w_down=pack(down))
+    key = dense.DenseBuild()
+    _launch_together(key)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        runner.step_begin()
+        dense.launch(key, runner, core, blocks, w, prefix, out)
+    for _ in range(2):
+        core.normal_(generator=gen)
+        before = blocks.clone()
+        graph.replay()
+        ref = _all_reduce_fp32(F.linear(core, w["w_o"]))
+        assert torch.equal(blocks, before)
+        assert _rel_l2(prefix, ref) < 1e-2
+        x = attn_res(
+            ref, None, blocks, w["ares_nw"], w["ares_qk"], w["in_nw"], 1, -1, 1e-5, 1e-5
+        )
+        gate, up = F.linear(x, gu).chunk(2, dim=-1)
+        expected = _all_reduce_fp32(F.linear(_situ(gate, up), down))
+        assert _cos(out, expected) > COS_MIN
+        assert not runner.health.any() and not runner.flags.any()
+
+
 @ray.remote(num_gpus=1, max_calls=1)
 def _k2_worker(
     monkeypatch: pytest.MonkeyPatch,
@@ -1176,6 +1212,7 @@ def _k2_worker(
 
     nb = 4
     runner = MonoRunner(device)
+    _dense_tail_check(runner, rank, device)
     mw = _moe_weights(rank, device)
     for S, reset in K2_CASES:
         w = _k2_inputs(rank, device, S)
