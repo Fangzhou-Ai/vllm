@@ -246,3 +246,86 @@ def sample(verify, logits, batch, cache, samples):
         num_sampled=count,
         num_rejected=rejected,
     )
+
+
+@torch.inference_mode()
+def warmup(runner) -> None:
+    """Compile the delayed C1 launches without executing or marking a step."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+        DRAFTMETA,
+        EAGERPREP,
+        SIDEPREP,
+        lever_on,
+        post_verify,
+    )
+
+    p = getattr(runner, "_sd_prep", None)
+    if (
+        not p
+        or not p.rejoin
+        or p.active
+        or p.bt is not runner.block_tables
+        or len(p.staging) != 1
+        or p.draft != [p.gt]
+        or p.draft != runner.speculator.draft_kv_cache_group_ids
+        or p.gt + 1 != len(p.bt.input_block_tables)
+        or not all(lever_on(flag) for flag in (SIDEPREP, DRAFTMETA, EAGERPREP))
+        or runner.max_num_reqs != 1
+        or runner.decode_query_len != 8
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return
+
+    src, dst = p.staging[0], p.bt.input_block_tables[p.gt]
+    ib, req = runner.input_buffers, runner.req_states
+    ids = ib.input_ids[:8]
+    if (
+        src.shape != dst.shape
+        or not 0 < dst.numel() <= 262144
+        or dst.dtype != torch.int32
+        or src.dtype != dst.dtype
+        or not src.is_contiguous()
+        or not dst.is_contiguous()
+        or ids.dtype != torch.int32
+        or req.draft_tokens.shape != (1, 7)
+    ):
+        return
+    # Match the transient tensors from sideprep and rejection_sample. All
+    # persistent pointers, strides, query settings and Mamba layout are real.
+    idx = ids.new_empty(1, dtype=torch.int64)
+    sampled = ids.new_empty((1, 8), dtype=torch.int64)
+    count = ids.new_empty(1)
+    starts, lens = ib.query_start_loc[:2], ib.seq_lens[:1]
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens=8,
+        idx_mapping=idx,
+        idx_mapping_np=np.zeros(1, dtype=np.intp),
+        positions=ib.positions[:8],
+        query_start_loc=starts,
+        seq_lens=lens,
+    )
+    if not post_verify.try_update(
+        runner, idx, sampled, count, ids.new_empty(1), starts, lens, batch, warmup=True
+    ):
+        return
+    _combine_verify_ids_commit.warmup(
+        ids,
+        req.last_sampled_tokens,
+        req.draft_tokens,
+        lens,
+        req.prefill_len.gpu,
+        ids.new_empty(8, dtype=torch.int64),
+        ids.new_empty(8),
+        src,
+        dst,
+        dst.numel(),
+        BLOCK=256,
+        grid=(1 + triton.cdiv(dst.numel(), 256),),
+        num_warps=1,
+    )
+    logger.info_once("K31_VERIFY_WARMUP compiled table commit and DSpark query")

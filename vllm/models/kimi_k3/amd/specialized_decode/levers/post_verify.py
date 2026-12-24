@@ -3,6 +3,7 @@
 """C1 postprocessing for the guarded Kimi verification path."""
 
 import os
+from functools import partial
 
 import torch
 
@@ -252,7 +253,9 @@ def _query_plan(expected):
     return expected, extra, interleave, 1 + (capacity - 7 + 255) // 256
 
 
-def try_update(runner, idx, sampled, count, rejected, starts, lens, batch=None):
+def try_update(
+    runner, idx, sampled, count, rejected, starts, lens, batch=None, *, warmup=False
+):
     """Called after output-copy dispatch with the same verified C1 tensors."""
     from vllm.models.kimi_k3.amd.specialized_decode.model_state import KimiK3ModelState
 
@@ -295,11 +298,13 @@ def try_update(runner, idx, sampled, count, rejected, starts, lens, batch=None):
     plan = None
     if batch is not None:
         plan = _query(runner, batch, idx, sampled, count, starts, lens)
-    _launch(runner, idx, sampled, count, rejected, starts, lens, plan)
+    if warmup and plan is None:
+        return False
+    _launch(runner, idx, sampled, count, rejected, starts, lens, plan, warmup=warmup)
     return True
 
 
-def _launch(runner, idx, sampled, count, rejected, starts, lens, plan):
+def _launch(runner, idx, sampled, count, rejected, starts, lens, plan, *, warmup=False):
     state = runner.model_state
     ctx = state._mamba_ctx
     req = runner.req_states
@@ -315,7 +320,8 @@ def _launch(runner, idx, sampled, count, rejected, starts, lens, plan):
         extra += (ctx.num_states, n_query)
         options = dict(INTERLEAVE=interleave, PAD=PAD_SLOT_ID)
         grid = (1, max(n_query, ctx.num_states), _TEMPORAL_TILES + 1)
-    kernel[grid](
+    launch = partial(kernel.warmup, grid=grid) if warmup else kernel[grid]
+    launch(
         idx,
         req.num_computed_tokens.gpu,
         req.last_sampled_tokens,
@@ -351,6 +357,8 @@ def _launch(runner, idx, sampled, count, rejected, starts, lens, plan):
         num_warps=1,
         **options,
     )
+    if warmup:
+        return
     if plan is not None:
         # DSpark.prepare_propose updates draft-logit ownership only on this
         # route. No query inputs or destinations are modified before propose.

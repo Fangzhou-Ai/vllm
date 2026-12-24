@@ -291,3 +291,74 @@ def test_verify_query_counts():
     changed = (*args[:21], 999, *args[22:])
     assert not dflash_pad._take_query(changed, {})
     assert not dflash_pad._take_query(args, {})
+
+
+@torch.inference_mode()
+def test_verify_warmup_compiles_without_launching(monkeypatch):
+    from vllm.models.kimi_k3.amd.specialized_decode import levers
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+        post_verify,
+        runner,
+        verify_ids,
+    )
+    from vllm.v1.worker.gpu.input_batch import InputBuffers
+
+    r, tensors, _, _pool = _fixture("cpu")
+    _, _, count, rejected, _, _ = tensors
+    req = r.req_states
+    values = _query_args("cpu", count, rejected, req.last_sampled_tokens)
+    plan = post_verify._query_plan(values[:11] + values[12:])
+    assert plan is not None
+    r.cudagraph_manager = object()
+    r.decode_query_len = 8
+    r.speculator = NS(draft_kv_cache_group_ids=[1])
+    r.block_tables = NS(input_block_tables=[None, values[16]])
+    r.input_buffers = InputBuffers(1, 8, torch.device("cpu"))
+    req.draft_tokens = torch.empty((1, 7), dtype=torch.int64)
+    req.prefill_len = NS(gpu=torch.empty(1, dtype=torch.int32))
+    r._sd_prep = NS(
+        active=False,
+        rejoin=True,
+        bt=r.block_tables,
+        draft=[1],
+        gt=1,
+        staging=[torch.empty_like(values[16])],
+    )
+    for key in ("IDS", "TABLE", "POST", "QUERY"):
+        monkeypatch.setenv(f"K31_VERIFY_{key}", "1")
+    monkeypatch.delenv("K31_CONTEXT_FC", raising=False)
+    monkeypatch.delenv("K31_VERIFY_WARMUP", raising=False)
+    capture = runner._wrap_capture_model(lambda *a, **kw: 137)
+    with (
+        patch.object(runner, "is_active", return_value=True),
+        patch.object(runner, "_single_target_graph", return_value=True),
+        patch.object(levers, "lever_on", return_value=True),
+        patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+        patch.object(post_verify, "is_conv_state_dim_first", return_value=False),
+        patch.object(post_verify, "_query", return_value=None) as prepare,
+        patch.object(post_verify, "_post_verify_c1") as ordinary,
+        patch.object(post_verify, "_post_verify_query_c1") as query,
+        patch.object(verify_ids, "_combine_verify_ids_commit") as commit,
+    ):
+        assert capture(r) == 137
+        monkeypatch.setenv("K31_VERIFY_WARMUP", "1")
+        assert capture(r, profile_only=True) == 137
+        prepare.assert_not_called()
+        assert capture(r) == 137
+        query.warmup.assert_not_called()
+        commit.warmup.assert_not_called()
+        prepare.return_value = plan
+        assert capture(r) == 137
+        query.warmup.assert_called_once()
+        commit.warmup.assert_called_once()
+        assert query.warmup.call_args.kwargs["grid"] == (
+            1,
+            5,
+            post_verify._TEMPORAL_TILES + 1,
+        )
+        assert commit.warmup.call_args.kwargs["grid"] == (2,)
+        assert commit.warmup.call_args.args[7] is r._sd_prep.staging[0]
+        assert commit.warmup.call_args.args[8] is values[16]
+        assert not hasattr(query.warmup.call_args.args[8], "_sd_query_done")
+        for kernel in ordinary, query, commit:
+            kernel.__getitem__.assert_not_called()

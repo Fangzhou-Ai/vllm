@@ -52,6 +52,20 @@ def _wrap_capture_model(stock):
     @functools.wraps(stock)
     def capture_model(self, *args, **kwargs):
         if (
+            is_active()
+            and os.getenv("K31_VERIFY_WARMUP") == "1"
+            and not kwargs.get("profile_only", False)
+            and self.cudagraph_manager is not None
+            and _single_target_graph(self.cudagraph_manager)
+            and all(
+                os.getenv(f"K31_VERIFY_{key}") == "1"
+                for key in ("IDS", "TABLE", "POST", "QUERY")
+            )
+        ):
+            from vllm.models.kimi_k3.amd.specialized_decode.levers import verify_ids
+
+            verify_ids.warmup(self)
+        if (
             not is_active()
             or os.getenv("K31_CONTEXT_FC") != "1"
             or kwargs.get("profile_only", False)
