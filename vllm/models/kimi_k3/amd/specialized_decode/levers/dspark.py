@@ -125,6 +125,30 @@ def _local_markov(spec, num_reqs: int, sample_hidden: torch.Tensor) -> bool:
     return True
 
 
+def _identity_predictions(spec, num_reqs: int, hidden: torch.Tensor) -> bool:
+    """DSpark anchor layout predicts at each of seven consecutive rows.
+
+    prepare_dflash_inputs writes both query_idx and sample_idx as
+    req_idx * 7 + query_off. A full one-request replay has no padded rows.
+    Eager profiling and capture warmup keep the supplied sample indices.
+    """
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+    return (
+        type(spec) is DSparkSpeculator
+        and num_reqs == spec.max_num_reqs == 1
+        and spec.num_speculative_steps == spec.num_query_per_req == 7
+        and spec.sample_from_anchor
+        and spec.dp_size == 1
+        and spec.pcp_manager is None
+        and hidden.shape == (7, 7168)
+        and hidden.is_contiguous()
+        and hidden.dtype == torch.bfloat16
+        and hidden.is_cuda
+        and torch.cuda.is_current_stream_capturing()
+    )
+
+
 def sample_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> None:
     """``DSparkSpeculator._sample_sequential`` when ``fused_markov_ok``: the
     base logits, then the fused launches (or, if they decline the base logits,
@@ -137,7 +161,15 @@ def sample_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> None:
         return
     n_spec = spec.num_speculative_steps
     num_sample = num_reqs * n_spec
-    sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
+    if (
+        os.getenv("K31_DRAFT_VIEW", "0") == "1"
+        and mono is not None
+        and _identity_predictions(spec, num_reqs, head_hidden)
+    ):
+        sample_hidden = head_hidden
+        logger.info_once("DSpark C1 uses an ordered view for the vocabulary head")
+    else:
+        sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
     if _local_markov(spec, num_reqs, sample_hidden):
         return
     base_logits = spec.model.compute_draft_logits(sample_hidden)

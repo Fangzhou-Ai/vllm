@@ -53,6 +53,9 @@ class _Prep:
         self.ready_reqs = ()
         self.active = False
         self.serial = False
+        self.rejoin = os.getenv("K31_DRAFT_REJOIN", "0") == "1"
+        self.forward = None
+        self.on_main = False
         self.pending = None
         self.bt = bt
         draft = list(spec.draft_kv_cache_group_ids)
@@ -99,6 +102,8 @@ def _get(runner):
             return None
         runner._sd_prep = p
         _patch_block_tables(runner.block_tables, p)
+        if p.rejoin:
+            logger.info("K31_DRAFT_REJOIN enabled for full C1 graph replay")
         logger.info(
             "Side-stream prep on: target prep overlaps the drafter (%d target, %d "
             "drafter KV groups)", p.gt, len(p.draft),
@@ -168,7 +173,10 @@ def _wrap_execute_model(stock):
         main = torch.cuda.current_stream()
         if _PROBE:
             _probe(p)
-        p.done.record(main)
+        p.forward = main if p.rejoin else None
+        p.on_main = False
+        if not p.rejoin:
+            p.done.record(main)
         p.stream.wait_event(p.ready)
         p.active, p.serial, p.pending, p.staged = True, False, None, False
         try:
@@ -177,7 +185,8 @@ def _wrap_execute_model(stock):
                 _flush(p)  # no replay ran (never for a FULL step)
         finally:
             p.active = False
-        main.wait_stream(p.stream)
+        if not p.on_main:
+            main.wait_stream(p.stream)
         # The step's tensors were allocated on the side stream and main reads
         # them after this returns (sample_tokens, the drafter's scatter), but
         # the next side prep waits only for the drafter's inputs: freed when
@@ -220,6 +229,8 @@ def _flush(p) -> None:
     combine launch."""
     if p.serial:
         return
+    if p.forward is not None:
+        p.done.record(p.forward)
     torch.cuda.current_stream().wait_event(p.done)
     p.serial = True
     if p.pending is not None:
@@ -234,7 +245,10 @@ def _wrap_prepare_inputs(stock):
         if p is not None and p.active:
             from vllm.config.compilation import CUDAGraphMode
 
-            if batch_desc.cg_mode != CUDAGraphMode.FULL or len(batch_req_state.req_ids) != 1:
+            if (
+                batch_desc.cg_mode != CUDAGraphMode.FULL
+                or len(batch_req_state.req_ids) != 1
+            ):
                 _flush(p)  # stock order for anything else
         return stock(self, scheduler_output, batch_req_state, batch_desc, *a, **k)
 
@@ -247,7 +261,26 @@ def _wrap_run_fullgraph(stock):
         r = _RUNNER
         p = _prep_of(r) if r is not None else None
         if p is not None and p.active:
-            _flush(p)
+            if (
+                p.forward is not None
+                and not p.serial
+                and p.pending is not None
+                and r is not None
+                and self is r.cudagraph_manager
+                and torch.cuda.current_stream() == p.stream
+            ):
+                # The prep is typically already finished when main reaches
+                # this wait. Keep combine, replay and all dependent work on
+                # main. The surrounding execute_model stream context restores
+                # its entry stream even if replay raises. Nothing else uses
+                # the prep stream until the next draft's ready event.
+                p.forward.wait_stream(p.stream)
+                torch.cuda.set_stream(p.forward)
+                p.serial = p.on_main = True
+                launch, p.pending = p.pending, None
+                launch()
+            else:
+                _flush(p)
         return stock(self, desc)
 
     return run_fullgraph
@@ -375,7 +408,12 @@ def _wrap_prepare_graph_replay(stock):
         out = stock(self, *args, **kwargs)
         r = _RUNNER
         p = _prep_of(r) if r is not None else None
-        if p is not None and lever_on(SIDEPREP) and r.speculator is self:
+        if (
+            p is not None
+            and r is not None
+            and lever_on(SIDEPREP)
+            and r.speculator is self
+        ):
             # Everything the drafter replay reads from the target's buffers has
             # been read by the eager work queued so far (SIDECTX's side work is
             # waited for in there too): the next prep may start from here.

@@ -178,9 +178,10 @@ def test_sample_sequential_confidence(monkeypatch, draft, fused):
 
 
 def test_draftmeta_tells_mla_from_gqa_drafts(monkeypatch):
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowSpec
+
     from vllm.models.kimi_k3.amd.specialized_decode import levers
     from vllm.models.kimi_k3.amd.specialized_decode.levers import dspark
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowSpec
 
     def group(backend, spec_cls, layers):
         return SimpleNamespace(
@@ -274,10 +275,73 @@ def test_dense_draft_backends(monkeypatch):
 def test_rocm_gqa_draft_backend_fits_the_dsa_layout():
     """The DSA indexer pins the worker to BLHNC: the ROCm GQA draft's default
     backend must allow it (the worker intersects every backend's layouts)."""
-    from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerBackend
     from vllm.v1.attention.backends.registry import AttentionBackendEnum as B
+
+    from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerBackend
 
     indexer = KimiK3IndexerBackend.supported_kv_cache_layouts()
     for backend in (B.KIMI_K3_FLYDSL_SWA_GQA, B.TRITON_ATTN):
         draft = backend.get_class().supported_kv_cache_layouts()
         assert draft is None or set(indexer) <= set(draft)
+
+
+def test_dspark_ordered_draft_view(monkeypatch):
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import dspark
+
+    spec = object.__new__(DSparkSpeculator)
+    spec.max_num_reqs = 1
+    spec.num_query_per_req = spec.num_speculative_steps = 7
+    spec.sample_from_anchor = True
+    spec.dp_size = 1
+    spec.pcp_manager = None
+    spec.sample_indices = torch.arange(7)
+    spec._draft_mono = SimpleNamespace(sample=lambda *args: False)
+    gather = object()
+
+    class Hidden:
+        is_cuda = True
+        dtype = torch.bfloat16
+        shape = (7, 7168)
+
+        def is_contiguous(self):
+            return True
+
+        def __getitem__(self, indices):
+            assert torch.equal(indices, spec.sample_indices)
+            return gather
+
+    hidden = Hidden()
+    captured = []
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+
+    def observe(s, n, x):
+        captured.append(x)
+        return True
+
+    monkeypatch.setattr(dspark, "_local_markov", observe)
+    monkeypatch.delenv("K31_DRAFT_VIEW", raising=False)
+    dspark.sample_sequential(spec, 1, hidden)
+    assert captured.pop() is gather
+    monkeypatch.setenv("K31_DRAFT_VIEW", "1")
+    dspark.sample_sequential(spec, 1, hidden)
+    assert captured.pop() is hidden
+    for obj, field, value in (
+        (spec, "max_num_reqs", 2),
+        (spec, "sample_from_anchor", False),
+        (spec, "num_query_per_req", 8),
+        (spec, "pcp_manager", object()),
+        (spec, "dp_size", 2),
+        (hidden, "shape", (8, 7168)),
+        (hidden, "is_contiguous", lambda: False),
+        (hidden, "dtype", torch.float32),
+        (hidden, "is_cuda", False),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(obj, field, value)
+            dspark.sample_sequential(spec, 1, hidden)
+            assert captured.pop() is gather
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    dspark.sample_sequential(spec, 1, hidden)
+    assert captured.pop() is gather
