@@ -516,6 +516,8 @@ class RunBuild:
     ar_coalesce: int = field(default=0, kw_only=True)
     # Overlap the packed K1 tail with reads of the activation tile.
     k1_stream: int = field(default=0, kw_only=True)
+    # Per-lane unsigned extrema for long K1/K2 tagged mailbox polls.
+    tag_tree: int = field(default=0, kw_only=True)
     # C1: pair the K1 projections and prefetch the last BF16 chunks
     # during the preceding layer's K2 routing window.
     dma_in: int = 0
@@ -590,6 +592,8 @@ class RunBuild:
             raise ValueError("KDA ar_coalesce must be 0 or 1")
         if self.k1_stream not in (0, 1):
             raise ValueError("KDA k1_stream must be 0 or 1")
+        if self.tag_tree not in (0, 1):
+            raise ValueError("KDA tag_tree must be 0 or 1")
         if self.ar_ahead not in (0, 1):
             raise ValueError("KDA ar_ahead must be 0 or 1")
         if self.ug_issue not in (0, 1, 2):
@@ -775,6 +779,18 @@ def use_k1_stream(key: RunBuild) -> bool:
         and use_ar_coalesce(key)
         and key.ug_issue == 2
         and use_ug_issue(key)
+        and use_w2_fold(key)
+    )
+
+
+def use_tag_tree(key: RunBuild) -> bool:
+    """Only scored, packed C1 joins with the first-row W13 and W2 fold."""
+    return bool(
+        key.tag_tree
+        and can_pack_input(key)
+        and use_ar_coalesce(key)
+        and key.ug_issue == 2
+        and use_ug_first_row(key)
         and use_w2_fold(key)
     )
 
@@ -2738,6 +2754,8 @@ def build(key: RunBuild):
         assert DMA_BYTES == WAVES * 2 * 4 * 64 * 16
     predecode = bool(key.packed_input and key.route_wave and not key.tail)
     k1_stream = use_k1_stream(key)
+    tag_tree = use_tag_tree(key)
+    fold_suffix = "_pe2" if tag_tree else "_wf1"
     if k1_stream:
         assert predecode and key.reorder and key.std and key.kda0 == 0
         assert (s, L, kda.PER_WAVE, WAVES, THREADS) == (8, 8, 7, 8, 512)
@@ -2811,7 +2829,7 @@ def build(key: RunBuild):
         )
         + (f"_k2t{key.k2tile}" if key.k2tile else "")
         + ("_final1" if key.final_join else "")
-        + ("_wf1" if w2_fold else "_gn1" if key.gate_norm else "")
+        + (fold_suffix if w2_fold else "_gn1" if key.gate_norm else "")
         + ("_dense0compact" if key.dense_first else "")
         + ("_ns" if key.stream_states else "")
         + (
@@ -2866,8 +2884,8 @@ def build(key: RunBuild):
         tl0 = env["tls"] + li * TL_POINTS
         # (a wait record's constant words too: + the opaque zero)
         ids = {n: fx.Int32(i) + z for n, i in region_ids(REGIONS).items()}
-        mb1 = Mailbox(tagbase + slot, health, alarm, ids)
-        mb2 = Mailbox(tagbase + (128 + slot), health, alarm, ids)
+        mb1 = Mailbox(tagbase + slot, health, alarm, ids, tag_tree=tag_tree)
+        mb2 = Mailbox(tagbase + (128 + slot), health, alarm, ids, tag_tree=tag_tree)
         mbp = Mailbox(tagbase + (128 + pslot), health, alarm, ids)
         # ---- K1's context (``kda.build``)
         c1 = {

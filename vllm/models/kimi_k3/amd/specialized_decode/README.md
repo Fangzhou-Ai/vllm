@@ -612,6 +612,19 @@ flight. The DMA wait, BF16 values and accumulation order are unchanged.
 The option defaults to 0. Eligible kernels use `_ks2` in place of
 `_ac2`. Other builds keep their existing schedule and kernel name.
 
+### Tagged mailbox polls on MI355X
+
+For scored TP8 C1 packed inline joins with `ar_coalesce=1`, `ug_issue=2`,
+`ug_first_row=1` and `w2_fold=1` active, append `,tag_tree=1` to
+`VLLM_KIMI_SD_RUN_BUILD`. This works with either K1 stream setting.
+Eligible kernels use `_pe2` in place of `_wf1`. The default is 0.
+Other builds keep their existing polls and kernel name.
+
+For batches of six or more tagged pairs in the current K1 and K2
+mailboxes, each lane compares both unsigned tag extrema to the expected
+tag. All tags must match before the lane can consume the batch. Payload
+bits, load scope, retry and timeout logic, and sentinel polls are unchanged.
+
 ### Paired shared down projections on MI355X
 
 With the TP8 C1 packed inline join and `gate_norm=1`, append

@@ -1144,6 +1144,59 @@ def test_c1_k1_stream_guards(monkeypatch):
         assert not run.use_k1_stream(replace(key, **changes)), changes
 
 
+def test_c1_tag_tree_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    base = replace(
+        _ar_coalesce_base(), ug_issue=2, ug_first_row=1, w2_fold=1, ar_coalesce=1
+    )
+    assert not run.use_tag_tree(base)
+    with pytest.raises(ValueError, match="tag_tree"):
+        replace(base, tag_tree=2)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "tag_tree=-1")
+    with pytest.raises(ValueError, match="tag_tree"):
+        build_overrides(f.name for f in fields(base))
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "tag_tree=1")
+    key = replace(base, **build_overrides(f.name for f in fields(base)))
+    assert run.use_tag_tree(key)
+    assert run.use_tag_tree(
+        replace(key, nblocks=8, bw=1, snapshot=1, k1_stream=1, pack_column=122)
+    )
+    for changes in (
+        {"ar_coalesce": 0},
+        {"ug_issue": 1},
+        {"ug_first_row": 0},
+        {"w2_fold": 0},
+        {"join": 0, "inline_top": ""},
+        {"packed_input": False},
+        {"final_join": True},
+        {"dense_first": True},
+        {"timeline": True},
+    ):
+        assert not run.use_tag_tree(replace(key, **changes)), changes
+
+
+def test_c1_tag_tree_reduction(monkeypatch):
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.common import sync
+
+    def triplet(words, op):
+        assert len(words) == 3
+        return {"v_min3_u32": min, "v_max3_u32": max}[op](words)
+
+    monkeypatch.setattr(sync, "_tag_triplet", triplet)
+    tag = 129
+    for n in range(6, 2 * sync.POLL_MAX + 1):
+        words = [0xFFFFFFFF, tag] * n
+        assert not sync._tags_pending(words, 2 * n, tag)
+        for i in range(1, 2 * n, 2):
+            for stale in (0, tag - 1, tag + 1, 0x80000000, 0xFFFFFFFF):
+                words[i] = stale
+                assert sync._tags_pending(words, 2 * n, tag)
+            words[i] = tag
+
+
 def test_ar_coalesce_addresses():
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
     from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import kda

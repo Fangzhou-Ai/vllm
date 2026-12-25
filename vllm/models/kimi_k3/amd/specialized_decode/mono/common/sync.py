@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
@@ -172,6 +173,36 @@ def _noted(a, kind):
     return a.value
 
 
+def _tag_triplet(words, op):
+    return fx.Int32(
+        llvm.inline_asm(
+            T.i32,
+            [fx.Int32(w).ir_value() for w in words],
+            op + " $0, $1, $2, $3",
+            "=v,v,v,v",
+            has_side_effects=False,
+        )
+    )
+
+
+def _tag_tree(words, op):
+    while len(words) > 1:
+        if len(words) == 2:
+            words = words + [words[-1]]  # min and max are idempotent
+        n = len(words) // 3 * 3
+        words = [_tag_triplet(words[i : i + 3], op) for i in range(0, n, 3)] + words[n:]
+    return words[0]
+
+
+def _tags_pending(v, nw, tag):
+    # Odd words only. Both unsigned extrema equal tag iff every tag in
+    # this lane's batch matches, including when stale tags straddle it.
+    tags = [v[i] for i in range(1, nw, 2)]
+    lo = _tag_tree(tags, "v_min3_u32")
+    hi = _tag_tree(tags, "v_max3_u32")
+    return (lo != tag) | (hi != tag)
+
+
 class Mailbox:
     """Tagged-pair hand-off between CTAs (device scope) and GPUs (system scope).
 
@@ -183,7 +214,7 @@ class Mailbox:
     carries a live tag. Every address is an ``Addr``: its space picks the scope.
     """
 
-    def __init__(self, layer, health, alarm, region_ids):
+    def __init__(self, layer, health, alarm, region_ids, *, tag_tree=False):
         """``health``: this rank's health words (FAILED, then a wait record a
         CTA); ``alarm``: this rank's flag word on the output rank;
         ``region_ids``: region name -> the id a record names it by."""
@@ -191,6 +222,7 @@ class Mailbox:
         self.health = health
         self.alarm = alarm
         self.region_ids = region_ids
+        self.tag_tree = tag_tree
 
     def put(self, a, i, v):
         bits = v.bitcast(fx.Int32) if isinstance(v, fx.Float32) else fx.Int32(v)
@@ -262,6 +294,8 @@ class Mailbox:
         nw = sum(2 * n for _, _, n in specs)
 
         def pending(v):
+            if self.tag_tree and nw >= 12:
+                return _tags_pending(v, nw, tag)
             bad = v[1] != tag
             for e in range_constexpr(3, nw, 2):
                 bad = bad | (v[e] != tag)

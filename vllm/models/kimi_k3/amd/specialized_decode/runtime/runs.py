@@ -114,6 +114,8 @@ def build_overrides(names) -> dict[str, int]:
         raise ValueError("KDA ar_coalesce must be 0 or 1")
     if out.get("k1_stream", 0) not in (0, 1):
         raise ValueError("KDA k1_stream must be 0 or 1")
+    if out.get("tag_tree", 0) not in (0, 1):
+        raise ValueError("KDA tag_tree must be 0 or 1")
     if out.get("sd_pair", 0) not in (0, 1):
         raise ValueError("KDA sd_pair must be 0 or 1")
     return out
