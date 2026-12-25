@@ -3389,3 +3389,72 @@ def test_dense_join_rows_and_materialization(monkeypatch):
     rows[1][at("slot")] = 3
     with pytest.raises(RuntimeError, match="dense join"):
         entry.prepend(rows, exit_row)
+
+
+@pytest.mark.parametrize("first,nb,shift", [(35, 4, 106), (83, 8, 122)])
+def test_mx_up_writing_reservation(first, nb, shift, monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    key = replace(
+        _w2_scale_base(),
+        nblocks=nb,
+        snapshot=int(nb == 8),
+        bw=1,
+        group_heads=0,
+        stream_states=True,
+        k1_perm=1,
+        ug_scale=1,
+        w2_scale=1,
+        w2_group=1,
+        route_grid=1,
+        mx_input=1,
+        mx_gate=1,
+    )
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "write_up_at=256")
+    with pytest.raises(ValueError, match="write_up_at"):
+        build_overrides(f.name for f in fields(key))
+    at = 848640
+    buf = _aligned_bytes(at + run.PREMIX_BYTES)
+    owner = SimpleNamespace(k1s=buf, premix_at=at)
+    head = SimpleNamespace(owner=owner, layers=[1, 2, 3])
+
+    def choose(k, layer=first):
+        return runs_mod._mx_up_key(run, head, k, layer, buf.device)
+
+    for col in (-1, shift):
+        k = replace(key, pack_column=col)
+        assert not runs_mod._premix_at(run, head, k, buf.device)
+        up = choose(k)
+        assert up is not None and up.up_front == 2 and not up.premix_at
+        assert run.can_mx_write_up(up)
+        assert not run.can_mx_up(up) and not run.can_premix(up)
+        assert run.k2_key(up) == run.k2_key(k)
+        assert run.exit_build(up) == run.exit_build(k)
+        layout = run.k1s_layout(up)
+        assert run.k1s_bytes(up) == buf.nbytes
+        assert layout.pop("write_up") == (at + 7 * 262144, 262144)
+        assert layout == run.k1s_layout(k)
+        for bad in (1, at, at + 7 * 262144 - 1, 1 << 31):
+            with pytest.raises(ValueError, match="scratch offset"):
+                run.k1s_bytes(replace(up, write_up_at=bad))
+        for args in (dict(bw=0), dict(premix_at=at), dict(up_front=1)):
+            with pytest.raises(ValueError, match="write_up_at"):
+                replace(up, **args)
+    assert replace(key, group_heads=1) == key
+    assert choose(key, 71) is None
+    for args in (
+        dict(mx_input=0),
+        dict(mx_gate=0),
+        dict(pack_column=96),
+        dict(snapshot=1 - key.snapshot),
+        dict(final_sync=1),
+        dict(ohold=1),
+    ):
+        assert choose(replace(key, **args)) is None, args
+    owner.k1s = buf[:-1]
+    assert choose(key) is None
+    owner.k1s = buf
+    owner.premix_at = 0
+    assert choose(key) is None

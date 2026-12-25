@@ -82,6 +82,7 @@ _NOT_OVERRIDABLE = frozenset(
         "mx_input",
         "mx_gate",
         "up_front",
+        "write_up_at",
         "ar_ahead",
         "final_join",
         "dense_first",
@@ -1252,8 +1253,8 @@ def _w2_options(key, ready, cpu, *, grid=False, group=False):
     return options
 
 
-def _premix_at(run, head, key, device) -> int:
-    """Byte offset of this rank's private premix storage, zero if unavailable."""
+def _reserved_at(run, head, key, device) -> int:
+    """Start of the rank-local eight-slot reservation, zero if unavailable."""
     owner = getattr(head, "owner", None)
     at = getattr(owner, "premix_at", 0)
     buf = getattr(owner, "k1s", None)
@@ -1271,11 +1272,29 @@ def _premix_at(run, head, key, device) -> int:
         and buf.data_ptr() != 0
         and buf.data_ptr() % 256 == 0
         and at + run.PREMIX_BYTES <= buf.nbytes
-        and run.can_premix(key)
         and at >= run.k1s_bytes(key)
     ):
         return at
     return 0
+
+
+def _premix_at(run, head, key, device) -> int:
+    return _reserved_at(run, head, key, device) if run.can_premix(key) else 0
+
+
+def _mx_up_key(run, head, key, first, device):
+    if not key.bw:
+        candidate = replace(key, up_front=2)
+        return candidate if run.can_mx_up(candidate) else None
+    if key.bw != 1 or key.premix_at or (first, key.nblocks) not in ((35, 4), (83, 8)):
+        return None
+    at = _reserved_at(run, head, key, device)
+    if not at or at + run.PREMIX_BYTES >= 1 << 31:
+        return None
+    # No premix on a write. Reuse only the last 256 KiB for this launch.
+    panel = at + 7 * run.premix.STRIDE
+    candidate = replace(key, up_front=2, write_up_at=panel)
+    return candidate if run.can_mx_write_up(candidate) else None
 
 
 def configure_exits(runner, by, cpu, aux):
@@ -1480,9 +1499,12 @@ def configure_exits(runner, by, cpu, aux):
                 if up:
                     # Only one rank may have a shifted column. Both the
                     # original and shifted descriptors read the MX suffix.
-                    candidate = replace(options[0], up_front=2)
-                    if tp_agree(run.can_mx_up(candidate), cpu):
-                        options.insert(0, candidate)
+                    up_key = _mx_up_key(
+                        run, head, options[0], i - 1, runner.scratch.device
+                    )
+                    if tp_agree(up_key is not None, cpu):
+                        assert up_key is not None
+                        options.insert(0, up_key)
         for option in options:
             if option not in compiled:
                 try:

@@ -564,6 +564,8 @@ class RunBuild:
     # Private tiled K2 descriptors with an MXFP8 suffix.
     mx_gate: int = field(default=0, kw_only=True)
     up_front: int = field(default=0, kw_only=True)
+    # Private byte offset of the four UP/SD panels on block-writing joins.
+    write_up_at: int = field(default=0, kw_only=True)
     # Restrict the W13 epilogue to complete active 32-lane token groups.
     ug_epi: int = field(default=0, kw_only=True)
     # Keep up to five W2 experts in flight per wave on the same C1 join.
@@ -656,6 +658,10 @@ class RunBuild:
             raise ValueError("KDA mx_gate must be 0 or 1")
         if type(self.up_front) is not int or self.up_front not in (0, 1, 2):
             raise ValueError("KDA up_front must be 0, 1 or 2")
+        if type(self.write_up_at) is not int or (
+            self.write_up_at and (self.bw != 1 or self.premix_at or self.up_front != 2)
+        ):
+            raise ValueError("write_up_at requires a writing MX up join")
         if self.ug_epi not in (0, 1):
             raise ValueError("KDA ug_epi must be 0 or 1")
         if self.w2_five not in (0, 1):
@@ -1079,7 +1085,27 @@ def can_mx_up(key: RunBuild) -> bool:
             key.pack_column == -1
             or (key.nblocks, key.pack_column) in ((1, 74), (4, 78), (5, 117))
         )
-        and key.exit_pre
+        and _mx_up_tail(key)
+    )
+
+
+def can_mx_write_up(key: RunBuild) -> bool:
+    """Keep the append and full FINAL drain. Only the eighth slot is used."""
+    return bool(
+        key.bw == 1
+        and key.up_front == 2
+        and key.write_up_at
+        and not (key.premix_at or key.ohold or key.group_heads or key.final_sync)
+        and key.nblocks in (4, 8)
+        and key.snapshot == int(key.nblocks == 8)
+        and use_prestate(key)
+        and _mx_up_tail(key)
+    )
+
+
+def _mx_up_tail(key: RunBuild) -> bool:
+    return bool(
+        key.exit_pre
         and not (key.final_join or key.dense_first or key.late or key.tail)
         and key.opt & k2.OPT_H_LATE
         and key.opt & k2.OPT_SENT_LATR
@@ -1212,6 +1238,15 @@ def k1s_layout(key: RunBuild) -> dict:
         ):
             raise ValueError("Invalid AttnRes premix scratch offset")
         lay["premix"] = (key.premix_at, PREMIX_BYTES)
+    if key.write_up_at:
+        end = max(o + n for o, n in lay.values())
+        if (
+            key.write_up_at % 256
+            or key.write_up_at - 7 * premix.STRIDE < end
+            or key.write_up_at + premix.STRIDE >= 1 << 31
+        ):
+            raise ValueError("Invalid writing MX up scratch offset")
+        lay["write_up"] = (key.write_up_at, premix.STRIDE)
     return lay
 
 
@@ -3394,7 +3429,7 @@ def build(key: RunBuild):
         assert key.omap and k2.m1b.GROWS == k2a.OK
         assert (k2a.OK, k2.OTASKS, omap_of(96)) == (1536, 448, (96, 160, 3))
     if key.up_front:
-        if not can_mx_up(key):
+        if not (can_mx_up(key) or can_mx_write_up(key)):
             raise ValueError("MX latent up requires a paired eight-row MX projection")
         assert (s, L, THREADS, WAVES, NA, MAX_LAYERS) == (8, 8, 512, 8, 56, 8)
         assert (k2b.LAT, k2b.UP_TASKS, k2b.up_splits(s)) == (3584, 56, 1)
@@ -3472,6 +3507,7 @@ def build(key: RunBuild):
         # Keep room for the inlined AITER helper's static LDS.
         assert lds_bytes(MainLds) >= 108544 and total_lds + 4096 <= LDS_BYTES
 
+    up_panel = key.write_up_at or key.premix_at + 7 * premix.STRIDE
     keyed = key_tuple(key, kda._SOURCES)
     name = (
         f"k3_mono_kda_run_s{s}_l{L}_nb{key.nblocks}_o{key.opt}_late{key.late}"
@@ -3505,7 +3541,9 @@ def build(key: RunBuild):
             f"_i2j{key.premix_at // 256:x}"
             if use_inter_prefetch(key)
             else f"_u{key.up_front}j{key.premix_at // 256:x}"
-            if key.up_front
+            if key.up_front and not key.bw
+            else "_wu2"
+            if key.write_up_at
             else "_zw2"
             if key.bw and key.mx_gate
             else f"_j{key.premix_at // 256:x}"
@@ -3835,9 +3873,7 @@ def build(key: RunBuild):
                 # Four 64 KiB panels in premix slot 7, one per layer.
                 # Bytes 0..32255 hold latent FP8 data and scales, followed
                 # by generation words at 32768 and H at 40960..47871.
-                c["uf_panel"] = k1s + fx.Int64(
-                    key.premix_at + 7 * premix.STRIDE + li * 65536
-                )
+                c["uf_panel"] = k1s + fx.Int64(up_panel + li * 65536)
                 c["uf_ready"] = sreg(c["uf_panel"], 32768, "lnrdy")
             c["route_wave"] = key.route_wave
             c["route_vote"] = route_vote
