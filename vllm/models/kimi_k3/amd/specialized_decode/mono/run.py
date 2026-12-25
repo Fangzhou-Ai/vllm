@@ -944,6 +944,25 @@ def can_route_grid(key: RunBuild) -> bool:
     return can_overlap_final(key) and k2.k2_rlogp(k2_key(key))
 
 
+def use_moment_poll(key: RunBuild) -> bool:
+    """Move the mixed-row moment poll from wave 0 to wave 6."""
+    return bool(
+        key.route_grid == key.w2_group == key.w2_scale == key.ug_scale == 1
+        and key.opt & k2.OPT_BATCH
+        and use_ar_coalesce(key)
+        and use_ug_epi(key)
+        and use_k1_perm(key)
+        and can_route_grid(key)
+        and key.final_sync == 1
+        and key.nblocks in (4, 8)
+    )
+
+
+def use_latent_poll(key: RunBuild) -> bool:
+    """Split SHP and LN readiness only on validated schedules."""
+    return use_moment_poll(key) and key.nblocks == 4
+
+
 def attn_vals_words(key: RunBuild) -> int:
     """Space for AttnRes sources and the mutually exclusive router fallback."""
     s = key.tokens
@@ -3075,7 +3094,11 @@ def build(key: RunBuild):
         + ("_aux" if key.snapshot else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (
-            "_us2"
+            "_mw5"
+            if use_latent_poll(key)
+            else "_mw1"
+            if use_moment_poll(key)
+            else "_us2"
             if use_ug_stream(key)
             else "_wg1"
             if key.w2_group
@@ -3239,6 +3262,8 @@ def build(key: RunBuild):
             c1["rotate"] = use_lat_pair(key) and key.lat_pair == 2
             c1["ar_write"] = key.bw
             c1["ar_coalesce"] = ar_coalesce
+            c1["moment_poll"] = use_moment_poll(key)
+            c1["put_words"] = mb1.put_words
             c1["ahead"] = sreg(
                 k1s, AR_START + fx.max(2 * li - 1, 0) * AR_STRIDE, "part"
             )
@@ -3355,6 +3380,8 @@ def build(key: RunBuild):
             c["ug_scale"] = key.ug_scale
             c["w2_scale"] = key.w2_scale
             c["w2_group"] = key.w2_group
+            c["moment_poll"] = use_moment_poll(key)
+            c["latent_poll"] = use_latent_poll(key)
             c["final_sync"] = key.final_sync
             c["ug_epi"] = ug_epi
             c["w2_window"] = 5 if w2_five else k2b.DOWN_WIN

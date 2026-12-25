@@ -507,6 +507,7 @@ def stage_mix(c, task, hold=None):
     16 tokens a round), its sum of squares (MSQ), every slice's -> rstd, then
     bf16 x = mixed rstd w -> the plain x rows, and the slice's XRDY flag."""
     coalesce = c.get("ar_coalesce", False) if hold is not None else False
+    split = c.get("moment_poll", False) if coalesce else False
     s, ns, tid, lane, red = c["S"], c["NS"], c["tid"], c["lane"], c["red"]
     a = c["args"]
     c0 = task * COLS
@@ -577,12 +578,18 @@ def stage_mix(c, task, hold=None):
             at = ahead_index(task, t) if coalesce else task * s + t
             c["put"](c["msq"], at, sq)
         rounds.append((mine, t, mixed))
-    gpu.barrier()
-    if tid < 8 * s:
-        g = tid // s
-        tt = tid % s
+    # For eight rows only waves 0..3 publish MSQ. Wave 6 can start
+    # polling all 56 current-generation slices as they arrive. The
+    # partial sums use a disjoint LDS region. Retain the barrier below
+    # before any wave consumes those sums.
+    if const_expr(not split):
+        gpu.barrier()
+    reader = tid - 6 * 64 if split else tid
+    if (reader >= 0) & (reader < 8 * s):
+        g = reader // s
+        tt = reader % s
         if const_expr(coalesce):
-            vals = c["poll"]([(c["msq"], ahead_read(k, tid), 1) for k in range(GSL)])
+            vals = c["poll"]([(c["msq"], ahead_read(k, reader), 1) for k in range(GSL)])
         else:
             vals = c["poll"](
                 [(c["msq"], (g * GSL + k) * s + tt, 1) for k in range(GSL)]
@@ -1377,6 +1384,7 @@ def ahead_finish(c, task, ld):
     """The same thread loads and stores its prefix word at every seam."""
     tid, nb, a = c["tid"], c["NB"], c["args"]
     coalesce = c.get("ar_coalesce", False)
+    split = c.get("moment_poll", False) if coalesce else False
     snap = c.get("snapshot")
     rs = c.get("reset_rt")
     block_store = bool(
@@ -1419,8 +1427,13 @@ def ahead_finish(c, task, ld):
         if cc == 0:
             # The first 896 pairs end before the immutable ahead logits.
             at = (ahead_index(task, t) if coalesce else task * 8 + t) * 2
-            c["put"](c["part"], at, ss)
-            c["put"](c["part"], at + 1, dt)
+            if const_expr(split):
+                c["put_words"](
+                    c["part"], at, [ss.bitcast(fx.Int32), dt.bitcast(fx.Int32)]
+                )
+            else:
+                c["put"](c["part"], at, ss)
+                c["put"](c["part"], at + 1, dt)
     ahead_local(c)
     hold = [ahead_pair(ld, src) for src in range(nb)] + [packed]
     if const_expr(c.get("ar_write", 0) and "bw" in c):

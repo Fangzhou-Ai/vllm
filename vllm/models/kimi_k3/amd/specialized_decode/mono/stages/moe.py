@@ -2991,7 +2991,15 @@ def stage_up(c, j, tile=None):
     s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
     a = c["args"]
     ops = gemv.loads(lane, wave, a["w_up"], j * ROWS, LAT)
-    if const_expr(batch_on(c)):
+    if const_expr(c.get("latent_poll", False)):
+        # The shared partial and the eight normalized latent rows
+        # become ready independently. Start both waits concurrently.
+        if tid == 0:
+            c["poll"]([(c["shrdy"], j, 1)])
+        if (wave == 1) & (lane < 8):
+            c["poll"]([(c["lnrdy"], lane, 1)])
+        llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
+    elif const_expr(batch_on(c)):
         # (OPT_BATCH) thread 0's two flags in one poll batch
         if tid == 0:
             c["poll"]([(c["lnrdy"], 0, 1), (c["shrdy"], j, 1)])

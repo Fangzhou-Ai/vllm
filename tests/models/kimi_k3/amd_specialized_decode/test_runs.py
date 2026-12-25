@@ -1853,6 +1853,41 @@ def test_ug_stream_schedule(monkeypatch):
     assert calls == [0] * 6
 
 
+def test_c1_moment_and_latent_poll_schedules():
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer, run
+
+    base = replace(
+        _w2_scale_base(),
+        stream_states=True,
+        k1_perm=1,
+        ug_scale=1,
+        w2_scale=1,
+        w2_group=1,
+        route_grid=1,
+        final_sync=1,
+    )
+    for nb in range(1, 9):
+        k = replace(base, nblocks=nb, group_heads=int(nb <= 6), snapshot=int(nb >= 7))
+        assert run.use_moment_poll(k) == (nb in (4, 8))
+        assert run.use_latent_poll(k) == (nb == 4)
+    for column in (-1, 78):
+        k = replace(base, pack_column=column)
+        assert run.use_moment_poll(k)
+        assert run.use_latent_poll(k)
+    for other in (
+        replace(base, bw=1, final_sync=0),
+        replace(base, final_sync=0),
+        replace(base, opt=base.opt & ~layer.OPT_BATCH),
+        replace(base, route_grid=0),
+        replace(base, w2_group=0),
+        replace(base, k1_perm=0),
+    ):
+        assert not run.use_moment_poll(other)
+        assert not run.use_latent_poll(other)
+
+
 def test_c1_w2_group_ownership_and_offsets():
     from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
 
