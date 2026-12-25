@@ -73,6 +73,10 @@ def _candidate(runner, by, aux):
         snapshot=0,
         k2tile=0,
         ar_ahead=0,
+        # This one-row launch reads DSA 91's original weight descriptors.
+        # The preceding group's packed scales belong to layers 87–90.
+        ug_scale=0,
+        w2_scale=0,
     )
     entry = _k2_key(first.layer, runner, 8, False, True, first.key, uv_bf16=True)
     if (

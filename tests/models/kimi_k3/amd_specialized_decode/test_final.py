@@ -126,6 +126,39 @@ def test_final_join_guards(monkeypatch):
             assert final._candidate(r, by, AUX) is None, field
 
 
+@pytest.mark.parametrize("ug_scale,w2_scale", [(1, 0), (2, 0), (1, 1), (2, 1)])
+def test_final_join_uses_original_scales(monkeypatch, ug_scale, w2_scale):
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    r, by = _fixture(monkeypatch)
+    head = by[88]
+    head.exit_key = replace(
+        head.exit_key,
+        lat_pair=2,
+        route_vote=1,
+        ug_issue=2,
+        w2_fold=1,
+        ar_coalesce=1,
+        ug_first_row=1,
+        k1_stream=1,
+        tag_tree=1,
+        early_union=1,
+        k1_perm=1,
+        ug_epi=1,
+        w2_five=1,
+        route_radix=1,
+    )
+    plain = final._candidate(r, by, AUX)
+    assert plain is not None
+    head.exit_key = replace(head.exit_key, ug_scale=ug_scale, w2_scale=w2_scale)
+    assert run.can_pack_w13(head.exit_key)
+    assert run.can_pack_w2(head.exit_key)
+    packed = final._candidate(r, by, AUX)
+    assert packed is not None and packed.key == plain.key
+    assert packed.key.ug_scale == packed.key.w2_scale == 0
+    assert (head.exit_key.ug_scale, head.exit_key.w2_scale) == (ug_scale, w2_scale)
+
+
 def test_final_join_requires_rank_agreement(monkeypatch):
     r, by = _fixture(monkeypatch)
     monkeypatch.setenv("K31_FINAL_JOIN", "1")
