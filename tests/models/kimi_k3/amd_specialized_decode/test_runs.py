@@ -1633,6 +1633,75 @@ def test_route_grid_shifted_agreement(column, monkeypatch):
     assert choices == [replace(grouped, route_grid=1), grouped, plain]
 
 
+@pytest.mark.parametrize("column", [-1, 78])
+@pytest.mark.parametrize("approved", [False, True])
+def test_four_block_joint_vote(column, approved, monkeypatch):
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import peer
+
+    up = replace(
+        _w2_scale_base(), stream_states=True, k1_perm=1, ug_scale=1, pack_column=column
+    )
+    wc = replace(up, w2_scale=1)
+    joint = replace(wc, w2_group=1, route_grid=1, final_sync=1)
+    assert run.can_overlap_final(wc) == (column == -1)
+    assert run.can_route_grid(joint)
+    assert run.k1s_layout(joint) == run.k1s_layout(wc)
+    assert not run.can_route_grid(replace(joint, pack_column=96))
+    assert not run.can_route_grid(replace(joint, snapshot=1))
+    votes = []
+
+    def agree(value, cpu):
+        votes.append(value)
+        return len(votes) == 2 and approved and value
+
+    # Rank three declined standalone FINAL and the plain grid.
+    monkeypatch.setattr(peer, "tp_min", lambda value, cpu: 1)
+    monkeypatch.setattr(peer, "tp_agree", agree)
+    monkeypatch.setenv("K31_FINAL_SYNC", "1")
+    opts = runs_mod._w2_options(up, True, None, grid=True, group=True)
+    assert votes == [column == -1, True]
+    assert opts == ([joint, wc] if approved else [wc])
+    votes.clear()
+    monkeypatch.delenv("K31_FINAL_SYNC")
+    assert runs_mod._w2_options(up, True, None, grid=True, group=True) == [wc]
+    assert votes == [column == -1, False]
+
+
+@pytest.mark.parametrize("column", [-1, 96])
+def test_seven_block_write_without_snapshot(column):
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    up = replace(
+        _w2_scale_base(),
+        nblocks=7,
+        stream_states=True,
+        k1_perm=1,
+        ug_scale=1,
+        bw=1,
+        pack_column=column,
+        snapshot=0,
+    )
+    wc = replace(up, w2_scale=1)
+    grouped = replace(wc, w2_group=1)
+    grid = replace(grouped, route_grid=1)
+    assert run.can_route_grid(grouped)
+    assert not run.can_route_grid(wc)
+    assert not run.can_route_grid(replace(grouped, nblocks=8))
+    assert not run.can_route_grid(replace(grouped, bw=0))
+    assert run.entry_key(grid) == run.entry_key(grouped)
+    assert run.exit_build(grid) == run.exit_build(grouped)
+    assert runs_mod._w2_options(up, True, None, grid=True, group=True) == [
+        grid,
+        grouped,
+        wc,
+    ]
+
+
 def test_route_grid_pairs():
     """Pair compaction must preserve expert order, even at source boundaries."""
     from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
@@ -1716,7 +1785,8 @@ def test_c1_w2_group_guards(monkeypatch):
     assert runs_mod._w2_options(up, False, None, grid=True, group=True) == []
     shifted = replace(up, pack_column=78)
     assert runs_mod._w2_options(shifted, True, None, group=True, grid=True) == [
-        replace(shifted, w2_scale=1)
+        replace(full, pack_column=78, w2_group=1),
+        replace(shifted, w2_scale=1),
     ]
     for key in (
         replace(shifted, nblocks=5),

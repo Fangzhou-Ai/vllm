@@ -1209,6 +1209,21 @@ def _w2_options(key, ready, cpu, *, grid=False, group=False):
     use_group = (
         wc.nblocks != 4 or wc.bw or (options[0].route_grid and options[0].final_sync)
     )
+    # At DSA 43 only one rank has a shifted column. All ranks got
+    # the same negative grid vote above. Recheck the full schedule
+    # together and leave WC1 as the fallback if any worker declines.
+    if (
+        grid
+        and group
+        and wc.ug_scale == 1
+        and not use_group
+        and not options[0].route_grid
+    ):
+        joint = replace(wc, w2_group=1, route_grid=1, final_sync=1)
+        if tp_agree(
+            os.getenv("K31_FINAL_SYNC") == "1" and run.can_route_grid(joint), cpu
+        ):
+            options.insert(0, joint)
     if group and wc.ug_scale == 1 and use_group:
         options.insert(0, replace(options[0], w2_group=1))
     # Retest after grouping when the first agreement failed. A shifted

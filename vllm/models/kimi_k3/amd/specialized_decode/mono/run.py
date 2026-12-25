@@ -888,7 +888,16 @@ def can_overlap_final(key: RunBuild) -> bool:
         and can_pack_w2(key)
         and use_k1_perm(key)
         and not key.bw
-        and key.pack_column == -1
+        # The shifted K1 tile at DSA 43 only changes unpacking. Keep
+        # its admission tied to the tested joint schedule.
+        and (
+            key.pack_column == -1
+            or (
+                key.nblocks == 4
+                and key.pack_column == 78
+                and key.w2_group == key.route_grid == 1
+            )
+        )
         and key.snapshot == int(key.nblocks >= 7)
         and key.stream_states
         and key.kdr == key.tab == key.handoff == key.dma_in == 1
@@ -906,7 +915,12 @@ def can_route_grid(key: RunBuild) -> bool:
             and can_pack_w2(key)
             and key.stream_states
             and key.kdr == key.tab == key.handoff == key.dma_in == 1
-            and key.snapshot == int(key.nblocks >= 7)
+            # At DSA 71 the seven-block write can omit the auxiliary
+            # snapshot. Its router storage and consumers are unchanged.
+            and (
+                key.snapshot == int(key.nblocks >= 7)
+                or (key.nblocks == 7 and key.bw == 1 and not key.snapshot)
+            )
             and not (key.final_sync or key.ent or key.cflag or key.xnap)
             and key.opt & k2.OPT_RLOG_PARTS
             and key.tokens == key.qlen == 8
