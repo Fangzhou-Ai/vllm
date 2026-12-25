@@ -1610,40 +1610,51 @@ def o_core_offsets(chunk, lane, panel=True):
 
 
 @traced
-def o_core_registers(c):
-    """Acquire the 12 tagged CT chunks across eight waves without an LDS copy."""
+def o_core_registers(c, g, step, rounds):
+    """Queue CT packets between weight tiles on the panel path.
+
+    The first tile supplies eight weight loads per wave. Issue both
+    tagged reads before requesting the last two tiles. The first tag
+    check then needs only the older reads to have retired. A stale
+    packet follows the usual bounded retry path. Token-major CT keeps
+    the three weight tiles together.
+    """
     wave = c["wave"]
 
     def packet(chunk):
         offsets = o_core_offsets(chunk, c["lane"], c["ct_panel"])
         return [(c["ct"], off, 2) for off in offsets]
 
+    def tile(j):
+        group = g + step * j
+        return k2a.o_loads(
+            c,
+            fx.min(group, k2.OTASKS - 1),
+            (group < k2.OTASKS) if j == 2 else None,
+        )
+
     def words(pairs):
         return fx.Vector.from_elements([v for pair in pairs for v in pair], fx.Int32)
 
-    first = fx.Vector.filled(8, 0, fx.Int32)
-    second = fx.Vector.filled(8, 0, fx.Int32)
+    count = 1 if c["ct_panel"] else rounds
+    start = [tile(j) for j in range(count)]
+    if const_expr(c["ct_panel"]):
+        rocdl.sched_barrier(0)
+    raw = c["poll"](packet(wave), batch=4, issue=True)
     if const_expr(not c["ct_panel"]):
-        # Issue the second tagged packet before checking the first.
-        # Only waves 0..3 have a second chunk within the 12-head CT.
-        common = packet(wave)
-        raw = c["poll"](common, batch=4, issue=True)
         rocdl.sched_barrier(0)
-        tail = fx.Vector.filled(16, 0, fx.Int32)
-        if wave < 4:
-            tail = c["poll"](packet(wave + WAVES), batch=4, issue=True)
+    tail = fx.Vector.filled(16, 0, fx.Int32)
+    if wave < 4:
+        tail = c["poll"](packet(wave + WAVES), batch=4, issue=True)
+    rocdl.sched_barrier(0)
+    end = [tile(j) for j in range(count, rounds)]
+    if const_expr(c["ct_panel"]):
         rocdl.sched_barrier(0)
-        first = words(c["poll"](common, batch=4, initial=raw))
-        if wave < 4:
-            second = words(c["poll"](packet(wave + WAVES), batch=4, initial=tail))
-    elif wave < 4:
-        data = c["poll"](packet(wave) + packet(wave + WAVES), batch=8)
-        first = words(data[:4])
-        second = words(data[4:])
-    else:
-        low = c["poll"](packet(wave), batch=4)
-        first = words(low)
-    return first, second
+    first = words(c["poll"](packet(wave), batch=4, initial=raw))
+    second = fx.Vector.filled(8, 0, fx.Int32)
+    if wave < 4:
+        second = words(c["poll"](packet(wave + WAVES), batch=4, initial=tail))
+    return start + end, (first, second)
 
 
 def o_fragments(packets):
@@ -1702,15 +1713,8 @@ def staggered_oproj(c, g, step, rounds):
     assert (rounds, step, k2.OTASKS) == (3, 160, 448)
     assert rounds * THREADS * 4 * 4 <= DMA_BASE
     wave, lane = c["wave"], c["lane"]
-    ops = [
-        k2a.o_loads(
-            c,
-            fx.min(g + step * j, k2.OTASKS - 1),
-            (g + step * j < k2.OTASKS) if j == 2 else None,
-        )
-        for j in range(rounds)
-    ]
-    xs = o_fragments(o_core_registers(c))
+    ops, packets = o_core_registers(c, g, step, rounds)
+    xs = o_fragments(packets)
     for j in range_constexpr(rounds):
         tile = g + j * step
         if tile < k2.OTASKS:
@@ -3857,7 +3861,8 @@ def build(key: RunBuild):
         + ("_aux" if key.snapshot else "")
         + ("_bx" if use_batched_mx_x(key) else "")
         + ("_fo" if key.owner_final else "")
-        + ("_os" if use_staggered_o(key) else "")
+        + ("_oc" if key.owner_final and use_staggered_o(key) else "")
+        + ("_os" if not key.owner_final and use_staggered_o(key) else "")
         + ("_dw" if use_w2_swap(key) else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (
