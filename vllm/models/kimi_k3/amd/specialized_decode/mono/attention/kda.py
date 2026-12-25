@@ -532,6 +532,7 @@ def stage_mix(c, task, hold=None):
     16 tokens a round), its sum of squares (MSQ), every slice's -> rstd, then
     x = mixed rstd w -> the normalized rows, and the slice's XRDY flag."""
     mx_in = c.get("mx_in", False) if hold is not None else False
+    mx_gate = c.get("mx_gate", False) if hold is not None else False
     coalesce = c.get("ar_coalesce", False) if hold is not None else False
     split = c.get("moment_poll", False) if coalesce else False
     s, ns, tid, lane, red = c["S"], c["NS"], c["tid"], c["lane"], c["red"]
@@ -637,17 +638,22 @@ def stage_mix(c, task, hold=None):
                 y = [mixed[j] * r * wn[j] for j in range(4)]
                 store_mx_x(c["xbuf"], task, t, cc, y)
         else:
-            xw = bf4_words([mixed[j] * r * wn[j] for j in range(4)])
+            y = [mixed[j] * r * wn[j] for j in range(4)]
+            xw = bf4_words(y)
             if mine:
                 if const_expr(native):
                     at = native_ix(task, t, cc) // 2
                 else:
                     at = (t * HIDDEN + c0 + cc) // 2
                 if const_expr(tag_x):
-                    # K2 (``layer.OPT_TAG_X``): the rows also as tagged pairs,
-                    # which the router and latent GEMVs poll (no XRDY wait)
+                    # The router always polls the original BF16 pairs.
+                    # MX projections wait for XRDY on the separate payload.
                     c["put_words"](c["xt"], at, [xw[0], xw[1]])
-                bo.buffer_store(xw, rsrc(c["xbuf"]), at, cache_modifier=CM_DEV)
+                if const_expr(mx_gate):
+                    assert not native and tag_x and s == 8 and QC == 32 and xp == 8
+                    store_mx_x(c["xbuf"], task, t, cc, y)
+                else:
+                    bo.buffer_store(xw, rsrc(c["xbuf"]), at, cache_modifier=CM_DEV)
     publish(c["put"], c["xrdy"], task * xp, fx.Int32(1), tid == 0)
     gpu.barrier()
 

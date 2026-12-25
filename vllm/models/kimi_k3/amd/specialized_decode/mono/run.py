@@ -1013,7 +1013,21 @@ def can_mx_input(key: RunBuild) -> bool:
 
 
 def can_mx_gate(key: RunBuild) -> bool:
-    """Only internal non-writing seams have both premix and tagged router X."""
+    """Require a tagged BF16 router and a separate MXFP8 input buffer."""
+    if key.bw:
+        # The four-block write has no snapshot. The eight-block write
+        # keeps its auxiliary output. One TP rank has a shifted K1 tile.
+        return bool(
+            key.mx_input
+            and can_mx_input(key)
+            and key.nblocks in (4, 8)
+            and key.pack_column in (-1, 106 if key.nblocks == 4 else 122)
+            and key.xpad == 15
+            and key.gate_norm
+            and key.pre == 1
+            and key.state_len == 10
+            and not key.kda0
+        )
     return bool(
         key.mx_input
         and not key.bw
@@ -1025,7 +1039,7 @@ def can_mx_gate(key: RunBuild) -> bool:
 
 
 def use_prestate(key: RunBuild) -> bool:
-    """Only the regular MXFP8 join has this K1 schedule and free LDS."""
+    """The MXFP8 input path leaves LDS free during the K1 projection."""
     return bool(
         key.mx_gate
         and can_mx_gate(key)
@@ -1038,7 +1052,7 @@ def use_prestate(key: RunBuild) -> bool:
 
 def mx_schedule(key: RunBuild) -> int:
     """Block count for split premix polls and the accompanying layout."""
-    if not (use_prestate(key) and key.nblocks in (4, 8)):
+    if key.bw or not (use_prestate(key) and key.nblocks in (4, 8)):
         return 0
     if not (use_ug_stream(key) and use_early_union(key) and key.final_sync):
         return 0
@@ -3336,14 +3350,17 @@ def build(key: RunBuild):
     prestate = use_prestate(key)
     if prestate:
         assert (s, L, NA, NH, NVCH, VCH, kda.HD) == (8, 8, 56, 12, 8, 16, 128)
-        assert key.reorder and key.dma_in and not key.bw
+        assert key.reorder and key.dma_in
         # MX input reads X in registers. The saved panel in MainLds
         # lies above K1KdaLds and below the following weight DMA.
         assert lds_bytes(K1KdaLds) <= kda.STATE_SLOTS * 4
         assert min(lds_bytes(K1GemvLds), DMA_BASE) >= kda.STATE_END * 4
     if key.mx_gate:
         if not can_mx_gate(key):
-            raise ValueError("K2 MXFP8 requires tiled premix and tagged router X")
+            raise ValueError("K2 MXFP8 requires a tiled join and tagged router X")
+        if key.bw:
+            assert prestate and not mx_schedule(key)
+            assert not use_ug_stream(key) and not use_moment_poll(key)
         assert (s, L, TP_, WAVES, THREADS, BLOCKS) == (8, 8, 8, 8, 512, 256)
         assert (k2b.ROWS, k2b.LAT, k2b.SI, k2b.L_PARTS, HIDDEN) == (
             16,
@@ -3433,7 +3450,9 @@ def build(key: RunBuild):
         + ("_aux" if key.snapshot else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (
-            f"_j{key.premix_at // 256:x}"
+            "_zw2"
+            if key.bw and key.mx_gate
+            else f"_j{key.premix_at // 256:x}"
             if mx_schedule(key)
             else f"_v{key.premix_at // 256:x}"
             if prestate

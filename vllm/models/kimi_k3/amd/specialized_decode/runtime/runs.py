@@ -1316,7 +1316,7 @@ def configure_exits(runner, by, cpu, aux):
         and runner.dcp == 1,
         cpu,
     )
-    gate = mx and premix and tp_agree(os.getenv("K31_K2_MXFP8") == "1", cpu)
+    gate = mx and tp_agree(os.getenv("K31_K2_MXFP8") == "1", cpu)
     gate_groups: list[int] = []
     mx_groups: list[int] = []
     mx_writes: list[int] = []

@@ -2628,6 +2628,55 @@ def test_k2_mx_early_guards(monkeypatch):
         assert not run.use_prestate(replace(base, mx_gate=1, **args))
 
 
+@pytest.mark.parametrize("nb", range(2, 9))
+def test_k2_mx_write_groups(nb):
+    """Keep K1-only MX for writes outside the two verified launch shapes."""
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    base = replace(
+        _w2_scale_base(),
+        stream_states=True,
+        k1_perm=1,
+        ug_scale=1,
+        w2_scale=1,
+        w2_group=1,
+        route_grid=1,
+        nblocks=nb,
+        snapshot=int(nb == 8),
+        bw=1,
+        mx_input=1,
+    )
+    # DSA 35, 71 and 83 have a shifted column on one rank only.
+    for col in (-1, 96, 106, 122):
+        k = replace(base, pack_column=col)
+        assert run.can_mx_input(k)
+        assert not run.can_premix(k)
+        assert not run.use_prestate(k)
+        admit = (nb == 4 and col in (-1, 106)) or (nb == 8 and col in (-1, 122))
+        assert run.can_mx_gate(k) == admit
+        packed = replace(k, mx_gate=1)
+        assert run.use_prestate(packed) == admit
+        assert not run.mx_schedule(packed)
+        if admit:
+            assert run.k1s_layout(packed) == run.k1s_layout(k)
+            assert run.entry_key(packed) == run.entry_key(k)
+            assert run.exit_build(packed) == run.exit_build(k)
+    for bad in (
+        replace(base, mx_input=0),
+        replace(base, premix_at=848640),
+        replace(base, gate_norm=0),
+        replace(base, xpad=0),
+        replace(base, opt=base.opt & ~run.k2.OPT_TAG_X),
+        replace(base, pre=2),
+        replace(base, state_len=9),
+        replace(base, snapshot=1 - base.snapshot),
+    ):
+        assert not run.can_mx_gate(bad)
+        assert not run.use_prestate(replace(bad, mx_gate=1))
+
+
 def test_k2_mx_storage():
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import (
