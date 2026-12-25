@@ -75,6 +75,7 @@ _NOT_OVERRIDABLE = frozenset(
         "k2tile",
         "ug_scale",
         "w2_scale",
+        "owner_final",
         "final_sync",
         "route_grid",
         "w2_group",
@@ -1309,6 +1310,23 @@ def _mx_up_key(run, head, key, first, device):
     return candidate if run.can_mx_write_up(candidate) else None
 
 
+def _mx_up_options(run, key, first, cpu):
+    """Use the MX UP vote to choose a common FINAL protocol before compiling."""
+    from .peer import tp_min
+
+    level = int(key is not None)
+    if key is not None and first == 87 and run.can_owner_final(key):
+        level = 2
+    agreed = tp_min(level, cpu)
+    if not agreed:
+        return []
+    assert key is not None
+    # A compile or packing failure on any rank keeps the original MX UP option.
+    if agreed == 2:
+        return [replace(key, owner_final=1), key]
+    return [key]
+
+
 def configure_exits(runner, by, cpu, aux):
     """Append one scored DSA projection to each compatible group."""
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
@@ -1514,9 +1532,7 @@ def configure_exits(runner, by, cpu, aux):
                     up_key = _mx_up_key(
                         run, head, options[0], i - 1, runner.scratch.device
                     )
-                    if tp_agree(up_key is not None, cpu):
-                        assert up_key is not None
-                        options.insert(0, up_key)
+                    options[:0] = _mx_up_options(run, up_key, i - 1, cpu)
         for option in options:
             if option not in compiled:
                 try:

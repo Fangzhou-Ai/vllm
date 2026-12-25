@@ -77,6 +77,7 @@ def _candidate(runner, by, aux):
         # The preceding group's packed scales belong to layers 87–90.
         ug_scale=0,
         w2_scale=0,
+        owner_final=0,
         final_sync=0,
         route_grid=0,
         w2_group=0,

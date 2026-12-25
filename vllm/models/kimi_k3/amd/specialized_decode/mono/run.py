@@ -553,6 +553,8 @@ class RunBuild:
     w2_scale: int = field(default=0, kw_only=True)
     # Runtime-only. Let UP senders overlap the next FINAL receive.
     final_sync: int = field(default=0, kw_only=True)
+    # Runtime-only. Reduce FINAL on the rank that owns the UP rows.
+    owner_final: int = field(default=0, kw_only=True)
     # TP-agreed paired router loads and compaction, only for C1 WC1.
     route_grid: int = field(default=0, kw_only=True)
     # Only the runtime can enable a five-slot W2 issue group.
@@ -646,6 +648,8 @@ class RunBuild:
             raise ValueError("KDA w2_scale requires 0 or 1 with packed W13")
         if self.final_sync not in (0, 1) or (self.final_sync and not self.w2_scale):
             raise ValueError("KDA final_sync requires 0 or 1 with packed W2")
+        if type(self.owner_final) is not int or self.owner_final not in (0, 1):
+            raise ValueError("KDA owner_final must be 0 or 1")
         if self.route_grid not in (0, 1) or (self.route_grid and not self.w2_scale):
             raise ValueError("KDA route_grid requires 0 or 1 with packed W2")
         if self.w2_group not in (0, 1) or (
@@ -1171,6 +1175,11 @@ def use_w2_swap(key: RunBuild) -> bool:
     return bool(use_raw_moments(key) and key.opt & k2.OPT_DOWN_STREAM)
 
 
+def can_owner_final(key: RunBuild) -> bool:
+    """Only the regular NB8 MX join with W2 row swap and FINAL overlap."""
+    return bool(key.nblocks == 8 and key.up_front == 2 and use_w2_swap(key))
+
+
 def use_late_w13_tail(key: RunBuild) -> bool:
     """Issue the last two successor reads after the partial-sum barrier."""
     return bool(
@@ -1358,7 +1367,14 @@ def reduce_keep(c, j, dst, out):
         if idx < s * 64:
             t, cp = k2a.sent_item(idx, s)
             col = j * 128 + 2 * cp
-            lo, hi = k2a.sent_sum(c, c["finals_own"], col, t, HIDDEN, rearm=False)
+            if const_expr(c["owner_final"]):
+                # Seven consecutive 128-column slices share one UP owner.
+                src = k2b.final_owner(j, COLS)
+                index = k2a.sent_ix(src, col, t, s, HIDDEN)
+                pair = k2a.poll_sent(c["mb"], c["finals_own"], [index], rearm=False)
+                lo, hi = k2a.bf2_f32(pair[0])
+            else:
+                lo, hi = k2a.sent_sum(c, c["finals_own"], col, t, HIDDEN, rearm=False)
             fx.ptr_store(bf16_round(lo), dst + (t * COLS + 2 * cp))
             fx.ptr_store(bf16_round(hi), dst + (t * COLS + 2 * cp + 1))
             if const_expr(out is not None):
@@ -1380,7 +1396,9 @@ def reduce_keep(c, j, dst, out):
 
 @traced
 def rearm_final(c, j):
-    """The sentinel words ``reduce_keep`` read, re-armed (off its path)."""
+    """Re-arm every source on both paths. The owner publishes its result
+    only after reading the other seven sources for the same pair.
+    """
     s, tid = c["S"], c["tid"]
     for i in range_constexpr((s * 64 + THREADS - 1) // THREADS):
         idx = tid + THREADS * i
@@ -3541,6 +3559,14 @@ def build(key: RunBuild):
         assert gemv.token_tiles(s) == [(0, 8)]
         assert key.omap and k2.m1b.GROWS == k2a.OK
         assert (k2a.OK, k2.OTASKS, omap_of(96)) == (1536, 448, (96, 160, 3))
+    if key.owner_final:
+        if not can_owner_final(key):
+            raise ValueError("KDA owner_final requires the regular eight-block MX join")
+        # Seven UP waves stage one word per lane in the retired W2 panel.
+        # RedLds holds the UP partials in a separate allocation.
+        assert WAVES == TP_ == k2b.TP == 8 and THREADS == WAVES * 64
+        assert xl_words >= (WAVES - 1) * 64
+        assert DMA_BASE >= (WAVES - 1) * 64 * 4
     if key.up_front:
         if not (can_mx_up(key) or can_mx_write_up(key)):
             raise ValueError("MX latent up requires a paired eight-row MX projection")
@@ -3650,6 +3676,7 @@ def build(key: RunBuild):
         + ("_sdp1" if use_sd_pair(key) else "")
         + ("_aux" if key.snapshot else "")
         + ("_bx" if use_batched_mx_x(key) else "")
+        + ("_fo" if key.owner_final else "")
         + ("_dw" if use_w2_swap(key) else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (
@@ -3894,6 +3921,7 @@ def build(key: RunBuild):
             "S": s,
             "tid": tid,
             "mb": mbp,
+            "owner_final": key.owner_final,
             "final_sync": key.final_sync,
             "finals_own": shift(
                 preg(
@@ -4015,6 +4043,7 @@ def build(key: RunBuild):
             c["route_radix"] = route_radix
             c["ug_issue"] = ug_issue
             c["ug_first_row"] = ug_first_row
+            c["owner_final"] = key.owner_final
             c["shared_w13_scales"] = use_shared_w13_scales(key)
             c["late_w13_tail"] = use_late_w13_tail(key)
             c["route_bound"] = bool(key.opt & k2.OPT_ROUTE_BOUND) and s <= 8
@@ -4162,6 +4191,7 @@ def build(key: RunBuild):
             "poll": mb.poll,
             "sent_final": True,
             "final_sync": key.final_sync,
+            "owner_final": key.owner_final,
             "fin_one": True,
             "finals_own": shift(preg(own, off, "finals"), lpar),
             "args": RowArgs(env, r0, _K2_NAMES),

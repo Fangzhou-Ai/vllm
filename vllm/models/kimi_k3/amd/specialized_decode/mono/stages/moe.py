@@ -3217,6 +3217,11 @@ def us_owner(c, job):
     return ((lane & 1) == 0).select(a, b)
 
 
+def final_owner(tile, rows):
+    """Rank owning a 16-column SD tile or a 128-column FINAL slice."""
+    return tile // (UP_N // rows)
+
+
 @traced
 def us_remote_pair(c, j):
     """Six shared partial waves, then waves 0 and 1 write both jobs."""
@@ -3241,8 +3246,13 @@ def us_remote_pair(c, j):
         hi = row_sum(p, 2 * rp + 1, tt, waves=range(6))
         si = sent_ix(c["rank"], (j + wave) * 16 + 2 * rp, tt, 8, HIDDEN)
         word = sent_word(bf16_pair(lo, hi))
-        for peer in range_constexpr(TP):
-            put_sent(c["finals_peer"][peer], si, word)
+        if const_expr(c["owner_final"]):
+            # The pair starts on an even tile and cannot cross a rank boundary.
+            dst = peer_at(c["finals_peer"], final_owner(j, ROWS))
+            put_sent(dst, si, word)
+        else:
+            for peer in range_constexpr(TP):
+                put_sent(c["finals_peer"][peer], si, word)
     gpu.barrier()
 
 
@@ -3258,6 +3268,37 @@ def us_remote(c, bid):
             task = task + 192
 
 
+def remote_sd_index(rank, row0, wi, lane):
+    """Assign UP workers 0..6 to ranks in order, skipping the local slot."""
+    src = (wi >= rank).select(wi + 1, wi)
+    return sent_ix(src, row0 + 2 * (lane % 8), lane // 8, 8, HIDDEN)
+
+
+def remote_sd_slot(wi, lane):
+    return wi * 64 + lane
+
+
+def remote_sd_terms(rank, words):
+    """Expand seven words to rank slots. The fold replaces the local slot."""
+    return (
+        [words[0]]
+        + [(rank < src).select(words[src - 1], words[src]) for src in range(1, TP - 1)]
+        + [words[-1]]
+    )
+
+
+@traced
+def fold_owner_final(c, terms, word):
+    """Insert the rounded local SD + UP at its original rank in the FP32 sum."""
+    pair = (c["rank"] == 0).select(word, terms[0])
+    lo, hi = bf2_f32(pair)
+    for src in range_constexpr(1, TP):
+        pair = (c["rank"] == src).select(word, terms[src])
+        a, b = bf2_f32(pair)
+        lo, hi = lo + a, hi + b
+    return sent_word(bf16_pair(lo, hi))
+
+
 @traced
 def uf_up(c, j):
     # Seven 512-column fragments. Wave 0 receives the FP32 row
@@ -3265,6 +3306,7 @@ def uf_up(c, j):
     lane, wave, red = c["lane"], c["wave"], c["red"]
     row0 = c["rank"] * UP_N + j * ROWS
     w = fx.Int32(0)
+    owner_final = c["owner_final"]
     r = fx.Float32(0.0)
     if wave == 0:
         tl = lane // 8
@@ -3310,6 +3352,13 @@ def uf_up(c, j):
             ]
             for i in range(4)
         ]
+        if const_expr(owner_final):
+            # W2 ended at down_fold's barrier. Swapped-out CTAs 16..31
+            # crossed the W13 epilogue barrier instead. The remote writers
+            # run on CTAs 64..255 and never wait here.
+            index = remote_sd_index(c["rank"], row0, wi, lane)
+            remote = poll_sent(c["mb"], c["finals_own"], [index], rearm=False)
+            fx.ptr_store(remote[0], c["xl"] + remote_sd_slot(wi, lane))
         c["poll"]([(c["lnrdy"], lane % 8, 1)])
         llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
         payload = rsrc(c["uf_panel"])
@@ -3353,6 +3402,16 @@ def uf_up(c, j):
         v1 = bf16_round(bf_hi(w) + row_sum(red, 2 * rp + 1, tt, waves=range(7)) * r)
         si = sent_ix(c["rank"], row0 + 2 * rp, tt, 8, HIDDEN)
         word = sent_word(bf16_pair(v0, v1))
+        if const_expr(owner_final):
+            # The UP barrier publishes both panels. reduce_keep's barrier
+            # protects these reads until the next K1 or the DSA exit.
+            words = [
+                fx.ptr_load(c["xl"] + remote_sd_slot(i, lane)) for i in range(TP - 1)
+            ]
+            sd_terms = fx.Vector.from_elements(
+                remote_sd_terms(c["rank"], words), fx.Int32
+            )
+            word = fold_owner_final(c, sd_terms, word)
         for p in range_constexpr(TP):
             put_sent(c["finals_peer"][p], si, word)
 

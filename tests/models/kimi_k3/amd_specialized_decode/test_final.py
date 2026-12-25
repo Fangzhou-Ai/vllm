@@ -200,12 +200,16 @@ def test_final_join_clears_premix_offset(monkeypatch):
     at = (head.owner.k1s.nbytes + 255) // 256 * 256
     head.owner.k1s = torch.empty(at + run.PREMIX_BYTES, dtype=torch.uint8)
     monkeypatch.setattr(run, "can_premix", lambda key: True)
-    head.exit_key = replace(head.exit_key, premix_at=at, mx_input=1, mx_gate=1)
+    head.exit_key = replace(
+        head.exit_key, premix_at=at, mx_input=1, mx_gate=1, up_front=2, owner_final=1
+    )
     candidate = final._candidate(r, by, AUX)
     assert candidate is not None and candidate.key.premix_at == 0
     assert head.exit_key.premix_at == at
     assert candidate.key.mx_input == 0 and head.exit_key.mx_input == 1
     assert candidate.key.mx_gate == 0 and head.exit_key.mx_gate == 1
+    assert candidate.key.up_front == 0 and head.exit_key.up_front == 2
+    assert candidate.key.owner_final == 0 and head.exit_key.owner_final == 1
 
 
 def test_final_join_requires_rank_agreement(monkeypatch):

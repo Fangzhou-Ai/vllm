@@ -2298,15 +2298,10 @@ def test_premix_reservation_and_schedule():
     assert premix.ROW_BYTES + run.NA * 8 * 2 * 8 <= premix.STRIDE
 
 
-def test_raw_moment_layout():
+def _raw_moment_base():
     from dataclasses import replace
 
-    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
-    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import kda, premix
-    from vllm.models.kimi_k3.amd.specialized_decode.mono.common import sync
-
-    at = 848640
-    base = replace(
+    return replace(
         _w2_scale_base(),
         nblocks=8,
         group_heads=0,
@@ -2318,10 +2313,21 @@ def test_raw_moment_layout():
         w2_group=1,
         route_grid=1,
         final_sync=1,
-        premix_at=at,
+        premix_at=848640,
         mx_input=1,
         mx_gate=1,
     )
+
+
+def test_raw_moment_layout():
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import kda, premix
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.common import sync
+
+    base = _raw_moment_base()
+    at = base.premix_at
     key = replace(base, up_front=2)
     assert run.use_raw_moments(key)
     for change in (
@@ -2373,6 +2379,126 @@ def test_raw_moment_layout():
     for lane in range(64):
         for k in range(7):
             assert slots[kda.ahead_read(k, lane)] == (7 * (lane // 8) + k, lane % 8)
+
+
+def test_owner_final_options(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import peer
+
+    key = replace(_raw_moment_base(), up_front=2)
+    assert not key.owner_final and run.can_owner_final(key)
+    owner = replace(key, owner_final=1)
+    assert run.entry_key(owner) == run.entry_key(key)
+    assert run.exit_build(owner) == run.exit_build(key)
+    assert run.k1s_layout(owner) == run.k1s_layout(key)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "owner_final=1")
+    with pytest.raises(ValueError, match="owner_final"):
+        build_overrides(f.name for f in fields(key))
+    for bad in (-1, True, 2):
+        with pytest.raises(ValueError, match="owner_final"):
+            replace(key, owner_final=bad)
+
+    options = runs_mod._mx_up_options
+    assert options(run, key, 87, None) == [owner, key]
+    assert options(run, key, 83, None) == [key]
+    assert options(run, None, 87, None) == []
+    for change in (
+        dict(nblocks=4, snapshot=0, group_heads=1),
+        dict(bw=1),
+        dict(up_front=1),
+        dict(final_sync=0),
+        dict(mx_gate=0),
+        dict(snapshot=0),
+        dict(pack_column=122),
+        dict(final_join=True),
+    ):
+        other = replace(key, **change)
+        assert not run.can_owner_final(other)
+    # A peer may support ordinary MX UP only, or neither protocol.
+    monkeypatch.setattr(peer, "tp_min", lambda level, cpu: min(level, 1))
+    assert options(run, key, 87, None) == [key]
+    monkeypatch.setattr(peer, "tp_min", lambda level, cpu: 0)
+    assert options(run, key, 87, None) == []
+
+
+def test_owner_final_slots():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import back
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
+
+    # The two remote jobs must share one owner. Every nonlocal job is sent
+    # once, including the four extra pairs assigned to CTAs 224 through 227.
+    for rank in range(8):
+        remote: list[int] = []
+        for bid in range(64, 256):
+            start = bid - 224 if bid >= 224 else bid - 32
+            for task in range(start, 196, 192):
+                j = ((rank + 1) * 56 + task * 2) % 448
+                assert moe.final_owner(j, 16) == moe.final_owner(j + 1, 16) == j // 56
+                remote.extend((j, j + 1))
+        assert sorted(remote) == [j for j in range(448) if j // 56 != rank]
+
+    # Each of the 56 receive CTAs takes eight adjacent wave tiles. Check
+    # that K1 and the last DSA exit read precisely the owner's broadcast.
+    assert moe.UP_TASKS == 56 and moe.UP_N == 896
+    for bid in range(56):
+        for tid in range(512):
+            j, lane = divmod(512 * bid + tid, 64)
+            t, pair = back.sent_item(tid, 8)
+            ix = back.sent_ix(bid // 7, bid * 128 + 2 * pair, t, 8, 7168)
+            assert moe.final_owner(bid, 128) == moe.final_owner(j, 16) == bid // 7
+            assert ix == back.sent_ix(
+                j // 56, j * 16 + 2 * (lane % 8), lane // 8, 8, 7168
+            )
+
+
+def test_owner_final_helpers():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
+
+    class Scalar(int):
+        def __ge__(self, other):
+            return SimpleNamespace(select=lambda a, b: a if int(self) >= other else b)
+
+        def __lt__(self, other):
+            return SimpleNamespace(select=lambda a, b: a if int(self) < other else b)
+
+    # Tag every remote pair by its absolute source address. Each helper
+    # must supply a distinct LDS cell for exactly one lane of wave zero.
+    for rank in range(8):
+        for j in (0, 1, 55):
+            tile = 56 * rank + j
+            panel = {}
+            for wi in range(7):
+                for lane in range(64):
+                    slot = moe.remote_sd_slot(wi, lane)
+                    assert slot not in panel
+                    panel[slot] = moe.remote_sd_index(rank, tile * 16, Scalar(wi), lane)
+            assert sorted(panel) == list(range(448))
+            for lane in range(64):
+                want = [(src * 448 + tile) * 64 + lane for src in range(8)]
+                words = [panel[moe.remote_sd_slot(i, lane)] for i in range(7)]
+                assert words == want[:rank] + want[rank + 1 :]
+                terms = moe.remote_sd_terms(Scalar(rank), words)
+                terms[rank] = want[rank]
+                assert terms == want
+
+
+def test_owner_final_lds_reuse():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
+
+    assert moe.UP_TASKS == 56 and moe.remote_sd_slot(6, 63) == 447
+    assert run.DMA_BASE >= 448 * 4
+    # A W2 worker ends in down_fold's barrier. If the swap moves W2
+    # elsewhere, the CTA must have reached the last W13 barrier first.
+    for count in range(1, 129):
+        total = count * moe.UG_GROUPS
+        for bid in range(moe.UP_TASKS):
+            down = bid ^ 224 if run.swap_w2_row(bid, total) else bid
+            if down >= moe.DOWN_TASKS:
+                assert 16 <= bid < 32
+                assert run.first_ug_task({"ug_interleave": False}, bid) < total
 
 
 def test_compact_inter_layout():
