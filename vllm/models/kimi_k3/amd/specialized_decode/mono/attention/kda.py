@@ -69,6 +69,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     ld_i32,
     mfma_bf16,
     ordered_sum,
+    readlane,
     row_sum,
     rsrc,
     traced,
@@ -1745,6 +1746,92 @@ def stage_gemv(c, rg, ops, t0, n, nxt=None):
 
 
 # ---------------------------------------------------------------- kda
+# The recurrent LDS ends before the slot vector. A slot dword per thread
+# precedes five aligned int4 planes (initial state and four f_b vectors).
+STATE_SLOTS = 4608
+STATE_TILES = STATE_SLOTS + THREADS
+STATE_END = STATE_TILES + 5 * 4 * THREADS
+
+
+def _state_tile(base, stride, slot, offset):
+    base = base + fx.Int64(fx.max(slot, 0)) * fx.Int64(stride) * 4
+    return fx.Vector(bo.buffer_load(rsrc(base), offset, vec_width=4, dtype=T.i32))
+
+
+def _fb_rows(c, h):
+    # Wave w owns rows 16w..16w+15 of head h. Each lane reads 64 bytes.
+    lane = c["lane"]
+    row = h * HD + c["wave"] * 16 + lane % 16
+    pos = row * (HD // 2) + lane // 16 * 16
+    return [
+        fx.Vector(
+            bo.buffer_load(
+                rsrc(c["args"]["w_fb"]), pos + 4 * q, vec_width=4, dtype=T.i32
+            )
+        )
+        for q in range(4)
+    ]
+
+
+def state_slots(c, accepted):
+    # Lanes 0..7 name destination slots. Lane 8 holds the accepted source.
+    lane = c["lane"]
+    index = (lane == 8).select(accepted, lane % 8)
+    return ld_i32(c["args"]["st_idx"], index)
+
+
+def state_panel(c, h, slots, offset):
+    """Gather a single-request state panel and the wave's f_b rows."""
+    a = c["args"]
+    base, stride = a["rstate"], a["rs_seq"]
+    rows = _fb_rows(c, h)
+    state = _state_tile(base, stride, readlane(slots, 8), offset)
+    return fx.Vector.from_elements(
+        [slots] + [state[j] for j in range(4)] + [v[j] for v in rows for j in range(4)],
+        fx.Int32,
+    )
+
+
+@traced
+def save_state_panel(c, panel):
+    if c["bid"] < NH * NVCH:
+        dst, tid = c["xl"], c["tid"]
+        fx.ptr_store(panel[0], dst + STATE_SLOTS + tid)
+        for q in range_constexpr(5):
+            tile = fx.Vector.from_elements(
+                [panel[1 + q * 4 + j] for j in range_constexpr(4)], fx.Int32
+            )
+            fx.ptr_store(tile, dst + STATE_TILES + q * THREADS * 4 + tid * 4)
+
+
+@traced
+def _read_state_panel(c, h, ch):
+    panel = fx.Vector.filled(21, 0, fx.Int32)
+    if c["bid"] < NA:
+        # These CTAs did AttnRes and never executed the input GEMV.
+        accepted = uniform(ld_i32(c["args"]["num_acc"], 0)) - 1
+        slots = state_slots(c, accepted)
+        tid = c["tid"]
+        offset = (h * HD + ch * VCH + tid // 32) * HD + tid % 32 * 4
+        panel = state_panel(c, h, slots, offset)
+    else:
+        src, tid = c["xl"], c["tid"]
+        slots = fx.ptr_load(src + STATE_SLOTS + tid)
+        tiles = [
+            fx.Vector(
+                fx.ptr_load(
+                    src + STATE_TILES + q * THREADS * 4 + tid * 4,
+                    result_type=fx.Vector.make_type(4, fx.Int32),
+                )
+            )
+            for q in range_constexpr(5)
+        ]
+        panel = fx.Vector.from_elements(
+            [slots] + [v[j] for v in tiles for j in range_constexpr(4)], fx.Int32
+        )
+    return panel
+
+
 def kda_stage(c, req, h, ch):
     """The task's inputs that need no hand-off, issued before its first poll:
     metadata, the owned channels' conv window / weights, the initial state rows,
@@ -1753,18 +1840,27 @@ def kda_stage(c, req, h, ch):
     a = c["args"]
     k = {}
     # every value a buffer resource is built on wave-uniform (else a waterfall)
-    k["slot_c"] = uniform(ld_i32(a["st_idx"], req * a["st_stride"]))
-    if c["ring"]:
-        # the committed state and conv window are canonical: one slot, offset 0
-        k["acc_idx"] = 0
-        k["slot0"] = k["slot_c"]
-        k["slots"] = []
+    prestate = c.get("prestate", False)
+    if prestate:
+        assert L == 8 and c["reorder"] and not c["ring"]
+        panel = _read_state_panel(c, h, ch)
+        k["slot0"] = readlane(panel[0], 8)
+        k["slots"] = [readlane(panel[0], j) for j in range(L)]
     else:
-        k["acc_idx"] = uniform(ld_i32(a["num_acc"], req)) - 1
-        k["slot0"] = uniform(ld_i32(a["st_idx"], req * a["st_stride"] + k["acc_idx"]))
-        k["slots"] = [
-            uniform(ld_i32(a["st_idx"], req * a["st_stride"] + j)) for j in range(L)
-        ]
+        k["slot_c"] = uniform(ld_i32(a["st_idx"], req * a["st_stride"]))
+        if c["ring"]:
+            # the committed state and conv window are canonical: one slot, offset 0
+            k["acc_idx"] = 0
+            k["slot0"] = k["slot_c"]
+            k["slots"] = []
+        else:
+            k["acc_idx"] = uniform(ld_i32(a["num_acc"], req)) - 1
+            k["slot0"] = uniform(
+                ld_i32(a["st_idx"], req * a["st_stride"] + k["acc_idx"])
+            )
+            k["slots"] = [
+                uniform(ld_i32(a["st_idx"], req * a["st_stride"] + j)) for j in range(L)
+            ]
     if not c.get("reorder", False):
         # conv: thread < 48 owns channel (part, d)
         ct = fx.min(lane if c.get("kfast", 0) & 2 else tid, 3 * VCH - 1)
@@ -1786,17 +1882,18 @@ def kda_stage(c, req, h, ch):
     vr = ch * VCH + tid // 32
     k0 = (tid % 32) * 4
     k["head_off"] = (h * HD + vr) * HD + k0
-    base0 = a["rstate"] + fx.Int64(fx.max(k["slot0"], 0)) * fx.Int64(a["rs_seq"]) * 4
-    k["st"] = fx.Vector(
-        bo.buffer_load(rsrc(base0), k["head_off"], vec_width=4, dtype=T.f32)
-    )
-    # f_b: wave w's rows 16 w .. of head h, a lane 64 B of its row
-    fr = h * HD + wave * 16 + lane % 16
-    fb = (fr * HD + (lane // 16) * 32) // 2
-    k["fb"] = [
-        fx.Vector(bo.buffer_load(rsrc(a["w_fb"]), fb + 4 * q, vec_width=4, dtype=T.i32))
-        for q in range(4)
-    ]
+    if prestate:
+        tiles = [
+            fx.Vector.from_elements([panel[1 + 4 * q + j] for j in range(4)], fx.Int32)
+            for q in range(5)
+        ]
+        k["st"] = tiles[0].bitcast(fx.Float32)
+        k["fb"] = tiles[1:]
+    else:
+        k["st"] = _state_tile(
+            a["rstate"], a["rs_seq"], k["slot0"], k["head_off"]
+        ).bitcast(fx.Float32)
+        k["fb"] = _fb_rows(c, h)
     k["aa"] = hw_exp2(ld_f32(a["a_log"], h) * fx.Float32(LOG2E))
     k["dtb"] = [
         ld_f32(a["dt_bias"], h * HD + wave * 16 + 4 * (lane // 16) + i)

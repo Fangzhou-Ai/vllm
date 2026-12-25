@@ -50,6 +50,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     butterfly,
     hw_exp2,
     hw_rsq,
+    lane_gather,
     ordered_sum,
     rsrc,
     traced,
@@ -166,8 +167,30 @@ def _square(v):
     return v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]
 
 
+def _mixed_norm(a, b, ss, cross, sq):
+    diag = a * a * sq + b * b * ss
+    mid = fx.Float32(2.0) * a * b * cross
+    total = diag + mid
+    valid = (total > fx.Float32(0.25) * (diag + abs(mid))) & (
+        total < fx.Float32(3.0e38)
+    )
+    # Lanes 0..7 own the eight tokens. All slices reduce in the same
+    # order, so either all 56 slices redo MSQ or none do.
+    return total, (ballot(valid) & fx.Int64(255)) == fx.Int64(255)
+
+
+def _combine_moments(c, red, lane):
+    at = lane % 8
+    a, b, den, ss, cross, sq = [
+        fx.ptr_load(red + j * 8 + at) for j in (0, 1, 2, 4, 5, 6)
+    ]
+    total, ok = _mixed_norm(a, b, ss, cross, sq)
+    r = hw_rsq(total * fx.Float32(1.0 / HIDDEN) + fx.Float32(c["out_eps"]) * den * den)
+    return r, ok
+
+
 @traced
-def finish(c, task, ld):
+def finish(c, task, ld, split_blocks=0):
     tid, lane, wave, a, red = c["tid"], c["lane"], c["wave"], c["args"], c["red"]
     t, cc = tid // 32, (tid % 32) * 4
     col = task * 128 + cc
@@ -208,11 +231,13 @@ def finish(c, task, ld):
         zz = ordered_sum(c, _square(z), (16, 8, 4, 2, 1))
         if cc == 0:
             c["put_words"](c["cross"], at, [az.bitcast(fx.Int32), zz.bitcast(fx.Int32)])
-    # One independent wave consumes every dynamic scalar before the sole barrier.
+    # With split polls, wave 4 gathers cross moments while wave 5
+    # computes the prefix logit. Keep the same seven-term folds.
     if wave == 5:
         spec = [(c["part"], 2 * ahead_read(k, lane), 2) for k in range(GSL)]
         spec = spec + [(c["ahead"], (lane % 8) * 2, 2)]
-        spec = spec + [(c["cross"], 2 * ahead_read(k, lane), 2) for k in range(GSL)]
+        if const_expr(not split_blocks):
+            spec = spec + [(c["cross"], 2 * ahead_read(k, lane), 2) for k in range(GSL)]
         got = c["poll"](spec, batch=8)
         ss = sum_polled(got[:7])
         dt = f32_of(got[0][1])
@@ -225,38 +250,69 @@ def finish(c, task, ld):
         x1 = hw_exp2(peak - m)
         x2 = hw_exp2(logit - m)
         denom = x1 * den + x2
-        cross = ahead_all(sum_polled(got[8:]), lane)
-        sq = f32_of(got[8][1])
-        for k in range_constexpr(1, 7):
-            sq = sq + f32_of(got[8 + k][1])
-        sq = ahead_all(sq, lane)
-        diag = x1 * x1 * sq + x2 * x2 * ss
-        mid = fx.Float32(2.0) * x1 * x2 * cross
-        total = diag + mid
-        valid = (total > fx.Float32(0.25) * (diag + abs(mid))) & (
-            total < fx.Float32(3.0e38)
-        )
-        # Lanes 0..7 own the eight tokens. Every slice polls the same
-        # values in the same order, so either all 56 slices redo MSQ or
-        # none of them do. A zero or nonfinite total also triggers MSQ.
-        all_ok = (ballot(valid) & fx.Int64(255)) == fx.Int64(255)
-        if lane == 0:
-            fx.ptr_store(all_ok.select(fx.Float32(0.0), fx.Float32(1.0)), red + 64)
-        r = hw_rsq(
-            total * fx.Float32(1.0 / HIDDEN) + fx.Float32(c["out_eps"]) * denom * denom
-        )
-        if lane < 8:
-            fx.ptr_store(x1, red + lane)
-            fx.ptr_store(x2, red + 8 + lane)
-            fx.ptr_store(denom, red + 16 + lane)
-            fx.ptr_store(r, red + 24 + lane)
-    gpu.barrier()
-    token = tid // 32 % 8
-    a0 = fx.ptr_load(red + token)
-    b0 = fx.ptr_load(red + 8 + token)
-    d = fx.ptr_load(red + 16 + token)
-    r0 = fx.ptr_load(red + 24 + token)
-    fallback = uniform(fx.ptr_load(red + 64).bitcast(fx.Int32)) != 0
+        if const_expr(split_blocks):
+            if lane < 8:
+                fx.ptr_store(x1, red + lane)
+                fx.ptr_store(x2, red + 8 + lane)
+                fx.ptr_store(denom, red + 16 + lane)
+                fx.ptr_store(ss, red + 32 + lane)
+        else:
+            cross = ahead_all(sum_polled(got[8:]), lane)
+            sq = f32_of(got[8][1])
+            for k in range_constexpr(1, 7):
+                sq = sq + f32_of(got[8 + k][1])
+            sq = ahead_all(sq, lane)
+            total, all_ok = _mixed_norm(x1, x2, ss, cross, sq)
+            if lane == 0:
+                fx.ptr_store(all_ok.select(fx.Float32(0.0), fx.Float32(1.0)), red + 64)
+            r = hw_rsq(
+                total * fx.Float32(1.0 / HIDDEN)
+                + fx.Float32(c["out_eps"]) * denom * denom
+            )
+            if lane < 8:
+                fx.ptr_store(x1, red + lane)
+                fx.ptr_store(x2, red + 8 + lane)
+                fx.ptr_store(denom, red + 16 + lane)
+                fx.ptr_store(r, red + 24 + lane)
+    if const_expr(split_blocks):
+        if wave == 4:
+            xspec = [(c["cross"], 2 * ahead_read(k, lane), 2) for k in range(GSL)]
+            res = c["poll"](xspec, batch=8)
+            az = ahead_all(sum_polled(res), lane)
+            zz = f32_of(res[0][1])
+            for h in range_constexpr(1, 7):
+                zz = zz + f32_of(res[h][1])
+            zz = ahead_all(zz, lane)
+            if lane < 8:
+                fx.ptr_store(az, red + 40 + lane)
+                fx.ptr_store(zz, red + 48 + lane)
+        gpu.barrier()
+        token = tid // 32 % 8
+        if const_expr(split_blocks == 4):
+            if wave == 6:
+                nr, ok = _combine_moments(c, red, lane)
+                if lane == 0:
+                    fx.ptr_store(ok.select(fx.Float32(0.0), fx.Float32(1.0)), red + 64)
+                if lane < 8:
+                    fx.ptr_store(nr, red + 24 + lane)
+            gpu.barrier()
+            r0 = fx.ptr_load(red + 24 + token)
+            fallback = uniform(fx.ptr_load(red + 64).bitcast(fx.Int32)) != 0
+        else:
+            nr, ok = _combine_moments(c, red, lane)
+            fallback = ok == False  # noqa: E712 - device comparison
+            r0 = f32_of(lane_gather(nr.bitcast(fx.Int32), token))
+        a0 = fx.ptr_load(red + token)
+        b0 = fx.ptr_load(red + 8 + token)
+        d = fx.ptr_load(red + 16 + token)
+    else:
+        gpu.barrier()
+        token = tid // 32 % 8
+        a0 = fx.ptr_load(red + token)
+        b0 = fx.ptr_load(red + 8 + token)
+        d = fx.ptr_load(red + 16 + token)
+        r0 = fx.ptr_load(red + 24 + token)
+        fallback = uniform(fx.ptr_load(red + 64).bitcast(fx.Int32)) != 0
     y = [z[j] * a0 + vv[j] * b0 for j in range(4)]
     if fallback:
         y = [y[j] / d for j in range(4)]

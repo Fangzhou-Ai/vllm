@@ -223,7 +223,9 @@ def stage_o(c, rg, ops, t0, n):
         for q in range_constexpr(4):
             xb = fx.Vector(
                 fx.ptr_load(
-                    c["xl"] + (t * row + k + 32 * q) // 2,
+                    c["xl"] + (((k // 16) + 2 * q) * 64 + t * 8 + (k % 16) // 2)
+                    if const_expr(c.get("ct_panel", False))
+                    else c["xl"] + (t * row + k + 32 * q) // 2,
                     result_type=fx.Vector.make_type(4, fx.Int32),
                 )
             )

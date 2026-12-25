@@ -1633,6 +1633,15 @@ def ug_slot(task):
     return (task * 2731) >> 15
 
 
+def ug_wave_id(c):
+    # Interleave low and high K halves, retaining the original logical
+    # assignment of rows, scales and the epilogue's shared-memory planes.
+    wave = c["wave"]
+    if c.get("ug_interleave", False):
+        return ((wave & 1) << 2) | (wave >> 1)
+    return wave
+
+
 def ug_offsets(e, group, wave, lane):
     """Dword bases of a wave's 14 W13 tiles and seven packed scale words."""
     pair = group + (wave & 2) * 6
@@ -1723,7 +1732,7 @@ def ug_issue_loads(c, task, cached, direct, defer=False):
         e = ug_plan_expert(word) if c.get("ug_first_row", False) else word
     else:
         e = direct
-    at, sw = ug_offsets(e, task - slot * UG_GROUPS, c["wave"], c["lane"])
+    at, sw = ug_offsets(e, task - slot * UG_GROUPS, ug_wave_id(c), c["lane"])
     r = rsrc(c["args"]["w13"])
     rs = rsrc(c["args"]["w13s"])
     # Keep scale loads ahead of the payload. On gfx950 the next
@@ -1733,7 +1742,7 @@ def ug_issue_loads(c, task, cached, direct, defer=False):
     if mode:
         # wave row and K-half index, 64 consecutive lanes
         group = task - slot * UG_GROUPS
-        wave = c["wave"]
+        wave = ug_wave_id(c)
         rg = ((group + (wave & 2) * 6) << 1) + (wave & 1)
         code = ((e * 48 + rg) * 2 + (wave >> 2)) * 64 + c["lane"]
         scale = [fx.Int32(bo.buffer_load(rs, code, vec_width=1, dtype=T.i32))]
@@ -1791,9 +1800,9 @@ def ug_latent(c, ugp):
     """Load the first ugp-2 fixed (token, K) operands for reuse by this lane."""
     if ugp <= 2 or c["S"] > 8:
         return ()
-    lane, wave = c["lane"], c["wave"]
+    lane = c["lane"]
     t = fx.min(lane % 16, c["S"] - 1)
-    h0 = (wave // 4) * (W13_STEPS // 2)
+    h0 = (ug_wave_id(c) // 4) * (W13_STEPS // 2)
     kb = lane // 16
     qa = c["latq"] + (t * lq_row(c) + h0 * 16 + kb * 4)
     sq = c["latsc"] + (t * ls_row(c) + h0 * 4 + kb)
@@ -1886,6 +1895,7 @@ def stage_ug(c, task, ops, latent=(), cached=None, next_task=None):
         # W13 changes task order only. Keep the original token columns,
         # pick addresses and sorted W2 slots.
         slot = ug_plan_slot(ug_word(c, slot, task, cached))
+    wave = ug_wave_id(c)
     rgl = wave % 4
     half = wave // 4
     rg = (rgl // 2) * (RI // ROWS) + 2 * g + rgl % 2

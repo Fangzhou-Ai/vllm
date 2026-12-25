@@ -569,6 +569,7 @@ def store_core(c, h, t0, acc):
     t = t0 + tl
     v0 = wave * 16 + 4 * kb
     col = h * VD + v0
+    ct_panel = c.get("ct_panel", False)
     tg = fx.min(t, s - 1)
     gw = fx.Vector(
         bo.buffer_load(rsrc(a["gate"]), (tg * GROWS + col) // 2, vec_width=2,
@@ -581,7 +582,9 @@ def store_core(c, h, t0, acc):
         if const_expr("ct" in c):
             c["put_words"](
                 c["ct"],
-                (t * GROWS + col) // 2,
+                ((col // 16) * 64 + t * 8 + (col % 16) // 2)
+                if const_expr(ct_panel)
+                else (t * GROWS + col) // 2,
                 [words[0].bitcast(fx.Int32), words[1].bitcast(fx.Int32)],
             )
         else:

@@ -2601,7 +2601,12 @@ def test_k2_mx_early_guards(monkeypatch):
             final_sync=int(nb in (4, 7, 8)),
         )
         assert run.can_mx_gate(k)
+        assert not run.use_prestate(k)
         packed = replace(k, mx_gate=1)
+        assert run.use_prestate(packed)
+        assert not run.mx_schedule(k)
+        assert run.mx_schedule(packed) == (nb if nb in (4, 8) else 0)
+        assert not run.mx_schedule(replace(packed, ohold=1))
         assert run.k1s_layout(k) == run.k1s_layout(packed)
         assert run.k2_key(k) == run.k2_key(packed)
         assert run.exit_build(k) == run.exit_build(packed)
@@ -2617,6 +2622,10 @@ def test_k2_mx_early_guards(monkeypatch):
         replace(base, join=1),
     ):
         assert not run.can_mx_gate(bad)
+        assert not run.use_prestate(replace(bad, mx_gate=1))
+        assert not run.mx_schedule(replace(bad, mx_gate=1))
+    for args in (dict(dense_first=True), dict(kda0=1), dict(pre=2), dict(state_len=9)):
+        assert not run.use_prestate(replace(base, mx_gate=1, **args))
 
 
 def test_k2_mx_storage():

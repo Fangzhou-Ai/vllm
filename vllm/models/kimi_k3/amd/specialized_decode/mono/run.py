@@ -1024,6 +1024,29 @@ def can_mx_gate(key: RunBuild) -> bool:
     )
 
 
+def use_prestate(key: RunBuild) -> bool:
+    """Only the regular MXFP8 join has this K1 schedule and free LDS."""
+    return bool(
+        key.mx_gate
+        and can_mx_gate(key)
+        and key.tab
+        and not (key.kda0 or key.dense_first)
+        and key.pre == 1
+        and key.state_len == 10
+    )
+
+
+def mx_schedule(key: RunBuild) -> int:
+    """Block count for split premix polls and the accompanying layout."""
+    if not (use_prestate(key) and key.nblocks in (4, 8)):
+        return 0
+    if not (use_ug_stream(key) and use_early_union(key) and key.final_sync):
+        return 0
+    if key.ohold or key.cflag or key.tail or key.ent:
+        return 0
+    return key.nblocks
+
+
 def use_paired_pv(key: RunBuild) -> bool:
     """Use 16-byte stores for the BF16 DSA value partials on C1 joins."""
     return bool(
@@ -1211,6 +1234,7 @@ def kda_norm_run(c, c2, req, h, ch, task, k):
     same gated RMSNorm, bf16, as tagged pairs (K2's tag) -> CT, then the task's
     flag CF, put without a drain (the rows carry their own tags)."""
     L, tid = c["L"], c["tid"]
+    ct_panel = c2.get("ct_panel", False)
     a = c["args"]
     if tid < L * VCH:
         j = tid // VCH
@@ -1259,7 +1283,11 @@ def kda_norm_run(c, c2, req, h, ch, task, k):
         # lane e ^ 1 holds the pair's other half (VCH even: the same branch)
         w = bf16_pair(y, xshfl(y, 1))
         if e % 2 == 0:
-            c2["put_words"](c2["ct"], at // 2, [w.bitcast(fx.Int32)])
+            if const_expr(ct_panel):
+                cp = task * 64 + j * 8 + e // 2
+                c2["put_words"](c2["ct"], cp, [w.bitcast(fx.Int32)])
+            else:
+                c2["put_words"](c2["ct"], at // 2, [w.bitcast(fx.Int32)])
         if const_expr(c["dbg"]):
             bo.buffer_store(y.to(fx.BFloat16), rsrc(a["core"]), at)
         if tid == 0:
@@ -1391,9 +1419,20 @@ def oproj_tasks(c, g, step, rounds, on, rtl):
         ops = loads()
     stamp(on, rtl, tid, 1)
     for t0, n in gemv.token_tiles(c["S"]):
-        kda.poll_rows_to_lds(
-            c, c["ct"], k2a.OK, n, c["xl"], k2a.OK + k2a.LDS_PAD, k2a.OK, 0, t0
-        )
+        if const_expr(c.get("ct_panel", False)):
+            # In panel order each wave reads twelve 16-column tiles.
+            # Each poll reads two packed BF16 words, with both tags.
+            offsets = [c["wave"] * 12 * 64 + c["lane"] * 2 + i * 128 for i in range(6)]
+            data = c["poll"]([(c["ct"], a, 2) for a in offsets], batch=6)
+            for i in range_constexpr(6):
+                fx.ptr_store(
+                    fx.Vector.from_elements(data[i], fx.Int32), c["xl"] + offsets[i]
+                )
+            gpu.barrier()
+        else:
+            kda.poll_rows_to_lds(
+                c, c["ct"], k2a.OK, n, c["xl"], k2a.OK + k2a.LDS_PAD, k2a.OK, 0, t0
+            )
         stamp(on, rtl, tid, 2)
         for j in range_constexpr(rounds):
             t = g + step * j
@@ -2003,6 +2042,21 @@ def native_tiles(c, gi):
 
 
 @traced
+def prime_state(c, accepted):
+    """CTAs 56..95 are both input GEMV and recurrent panel owners."""
+    panel = fx.Vector.filled(21, 0, fx.Int32)
+    bid = c["bid"]
+    if bid < NH * NVCH:
+        task = grouped_task(bid) if c["group_heads"] else bid
+        h, tid = task // NVCH, c["tid"]
+        row = task % NVCH * VCH + tid // 32
+        slots = kda.state_slots(c, accepted)
+        offset = (h * kda.HD + row) * kda.HD + tid % 32 * 4
+        panel = kda.state_panel(c, h, slots, offset)
+    return panel
+
+
+@traced
 def native_input(c, gi):
     """Read X once into registers, with one reduction barrier."""
     tid, lane, wave, red = c["tid"], c["lane"], c["wave"], c["red"]
@@ -2012,6 +2066,9 @@ def native_input(c, gi):
     # Stream three more as the preceding MFMAs retire. Two arrived by DMA.
     if const_expr(c["reorder"]):
         meta = conv_meta(c)
+    prestate = c.get("prestate", False)
+    if const_expr(prestate):
+        pending = prime_state(c, meta[1])
     mx_in = c.get("mx_in", False)
     if const_expr(mx_in):
         ops0 = mx_input_weight(c, 2 * gi)
@@ -2049,6 +2106,10 @@ def native_input(c, gi):
     # weight chunks have the same owner. Complete DMA before the LDS reads.
     llvm.inline_asm(None, [], "s_waitcnt vmcnt(0)", "~{memory}", has_side_effects=True)
     stream = c.get("k1_stream", False)
+    if const_expr(prestate):
+        # Stage after the wait. The existing GEMV barriers precede the
+        # same thread's read of its words during kda_stage.
+        kda.save_state_panel(c, pending)
     x = mx_x(c) if mx_in else (stream_front(c) if stream else native_x_reads(c))
     stamp(on, tls, tid, 4)
     if const_expr(mx_in):
@@ -2194,7 +2255,7 @@ def k1_body(c, c2, cp, key, li):
             if const_expr(key.premix_at != 0):
                 ld = premix.loads(c, bid)
                 reduce_keep(cp, bid, hand, None)
-                premix.finish(c, bid, ld)
+                premix.finish(c, bid, ld, mx_schedule(key))
             else:
                 ld = kda.ahead_loads(c, bid)
                 reduce_keep(cp, bid, hand, None)
@@ -2282,6 +2343,13 @@ def rekey(c, key):
     return c["tid"], c["bid"]
 
 
+def first_ug_task(c, bid):
+    # Permute within groups of four. No change to the expert, iteration
+    # count or slot since both 12 groups per expert and 256 divide by four.
+    task = BLOCKS - 1 - bid
+    return task ^ ((task >> 5) & 3) if c.get("ug_interleave", False) else task
+
+
 @traced
 def k2_body(c, key):
     """K2 of the layer (``layer.build``'s kernel body for a KDA layer, its
@@ -2327,7 +2395,7 @@ def k2_body(c, key):
             if const_expr(key.premix_at != 0):
                 ld = premix.loads(c, bid)
                 k2a.stage_reduce(c, bid)
-                premix.finish(c, bid, ld)
+                premix.finish(c, bid, ld, mx_schedule(key))
             else:
                 ld = kda.ahead_loads(c, bid)
                 k2a.stage_reduce(c, bid)
@@ -2384,7 +2452,7 @@ def k2_body(c, key):
         if c["more_layers"]:
             dma_prime(c, key, c["next_w_in"](), c["xl"] + DMA_BASE // 4)
     if const_expr(use_early_union(key)):
-        pending, first = k2b.early_union_issue(c, BLOCKS - 1 - bid)
+        pending, first = k2b.early_union_issue(c, first_ug_task(c, bid))
     elif const_expr(use_ug_first_row(key)):
         first = k2b.ug_first_issue(c, BLOCKS - 1 - bid)
     if const_expr(use_early_union(key)):
@@ -2402,7 +2470,7 @@ def k2_body(c, key):
     stamp(on, tls, tid, 11)
     total = nt * k2b.UG_GROUPS
     last = total - 1
-    task = BLOCKS - 1 - bid
+    task = first_ug_task(c, bid)
     # A wave needs at most six IDs. Read them in parallel and select
     # the next one by lane, outside the transaction for the weight tiles.
     if const_expr(use_ug_issue(key) and key.ug_issue == 2):
@@ -2929,6 +2997,7 @@ def dsa_entry(env, key):
             "wave": tid // 64,
             "lane": tid % 64,
             "ct": ct,
+            "ct_panel": mx_schedule(key) == 8,
             "put_words": mb.put_words,
             "poll": mb.poll,
             "ardy": ardy,
@@ -3258,6 +3327,20 @@ def build(key: RunBuild):
         assert (k2b.UP_TASKS, k2b.UP_N, k2b.ROWS, NA, COLS) == (56, 896, 16, 56, 128)
         assert gemv.token_tiles(s, gemv.tile_rows(k2b.LAT)) == [(0, 8)]
         fold_suffix = "_bs1"
+    if mx_schedule(key):
+        assert key.ug_issue == 2 and use_ug_first_row(key) and use_ug_epi(key)
+        assert (k2b.W13_STEPS, k2b.UG_GROUPS, k2b.max_u(s)) == (28, 12, 128)
+        assert gemv.token_tiles(s) == [(0, 8)]
+        assert key.omap and k2.m1b.GROWS == k2a.OK
+        assert (k2a.OK, k2.OTASKS, omap_of(96)) == (1536, 448, (96, 160, 3))
+    prestate = use_prestate(key)
+    if prestate:
+        assert (s, L, NA, NH, NVCH, VCH, kda.HD) == (8, 8, 56, 12, 8, 16, 128)
+        assert key.reorder and key.dma_in and not key.bw
+        # MX input reads X in registers. The saved panel in MainLds
+        # lies above K1KdaLds and below the following weight DMA.
+        assert lds_bytes(K1KdaLds) <= kda.STATE_SLOTS * 4
+        assert min(lds_bytes(K1GemvLds), DMA_BASE) >= kda.STATE_END * 4
     if key.mx_gate:
         if not can_mx_gate(key):
             raise ValueError("K2 MXFP8 requires tiled premix and tagged router X")
@@ -3350,7 +3433,11 @@ def build(key: RunBuild):
         + ("_aux" if key.snapshot else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (
-            f"_m{key.premix_at // 256:x}"
+            f"_j{key.premix_at // 256:x}"
+            if mx_schedule(key)
+            else f"_v{key.premix_at // 256:x}"
+            if prestate
+            else f"_m{key.premix_at // 256:x}"
             if key.mx_gate
             else "_wx9"
             if key.mx_input and key.bw
@@ -3514,6 +3601,7 @@ def build(key: RunBuild):
             "group_heads": key.group_heads,
             "packed_input": key.packed_input,
             "mx_in": key.mx_input,
+            "prestate": prestate,
             "gate_norm": key.gate_norm,
             "pack_column": key.pack_column,
             "predecode": predecode,
@@ -3552,7 +3640,11 @@ def build(key: RunBuild):
                 dma_prime(c1, key, c1["args"]["w_in"], c1["dma"])
         par = env["par"]
         # the core hand-off (K1's KDA tasks -> K2's o_proj): the run's scratch
-        ch = {"put": mb2.put, "put_words": mb2.put_words}
+        ch = {
+            "put": mb2.put,
+            "put_words": mb2.put_words,
+            "ct_panel": mx_schedule(key) == 8,
+        }
         for region in ("ct", "cf"):
             ch[region] = sreg(k1s, lay1[region][0], region)
         # the layer before: its FINAL sentinel region and its mailbox
@@ -3652,6 +3744,8 @@ def build(key: RunBuild):
             c["ug_scale"] = key.ug_scale
             c["w2_scale"] = key.w2_scale
             c["w2_group"] = key.w2_group
+            c["ug_interleave"] = mx_schedule(key) == 4
+            c["ct_panel"] = mx_schedule(key) == 8
             c["moment_poll"] = use_moment_poll(key)
             c["latent_poll"] = use_latent_poll(key)
             c["final_sync"] = key.final_sync
