@@ -706,6 +706,28 @@ issues a load past the live union. Expert products and the top-k fold
 keep their original order. The kernel uses suffix `_ww3`.
 When both settings are active the suffix is `_ew1`.
 
+### Optional W13 scales on MI355X
+
+Leave `K31_W13_SCALE=0` for the original descriptors. For TP8 C1, each
+scored join with tiled K2, early AttnRes, streamed K1, the first-row
+W13 union, tagged reduction, `ug_epi=1` and `w2_five=1` can use one
+additional allocation.
+Set the same mode on every rank before loading.
+
+| Mode | Exact representation for each set of 14 E8M0 exponents | Per group |
+| --- | --- | ---: |
+| 1 | Minimum in 109–124 and span at most 3, split header | 84 MiB |
+| 2 | Same range, contiguous header and relocated step 11 | 84 MiB |
+
+Setup checks the loaded bytes for the DSA producer and three KDA
+layers. Only after all ranks pass layout and compilation checks does
+the captured exit use the matching `_ec1` or `_ec2` decoder.
+Otherwise the group retains the original path. A full set of 22 groups
+costs an additional 1.805 GiB per rank for either mode. Prefill, eager
+launches and the first and final groups
+keep their original tensors. Weights must stay immutable for the
+model lifetime. Rebuild the model and graphs after changing weights.
+
 ### Packed W2 contributions on MI355X
 
 For the TP8 C1 inline join with packed W2 streaming, AttnRes lookahead,

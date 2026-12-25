@@ -1399,8 +1399,9 @@ def ug_first_expert(raw):
 @traced
 def ug_first_issue(c, task, polled=None):
     """The 16 distinct picks of token zero cover 192 full W13 tasks."""
+    mode = c.get("ug_scale", 0)
     early = [fx.Vector.filled(4, 0, fx.Int32) for _ in range(W13_STEPS // 2)] + [
-        fx.Int32(0) for _ in range(W13_STEPS // 4)
+        fx.Int32(0) for _ in range((7, 1, 1)[mode])
     ]
     if task < TOPK * UG_GROUPS:
         if const_expr(polled is None):
@@ -1461,10 +1462,19 @@ def ug_issue_loads(c, task, cached, direct):
     # Keep scale loads ahead of the payload. On gfx950 the next
     # iteration's scale reads can otherwise land after the 13th MFMA.
     # These are compiler scheduling boundaries, without a device wait.
-    scale = [
-        fx.Int32(bo.buffer_load(rs, sw + i * 64, vec_width=1, dtype=T.i32))
-        for i in range(7)
-    ]
+    mode = c.get("ug_scale", 0)
+    if mode:
+        # wave row and K-half index, 64 consecutive lanes
+        group = task - slot * UG_GROUPS
+        wave = c["wave"]
+        rg = ((group + (wave & 2) * 6) << 1) + (wave & 1)
+        code = ((e * 48 + rg) * 2 + (wave >> 2)) * 64 + c["lane"]
+        scale = [fx.Int32(bo.buffer_load(rs, code, vec_width=1, dtype=T.i32))]
+    else:
+        scale = [
+            fx.Int32(bo.buffer_load(rs, sw + i * 64, vec_width=1, dtype=T.i32))
+            for i in range(7)
+        ]
     rocdl.sched_barrier(0)
     data = [fp4_tile_load(r, at, 0, W13_K, i, 0) for i in range(14)]
     rocdl.sched_barrier(0)
@@ -1559,6 +1569,13 @@ def _ug_wave(c, gv, uv, tt, k, g, col, live):
             c["put"](c["isc"], _isc_index(c, wave_pick, g), code)
 
 
+def _ug_scale_byte(sw, pack, i, st, rg):
+    if pack:
+        slot = 14 if pack == 2 and i == 11 else i
+        return sw[slot // 4], slot % 4
+    return (sw[i // 2] >> ((st % 2) * 16 + (rg % 2) * 8)) & 0xFF, 0
+
+
 @traced
 def stage_ug(c, task, ops, latent=(), cached=None):
     """Pick tile task / 12, 32-column group task % 12: gate rows 32 g .. and up
@@ -1588,6 +1605,17 @@ def stage_ug(c, task, ops, latent=(), cached=None):
     steps = [half * (W13_STEPS // 2) + i for i in range(W13_STEPS // 2)]
     av = ops[: len(steps)]
     sw = ops[len(steps) :]
+    # Decode as four independent bytes. Base <= 124 and delta <= 3.
+    # Layout 2 moves step 11 to byte 2 of sw[3] for a contiguous header.
+    pack = c.get("ug_scale", 0)
+    if const_expr(pack):
+        packed_word = sw[0]
+        if const_expr(pack == 1):
+            packed_low = ((packed_word >> 22) & 3) | ((packed_word >> 28) & 12)
+        else:
+            packed_low = (packed_word >> 28) & 15
+        packed_add = (packed_low + 109) * 0x01010101
+        sw = [packed_add + ((packed_word >> (2 * i)) & 0x03030303) for i in range(4)]
     if const_expr(few):
         t = fx.min(lane % 16, s - 1)
     else:
@@ -1613,8 +1641,8 @@ def stage_ug(c, task, ops, latent=(), cached=None):
         st = steps[i]
         if const_expr(i < len(latent)):
             bw, sb = latent[i]
-            sa = (sw[i // 2] >> ((st % 2) * 16 + (rg % 2) * 8)) & 0xFF
-            acc = mfma_scaled(av[i], bw, acc, sa, sb, FP4, FP4, 0, 0)
+            sa, selector = _ug_scale_byte(sw, pack, i, st, rg)
+            acc = mfma_scaled(av[i], bw, acc, sa, sb, FP4, FP4, selector, 0)
             continue
         if const_expr(ugp):
             bw = fx.Vector(
@@ -1624,8 +1652,8 @@ def stage_ug(c, task, ops, latent=(), cached=None):
                 sb = fx.ptr_load(sq + 4 * i)
             else:
                 sb = (fx.ptr_load(sq + i) >> (kb * 8)) & 0xFF
-            sa = (sw[i // 2] >> ((st % 2) * 16 + (rg % 2) * 8)) & 0xFF
-            acc = mfma_scaled(av[i], bw, acc, sa, sb, FP4, FP4, 0, 0)
+            sa, selector = _ug_scale_byte(sw, pack, i, st, rg)
+            acc = mfma_scaled(av[i], bw, acc, sa, sb, FP4, FP4, selector, 0)
             continue
         bw = fx.Vector(
             fx.ptr_load(
@@ -1638,8 +1666,8 @@ def stage_ug(c, task, ops, latent=(), cached=None):
         else:
             sb = (fx.ptr_load(c["latsc"] + (t * (LAT // 128) + st)) >> (kb * 8)) & 0xFF
         # the code's byte (st % 2) 2 + rg % 2 of the word; rg % 2 is the wave's
-        sa = (sw[i // 2] >> ((st % 2) * 16 + (rg % 2) * 8)) & 0xFF
-        acc = mfma_scaled(av[i], bw, acc, sa, sb, FP4, FP4, 0, 0)
+        sa, selector = _ug_scale_byte(sw, pack, i, st, rg)
+        acc = mfma_scaled(av[i], bw, acc, sa, sb, FP4, FP4, selector, 0)
     if const_expr(c.get("ug_epi", False)):
         # Use the same 2048 words. Four planes hold gate and up for the
         # two K halves. XOR the 4-column group by token in both directions.

@@ -1297,6 +1297,113 @@ def test_route_prefix_search(monkeypatch):
             assert moe._route_binary(high, base, 7, 0) == target
 
 
+def test_c1_w13_scale_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import peer, w13_scale
+
+    base = replace(
+        _ar_coalesce_base(),
+        ug_issue=2,
+        ug_first_row=1,
+        w2_fold=1,
+        ar_coalesce=1,
+        k1_stream=1,
+        tag_tree=1,
+        early_union=1,
+        ug_epi=1,
+        route_radix=1,
+        w2_five=1,
+    )
+    assert base.ug_scale == 0
+    with pytest.raises(ValueError, match="ug_scale"):
+        replace(base, ug_scale=3)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "ug_scale=1")
+    with pytest.raises(ValueError, match="ug_scale"):
+        build_overrides(f.name for f in fields(base))
+    cpu = SimpleNamespace(size=lambda: 8)
+    monkeypatch.setattr(peer, "tp_min", lambda level, cpu: level)
+    for mode in (1, 2):
+        monkeypatch.setenv("K31_W13_SCALE", str(mode))
+        assert w13_scale.agreed_mode(cpu, runs_mod.logger) == mode
+        for key in (base, replace(base, nblocks=8, bw=1, snapshot=1, pack_column=122)):
+            assert run.can_pack_w13(key)
+            packed = replace(key, ug_scale=mode)
+            assert run.entry_key(key) == run.entry_key(packed)
+            assert run.exit_build(key) == run.exit_build(packed)
+            assert run.k1s_layout(key) == run.k1s_layout(packed)
+    assert not w13_scale.agreed_mode(None, runs_mod.logger)
+    assert not w13_scale.agreed_mode(SimpleNamespace(size=lambda: 4), runs_mod.logger)
+    monkeypatch.setattr(peer, "tp_min", lambda level, cpu: min(level, 1))
+    assert not w13_scale.agreed_mode(cpu, runs_mod.logger)
+    monkeypatch.setenv("K31_W13_SCALE", "bad")
+    assert not w13_scale.agreed_mode(cpu, runs_mod.logger)
+    for changes in (
+        {"w2_five": 0},
+        {"ug_epi": 0},
+        {"early_union": 0},
+        {"ug_issue": 1},
+        {"timeline": True},
+        {"ar_ahead": 0},
+        {"k2tile": 0},
+        {"final_join": True},
+        {"dense_first": True},
+    ):
+        assert not run.can_pack_w13(replace(base, **changes)), changes
+
+
+@pytest.mark.parametrize("mode", [1, 2])
+def test_c1_w13_scale_bytes(mode):
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.w13_scale import pack_part
+
+    # All header values including words with the sign bit set.
+    shape = (2, 48, 2, 64, 14)
+    bands = (torch.arange(64, dtype=torch.uint8) % 16 + 109).view(1, 1, 1, 64, 1)
+    y = bands + torch.randint(4, shape, dtype=torch.uint8)
+    y[..., 0] = bands[..., 0]
+    raw = y.view(2, 24, 2, 2, 64, 7, 2).permute(0, 1, 3, 5, 4, 6, 2).contiguous()
+    before = raw.clone()
+    data, valid = pack_part(raw, mode)
+    assert valid and torch.equal(raw, before)
+    w = data.view(torch.int32).squeeze(-1)
+    off = (((w >> 22) & 3) | ((w >> 28) & 12)) if mode == 1 else (w >> 28) & 15
+    sw = [(off + 109) * 0x01010101 + ((w >> (2 * i)) & 0x03030303) for i in range(4)]
+    for i in range(14):
+        value, byte = moe._ug_scale_byte(sw, mode, i, None, None)
+        assert torch.equal(((value >> (8 * byte)) & 255).byte(), y[..., i])
+    for bad in (0, 108, 125, 255):
+        assert not pack_part(raw.fill_(bad), mode)[1]
+    raw.fill_(109).view(-1)[0] = 113
+    assert not pack_part(raw, mode)[1]
+
+
+def test_c1_w13_scale_redirect():
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.w13_scale import (
+        W13Scales,
+        _identity,
+    )
+
+    sources = tuple(torch.zeros(64, dtype=torch.uint8) for _ in range(4))
+    dst = torch.zeros((4, 16), dtype=torch.uint8)
+    ids = tuple(_identity(t) for t in (*sources, dst))
+    group = W13Scales(3, 2, sources, dst, ids)
+    at = ("slot", "skip_k1", "w13s", "w2s").index
+    raw = [[3 + i, int(i == 0), t.data_ptr(), 51] for i, t in enumerate(sources)]
+    rows = [r.copy() for r in raw]
+    group.redirect(rows, 2, at)
+    for i, row in enumerate(rows):
+        assert raw[i][2] == sources[i].data_ptr()
+        assert row == [3 + i, int(i == 0), dst[i].data_ptr(), 51]
+    for bad, mode in ((raw[:-1], 2), (raw[::-1], 2), (raw, 1), (rows, 2)):
+        with pytest.raises(RuntimeError, match="layout changed"):
+            group.redirect(bad, mode, at)
+    sources[2].zero_()
+    with pytest.raises(RuntimeError, match="layout changed"):
+        group.redirect(raw, 2, at)
+
+
 def test_c1_early_union_guards(monkeypatch):
     from dataclasses import fields, replace
 

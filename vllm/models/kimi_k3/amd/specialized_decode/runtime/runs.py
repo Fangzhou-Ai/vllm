@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.decode import Step
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import WholeLayer
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import K2Tiles
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.w13_scale import W13Scales
 
 logger = init_logger(__name__)
 
@@ -69,6 +70,7 @@ _NOT_OVERRIDABLE = frozenset(
         "snapshot",
         "exit_pre",
         "k2tile",
+        "ug_scale",
         "ar_ahead",
         "final_join",
         "dense_first",
@@ -491,6 +493,11 @@ class PendingExit(NamedTuple):
                 if self.head.k2_tiles is None:
                     raise RuntimeError("Missing K2 tiles for the joined exit")
                 rows = self.head.k2_tiles.rows(rows)
+                if key.ug_scale:
+                    scales = self.head.w13_scales
+                    if scales is None:
+                        raise RuntimeError("Missing W13 scales for the joined exit")
+                    scales.redirect(rows, key.ug_scale, run.ROW_FIELDS.index)
                 if key.ar_ahead:
                     # The helper may read the last row at kernel entry.
                     # Recheck the write schedule before capturing any descriptor.
@@ -513,6 +520,7 @@ class KdaRun:
         self.packed_inputs: list[PackedInput] | None = None
         self.join_key = None
         self.k2_tiles: K2Tiles | None = None
+        self.w13_scales: W13Scales | None = None
         self.exit_key = None
         self.dense_exit = None
         self.exit_layer = None
@@ -1151,6 +1159,8 @@ def configure_exits(runner, by, cpu, aux):
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_agree, tp_min
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import K2Tiles
 
+    from .w13_scale import W13Scales, agreed_mode
+
     if not tp_agree(os.getenv("K31_JOIN_EXIT") == "1" and runner.pull is not None, cpu):
         return
     scratch = torch.zeros(
@@ -1169,6 +1179,9 @@ def configure_exits(runner, by, cpu, aux):
     tile = tp_agree(os.getenv("K31_K2_TILE") == "2", cpu)
     ahead = tile and tp_agree(os.getenv("K31_AR_AHEAD") == "1", cpu)
     write = ahead and tp_agree(os.getenv("K31_AR_WRITE") == "1", cpu)
+    mode = agreed_mode(cpu, logger) if ahead else 0
+    packed: list[int] = []
+    scale_bytes = 0
     early: list[int] = []
     retained = 0
     first_ready = tp_agree(_first_exit_ready(runner, by, aux, run), cpu)
@@ -1218,7 +1231,9 @@ def configure_exits(runner, by, cpu, aux):
             continue
         assert candidate is not None  # A nonzero minimum requires local support.
         options = [candidate]
+        layers = []
         tiles = None
+        scales = None
         if level == 2:
             shared_key = replace(candidate, share_off=offset)
             options.insert(0, shared_key)
@@ -1243,6 +1258,16 @@ def configure_exits(runner, by, cpu, aux):
                     options.insert(0, tiled)
                     if ahead and tp_agree(run.can_ar_ahead(tiled, write=write), cpu):
                         options.insert(0, replace(tiled, ar_ahead=1))
+        if mode and level == 2:
+            if tiles is not None and run.can_pack_w13(options[0]):
+                try:
+                    scales = W13Scales.prepare(layers, mode, runner.scratch.device)
+                except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+                    logger.warning("W13 scale setup failed at layer %d (%s)", i, exc)
+            if tp_agree(scales is not None, cpu):
+                options.insert(0, replace(options[0], ug_scale=mode))
+            else:
+                scales = None
         for option in options:
             if option not in compiled:
                 try:
@@ -1254,6 +1279,12 @@ def configure_exits(runner, by, cpu, aux):
                     )
                     compiled[option] = False
             if tp_agree(compiled[option], cpu):
+                head.w13_scales = scales if option.ug_scale else None
+                if head.w13_scales is not None:
+                    # A graph can retain descriptor addresses after recapture.
+                    head.owner.tables.keep.append(head.w13_scales.data)
+                    scale_bytes += head.w13_scales.data.nbytes
+                    packed.append(i - 1)
                 head.k2_tiles = tiles if option.k2tile else None
                 if head.k2_tiles is not None:
                     retained += head.k2_tiles.nbytes
@@ -1271,6 +1302,13 @@ def configure_exits(runner, by, cpu, aux):
     from .final import configure_final
 
     configure_final(runner, by, cpu, aux)
+    if mode:
+        logger.info(
+            "K31_W13_SCALE=%d retained %.3f GiB per rank for DSA groups %s",
+            mode,
+            scale_bytes / 2**30,
+            packed,
+        )
     if ahead:
         logger.info("K31_AR_AHEAD precomputed AttnRes for DSA groups %s", early)
     if tile:
