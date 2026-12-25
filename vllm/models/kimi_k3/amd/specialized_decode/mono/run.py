@@ -1130,6 +1130,16 @@ def use_compact_inter(key: RunBuild) -> bool:
     )
 
 
+def use_shared_w13_scales(key: RunBuild) -> bool:
+    """Two waves fetch the next task's packed scales on the eight-block join."""
+    return bool(
+        key.nblocks == 8
+        and use_compact_inter(key)
+        and use_ug_stream(key)
+        and key.ugp == 6
+    )
+
+
 def use_inter_prefetch(key: RunBuild) -> bool:
     """Overlap the first INTER check with the last three W2 slots."""
     return bool(
@@ -2586,6 +2596,9 @@ def k2_body(c, key):
         initial = k2b.ug_first_finish(c, task, last, first, cached)
     else:
         initial = k2b.ug_loads(c, fx.min(task, last), cached)
+    if const_expr(use_shared_w13_scales(key)):
+        # Reuse the payload descriptor for all three successor bursts.
+        c["w13_res"] = rsrc(c["args"]["w13"])
     ops = initial
     if const_expr(bool(lean_of(key) & 8)):
         # the CTA's last task issues no task after it (a full clamped set of
@@ -3413,6 +3426,12 @@ def build(key: RunBuild):
         # Only GEMV CTAs (bid >= NA) issue DMA. They never run K1 AttnRes
         # and finish reading these weights before entering any KDA task.
         assert max(lds_bytes(UgLds), lds_bytes(DownLds)) <= DMA_BASE
+        if use_shared_w13_scales(key):
+            offset = k2b.W13_SCALE_LDS * 4
+            assert max(lds_bytes(UgLds), lds_bytes(DownLds)) <= offset
+            assert offset + THREADS * 4 <= DMA_BASE
+            assert (WAVES, THREADS, k2b.UG_GROUPS) == (8, 512, 12)
+            assert (k2b.RI, k2b.W13_K, k2b.W13_STEPS) == (384, 3584, 28)
         assert 2 * s * (max(k2b.SI, k2b.LAT) + gemv.LDS_PAD) <= DMA_BASE
         assert DMA_BYTES == WAVES * 2 * 4 * 64 * 16
     predecode = bool(key.packed_input and key.route_wave and not key.tail)
@@ -3559,7 +3578,9 @@ def build(key: RunBuild):
         + ("_aux" if key.snapshot else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (
-            f"_r2j{key.premix_at // 256:x}"
+            f"_ws2j{key.premix_at // 256:x}"
+            if use_shared_w13_scales(key)
+            else f"_r2j{key.premix_at // 256:x}"
             if use_compact_inter(key)
             else f"_i2j{key.premix_at // 256:x}"
             if use_inter_prefetch(key)
@@ -3908,6 +3929,7 @@ def build(key: RunBuild):
             c["route_radix"] = route_radix
             c["ug_issue"] = ug_issue
             c["ug_first_row"] = ug_first_row
+            c["shared_w13_scales"] = use_shared_w13_scales(key)
             c["route_bound"] = bool(key.opt & k2.OPT_ROUTE_BOUND) and s <= 8
             c["tag_x"] = bool(key.opt & k2.OPT_TAG_X)
             c["batch"] = bool(key.opt & k2.OPT_BATCH)

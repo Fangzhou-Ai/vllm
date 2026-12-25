@@ -2680,6 +2680,9 @@ def test_k2_mx_early_guards(monkeypatch):
             assert run.use_inter_prefetch(up) == expected
             compact = mode == 2 and nb == 8 and col == -1
             assert run.use_compact_inter(up) == compact
+            assert run.use_shared_w13_scales(up) == (compact and nb == 8)
+            assert not run.use_shared_w13_scales(replace(up, k1_perm=0))
+            assert not run.use_shared_w13_scales(replace(up, bw=1))
             assert not run.use_compact_inter(replace(up, premix_at=0))
             assert not run.use_compact_inter(replace(up, bw=1))
             assert not run.use_compact_inter(replace(up, mx_gate=0))
@@ -2712,6 +2715,27 @@ def test_k2_mx_early_guards(monkeypatch):
         assert not run.mx_schedule(replace(bad, mx_gate=1))
     for args in (dict(dense_first=True), dict(kda0=1), dict(pre=2), dict(state_len=9)):
         assert not run.use_prestate(replace(base, mx_gate=1, **args))
+
+
+def test_shared_w13_scales():
+    """Both 1 KiB planes reproduce all eight original per-wave reads."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
+
+    for expert in (0, 1, 895):
+        for group in range(12):
+            words = [
+                moe.w13_scale_quad(expert, group, plane, lane) + j
+                for plane in range(2)
+                for lane in range(64)
+                for j in range(4)
+            ]
+            assert len(set(words)) == 512
+            for wave in range(8):
+                row = 2 * (group + (wave & 2) * 6) + (wave & 1)
+                for lane in range(64):
+                    offset = moe.w13_scale_lane(wave, lane)
+                    expected = ((expert * 48 + row) * 2 + (wave >> 2)) * 64 + lane
+                    assert words[offset] == expected
 
 
 @pytest.mark.parametrize("nb", range(2, 9))

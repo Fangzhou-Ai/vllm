@@ -166,6 +166,7 @@ LN0 = 56  # lnorm's CTAs
 RED_TASKS = HIDDEN // 128  # 56
 RED0 = 200
 UG_GROUPS = RI // 32  # 12
+W13_SCALE_LDS = 40960 // 4  # dwords from XL, between DownLds and K1 DMA
 W13_K = LAT  # 3584
 W13_STEPS = W13_K // 128  # 28
 W2_STEPS = RI // 128  # 3
@@ -1740,6 +1741,8 @@ def ug_issue_loads(c, task, cached, direct, defer=False):
     else:
         e = direct
     at, sw = ug_offsets(e, task - slot * UG_GROUPS, ug_wave_id(c), c["lane"])
+    if defer and c.get("shared_w13_scales", False):
+        return at, load_w13_scales(c, e, task - slot * UG_GROUPS)
     r = rsrc(c["args"]["w13"])
     rs = rsrc(c["args"]["w13s"])
     # Keep scale loads ahead of the payload. On gfx950 the next
@@ -1874,9 +1877,48 @@ def _ug_scale_byte(sw, pack, i, st, rg):
     return (sw[i // 2] >> ((st % 2) * 16 + (rg % 2) * 8)) & 0xFF, 0
 
 
+def w13_scale_quad(expert, group, plane, lane):
+    """Dword offset for the gate or up plane of one 32-channel group."""
+    return (expert * 24 + group + plane * 12) * 256 + 4 * lane
+
+
+def w13_scale_lane(wave, lane):
+    """Select gate/up, row group and K half in the two staged planes."""
+    return (wave & 2) * 128 + (wave & 1) * 128 + (wave >> 2) * 64 + lane
+
+
+@traced
+def load_w13_scales(c, expert, group):
+    bundle = fx.Vector.filled(4, 0, fx.Int32)
+    rs = rsrc(c["args"]["w13s"])
+    if c["wave"] < 2:
+        off = w13_scale_quad(expert, group, c["wave"], c["lane"])
+        bundle = fx.Vector(bo.buffer_load(rs, off, vec_width=4, dtype=T.i32))
+    rocdl.sched_barrier(0)
+    return bundle
+
+
+@traced
+def stage_w13_scales(c, bundle):
+    if c["wave"] < 2:
+        fx.ptr_store(bundle, c["xl"] + (W13_SCALE_LDS + 4 * c["tid"]))
+    llvm.inline_asm(
+        None, [], "s_waitcnt lgkmcnt(0)", "~{memory}", has_side_effects=True
+    )
+
+
+def read_w13_scale(c):
+    off = w13_scale_lane(ug_wave_id(c), c["lane"])
+    code = fx.ptr_load(c["xl"] + (W13_SCALE_LDS + off))
+    llvm.inline_asm(
+        None, [], "s_waitcnt lgkmcnt(0)", "~{memory}", has_side_effects=True
+    )
+    return code
+
+
 def ug_stream_loads(c, at, start, stop):
     """Fence instruction placement only, without waiting for memory."""
-    r = rsrc(c["args"]["w13"])
+    r = c["w13_res"] if c.get("shared_w13_scales", False) else rsrc(c["args"]["w13"])
     rocdl.sched_barrier(0)
     data = [fp4_tile_load(r, at, 0, W13_K, i, 0) for i in range(start, stop)]
     rocdl.sched_barrier(0)
@@ -1999,7 +2041,13 @@ def stage_ug(c, task, ops, latent=(), cached=None, next_task=None):
         fx.ptr_store(acc, red + at)
         if const_expr(next_task is not None):
             pending = pending + ug_stream_loads(c, next_at, 12, 14)
+            if const_expr(c.get("shared_w13_scales", False)):
+                stage_w13_scales(c, next_scale)
+        # The partial-result barrier also publishes the successor scales.
+        # All waves consume their word before the epilogue barrier allows reuse.
         gpu.barrier()
+        if const_expr(next_task is not None and c.get("shared_w13_scales", False)):
+            next_scale = [read_w13_scale(c)]
         # EXEC only masks complete half-waves. Every selected token
         # has all 32 lanes for permlane16_swap and the in-row DPPs.
         if live:
