@@ -546,6 +546,8 @@ class RunBuild:
     ug_scale: int = field(default=0, kw_only=True)
     # Private W2 descriptors, only in combination with packed W13.
     w2_scale: int = field(default=0, kw_only=True)
+    # Runtime-only. Let UP senders overlap the next FINAL receive.
+    final_sync: int = field(default=0, kw_only=True)
     # Restrict the W13 epilogue to complete active 32-lane token groups.
     ug_epi: int = field(default=0, kw_only=True)
     # Keep up to five W2 experts in flight per wave on the same C1 join.
@@ -624,6 +626,8 @@ class RunBuild:
             raise ValueError("KDA ug_scale must be 0, 1 or 2")
         if self.w2_scale not in (0, 1) or (self.w2_scale and not self.ug_scale):
             raise ValueError("KDA w2_scale requires 0 or 1 with packed W13")
+        if self.final_sync not in (0, 1) or (self.final_sync and not self.w2_scale):
+            raise ValueError("KDA final_sync requires 0 or 1 with packed W2")
         if self.ug_epi not in (0, 1):
             raise ValueError("KDA ug_epi must be 0 or 1")
         if self.w2_five not in (0, 1):
@@ -867,6 +871,26 @@ def can_pack_w2(key: RunBuild) -> bool:
     return bool(key.ug_scale and can_pack_w13(key) and use_route_radix(key))
 
 
+def can_overlap_final(key: RunBuild) -> bool:
+    """Only non-writing WC1 joins with the same FINAL consumers at both exits."""
+    return bool(
+        key.ug_scale == key.w2_scale == 1
+        and can_pack_w2(key)
+        and use_k1_perm(key)
+        and not key.bw
+        and key.pack_column == -1
+        and key.snapshot == int(key.nblocks >= 7)
+        and key.stream_states
+        and key.kdr == key.tab == key.handoff == key.dma_in == 1
+        and not (key.ent or key.cflag or key.xnap)
+    )
+
+
+def drain_before_final(bid, rank):
+    """Drain all DMA workers and any UP wave reading its own local store."""
+    return (bid >= NA) | (bid == rank * 8)
+
+
 def k1_key(key: RunBuild) -> kda.KdaPreBuild:
     """The standalone K1 build this run's K1 stages are."""
     return kda.KdaPreBuild(
@@ -980,6 +1004,13 @@ def reduce_keep(c, j, dst, out):
                     .bitcast(fx.Int32)[0]
                 )
                 bo.buffer_store(w, rsrc(out), (t * HIDDEN + col) // 2)
+    if const_expr(c.get("final_sync", 0) != 0):
+        # End the overlap before any wave can reuse UP's reduction LDS.
+        # Includes the last KDA → DSA handoff. This drain is additional
+        # to the data-dependent waits in the one-shot sentinel polls.
+        llvm.inline_asm(
+            None, [], "s_waitcnt vmcnt(0)", "~{memory}", has_side_effects=True
+        )
     gpu.barrier()
 
 
@@ -2141,7 +2172,17 @@ def k2_body(c, key):
         k2b.run_up(c, bid)
     stamp(on, tls, tid, 6)
     stamp(on, rtl, tid, 3)
-    if const_expr(key.kdr):
+    if const_expr(key.final_sync != 0):
+        # DMA CTAs always drain here. Also drain on the one potential
+        # overlap between this wave's send group and its next local read:
+        # 56*rank + bid == 8*bid + 0. Cross-wave consumers use SENT.
+        if drain_before_final(bid, c["rank"]):
+            llvm.inline_asm(
+                None, [], "s_waitcnt vmcnt(0)", "~{memory}", has_side_effects=True
+            )
+        # Preserve program order of system-scope peer operations.
+        llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
+    elif const_expr(key.kdr):
         rocdl.s_waitcnt(vmcnt=0)
 
 
@@ -2882,6 +2923,14 @@ def build(key: RunBuild):
             raise ValueError("W2 packed scales require the streamed C1 W13 join")
         assert (k2b.W2_STEPS, k2b.DOWN_TASKS, k2b.LAT) == (3, 224, 3584)
         fold_suffix = f"_wc{key.ug_scale}"
+    if key.final_sync:
+        if not can_overlap_final(key):
+            raise ValueError("KDA final_sync requires a non-writing WC1 join")
+        assert k2b.up_splits(s) == 1
+        assert (s, L, WAVES, THREADS, BLOCKS, TP_) == (8, 8, 8, 512, 256, 8)
+        assert (k2b.UP_TASKS, k2b.UP_N, k2b.ROWS, NA, COLS) == (56, 896, 16, 56, 128)
+        assert gemv.token_tiles(s, gemv.tile_rows(k2b.LAT)) == [(0, 8)]
+        fold_suffix = "_bs1"
     if k1_stream:
         assert predecode and key.reorder and key.std and key.kda0 == 0
         assert (s, L, kda.PER_WAVE, WAVES, THREADS) == (8, 8, 7, 8, 512)
@@ -3118,6 +3167,7 @@ def build(key: RunBuild):
             "S": s,
             "tid": tid,
             "mb": mbp,
+            "final_sync": key.final_sync,
             "finals_own": shift(
                 preg(
                     peer64(env, rank, z),
@@ -3208,6 +3258,7 @@ def build(key: RunBuild):
             c["w2_fold"] = w2_fold
             c["ug_scale"] = key.ug_scale
             c["w2_scale"] = key.w2_scale
+            c["final_sync"] = key.final_sync
             c["ug_epi"] = ug_epi
             c["w2_window"] = 5 if w2_five else k2b.DOWN_WIN
             c["pack_down"] = k2.pack_down_enabled(s, key.opt)
@@ -3348,6 +3399,7 @@ def build(key: RunBuild):
             "mb": mb,
             "poll": mb.poll,
             "sent_final": True,
+            "final_sync": key.final_sync,
             "fin_one": True,
             "finals_own": shift(preg(own, off, "finals"), lpar),
             "args": RowArgs(env, r0, _K2_NAMES),

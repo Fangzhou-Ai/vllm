@@ -2883,7 +2883,11 @@ def up_tile(c, j, ops, t0, n):
         else:
             for p in range_constexpr(TP):
                 c["put_bf"](c["peer"]["final"][p], at, [v0, v1])
-    gpu.barrier()
+    # The pre-sum barrier stays. The only surviving reader of red here
+    # is wave zero. No wave touches red or XL again until reduce_keep's
+    # barrier in the following K1 or DSA exit. The hand buffer is separate.
+    if const_expr(not c.get("final_sync", 0)):
+        gpu.barrier()
 
 
 @traced

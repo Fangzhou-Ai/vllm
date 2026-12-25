@@ -73,6 +73,7 @@ _NOT_OVERRIDABLE = frozenset(
         "k2tile",
         "ug_scale",
         "w2_scale",
+        "final_sync",
         "ar_ahead",
         "final_join",
         "dense_first",
@@ -1159,6 +1160,33 @@ def _dense_join(first, head, aux, cpu):
         logger.info("K31_DENSE_JOIN enabled through DSA 3 projection")
 
 
+def _w2_options(key, ready, cpu):
+    """Use the existing W2 agreement for both layouts and the optional overlap."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    from .peer import tp_min
+
+    wc = replace(key, w2_scale=1)
+    # A shifted column can be local to a single rank. All ranks must
+    # enter the same sequence of compilation checks, including fallback.
+    level = int(ready)
+    # TP8 replay only improved on these block counts. Six blocks
+    # regressed even though the receive layout was compatible.
+    if (
+        ready
+        and os.getenv("K31_FINAL_SYNC") == "1"
+        and wc.nblocks in (4, 7, 8)
+        and run.can_overlap_final(wc)
+    ):
+        level = 2
+    agreed = tp_min(level, cpu)
+    if not agreed:
+        return []
+    if agreed == 2:
+        return [replace(wc, final_sync=1), wc]
+    return [wc]
+
+
 def configure_exits(runner, by, cpu, aux):
     """Append one scored DSA projection to each compatible group."""
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
@@ -1191,6 +1219,7 @@ def configure_exits(runner, by, cpu, aux):
     mode = agreed_mode(cpu, logger) if ahead else 0
     down_enabled = mode and tp_agree(os.getenv("K31_W2_SCALE") == "1", cpu)
     down_packed: list[int] = []
+    overlapped: list[int] = []
     down_bytes = 0
     packed: list[int] = []
     scale_bytes = 0
@@ -1294,8 +1323,9 @@ def configure_exits(runner, by, cpu, aux):
                             logger.warning(
                                 "W2 scale setup failed at layer %d (%s)", i, exc
                             )
-                    if tp_agree(down is not None, cpu):
-                        options.insert(0, replace(options[0], w2_scale=1))
+                    extra = _w2_options(options[0], down is not None, cpu)
+                    if extra:
+                        options[:0] = extra
                     else:
                         down = None
             else:
@@ -1322,6 +1352,8 @@ def configure_exits(runner, by, cpu, aux):
                     head.owner.tables.keep.append(head.w2_scales.data)
                     down_bytes += head.w2_scales.data.nbytes
                     down_packed.append(i - 1)
+                if option.final_sync:
+                    overlapped.append(i - 1)
                 head.k2_tiles = tiles if option.k2tile else None
                 if head.k2_tiles is not None:
                     retained += head.k2_tiles.nbytes
@@ -1346,6 +1378,8 @@ def configure_exits(runner, by, cpu, aux):
             scale_bytes / 2**30,
             packed,
         )
+    if os.getenv("K31_FINAL_SYNC") == "1":
+        logger.info("K31_FINAL_SYNC=1 overlapped FINAL on DSA groups %s", overlapped)
     if down_enabled:
         logger.info(
             "K31_W2_SCALE=1 retained %.3f GiB per rank for DSA groups %s",

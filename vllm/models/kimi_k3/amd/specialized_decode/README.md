@@ -745,6 +745,23 @@ adds 2.105 GiB per rank, or 3.910 GiB including the W13 copies. The
 original weights and prefill descriptors remain in place. Keep the
 weights immutable for the lifetime of the model and its captured graphs.
 
+### Optional FINAL overlap on MI355X
+
+Set `K31_FINAL_SYNC=1` on all eight ranks before loading. This is off by
+default. It requires `K31_W13_SCALE=1`, `K31_W2_SCALE=1` and the non-writing
+C1 join with `k1_perm=1`. The first 56 workgroups can prepare the next
+AttnRes handoff during the latent-up broadcast. Every input DMA worker
+keeps its wait. The receiver still drains writes and synchronizes all
+waves before reusing shared memory, including at the last DSA projection.
+
+The startup log lists the DSA groups using `_bs1` in place of `_wc1`.
+A shifted input column on any rank, an unsupported snapshot layout
+or a compilation failure on any rank keeps the existing fallback order.
+Enable overlap only for four blocks without a snapshot and seven or
+eight blocks with a snapshot. These reduced P90 in isolated TP8 trials.
+Six blocks regressed by 2.44 µs per four-layer launch. Block writes and
+the first and final specialized groups keep their existing schedules.
+
 ### Packed W2 contributions on MI355X
 
 For the TP8 C1 inline join with packed W2 streaming, AttnRes lookahead,

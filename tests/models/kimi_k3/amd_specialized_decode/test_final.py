@@ -126,8 +126,11 @@ def test_final_join_guards(monkeypatch):
             assert final._candidate(r, by, AUX) is None, field
 
 
-@pytest.mark.parametrize("ug_scale,w2_scale", [(1, 0), (2, 0), (1, 1), (2, 1)])
-def test_final_join_uses_original_scales(monkeypatch, ug_scale, w2_scale):
+@pytest.mark.parametrize(
+    "ug_scale,w2_scale,final_sync",
+    [(1, 0, 0), (2, 0, 0), (1, 1, 0), (2, 1, 0), (1, 1, 1)],
+)
+def test_final_join_uses_original_scales(monkeypatch, ug_scale, w2_scale, final_sync):
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
 
     r, by = _fixture(monkeypatch)
@@ -150,12 +153,17 @@ def test_final_join_uses_original_scales(monkeypatch, ug_scale, w2_scale):
     )
     plain = final._candidate(r, by, AUX)
     assert plain is not None
-    head.exit_key = replace(head.exit_key, ug_scale=ug_scale, w2_scale=w2_scale)
+    head.exit_key = replace(
+        head.exit_key, ug_scale=ug_scale, w2_scale=w2_scale, final_sync=final_sync
+    )
+    if final_sync:
+        assert run.can_overlap_final(head.exit_key)
     assert run.can_pack_w13(head.exit_key)
     assert run.can_pack_w2(head.exit_key)
     packed = final._candidate(r, by, AUX)
     assert packed is not None and packed.key == plain.key
-    assert packed.key.ug_scale == packed.key.w2_scale == 0
+    assert packed.key.ug_scale == packed.key.w2_scale == packed.key.final_sync == 0
+    assert head.exit_key.final_sync == final_sync
     assert (head.exit_key.ug_scale, head.exit_key.w2_scale) == (ug_scale, w2_scale)
 
 

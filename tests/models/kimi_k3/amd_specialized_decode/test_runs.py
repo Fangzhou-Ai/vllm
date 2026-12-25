@@ -1404,12 +1404,10 @@ def test_c1_w13_scale_redirect():
         group.redirect(raw, 2, at)
 
 
-def test_c1_w2_scale_guards(monkeypatch):
-    from dataclasses import fields, replace
+def _w2_scale_base():
+    from dataclasses import replace
 
-    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
-
-    base = replace(
+    return replace(
         _ar_coalesce_base(),
         ug_issue=2,
         ug_first_row=1,
@@ -1422,6 +1420,14 @@ def test_c1_w2_scale_guards(monkeypatch):
         route_radix=1,
         w2_five=1,
     )
+
+
+def test_c1_w2_scale_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    base = _w2_scale_base()
     assert base.w2_scale == 0 and not run.can_pack_w2(base)
     with pytest.raises(ValueError, match="w2_scale"):
         replace(base, w2_scale=1)
@@ -1441,6 +1447,72 @@ def test_c1_w2_scale_guards(monkeypatch):
         assert not run.can_pack_w2(replace(up, route_radix=0))
         assert not run.can_pack_w2(replace(up, w2_five=0))
         assert not run.can_pack_w2(replace(up, final_join=True))
+
+
+def test_c1_final_sync_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    up = replace(_w2_scale_base(), stream_states=True, k1_perm=1, ug_scale=1)
+    wc = replace(up, w2_scale=1)
+    assert not wc.final_sync and not run.can_overlap_final(up)
+    with pytest.raises(ValueError, match="final_sync"):
+        replace(wc, final_sync=2)
+    with pytest.raises(ValueError, match="final_sync"):
+        replace(up, final_sync=1)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "final_sync=1")
+    with pytest.raises(ValueError, match="final_sync"):
+        build_overrides(f.name for f in fields(wc))
+    monkeypatch.delenv("K31_FINAL_SYNC", raising=False)
+    assert runs_mod._w2_options(up, True, None) == [wc]
+    monkeypatch.setenv("K31_FINAL_SYNC", "1")
+    assert runs_mod._w2_options(up, False, None) == []
+    for nb in range(1, 9):
+        k = replace(wc, nblocks=nb, snapshot=int(nb >= 7))
+        bs = replace(k, final_sync=1)
+        assert run.can_overlap_final(k)
+        expected = [bs, k] if nb in (4, 7, 8) else [k]
+        assert runs_mod._w2_options(replace(k, w2_scale=0), True, None) == expected
+        assert run.entry_key(k) == run.entry_key(bs)
+        assert run.exit_build(k) == run.exit_build(bs)
+        assert run.k1s_layout(k) == run.k1s_layout(bs)
+        assert not run.can_overlap_final(replace(k, snapshot=1 - k.snapshot))
+        assert not run.can_overlap_final(replace(k, bw=1))
+    for shifted in (replace(up, pack_column=78), replace(up, ug_scale=2)):
+        candidate = replace(shifted, w2_scale=1)
+        assert runs_mod._w2_options(shifted, True, None) == [candidate]
+    for change in (
+        {"pack_column": 78},
+        {"ug_scale": 2},
+        {"k1_perm": 0},
+        {"dma_in": 0},
+        {"kdr": 0},
+        {"ar_ahead": 0},
+        {"inline_top": ""},
+        {"exit_pre": 0},
+        {"final_join": True},
+        {"dense_first": True},
+        {"timeline": True},
+        {"dbg": True},
+    ):
+        assert not run.can_overlap_final(replace(wc, **change)), change
+
+
+def test_c1_final_sync_drain_ownership():
+    """Every DMA CTA and the seven local UP wave-zero aliases must drain."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.back import sent_ix
+
+    for rank in range(8):
+        for bid in range(256):
+            if bid >= 56:
+                assert run.drain_before_final(bid, rank)
+                continue
+            # Wave zero writes and reads a contiguous group of 64 pairs.
+            sent = sent_ix(rank, 896 * rank + 16 * bid, 0, 8, 7168)
+            read = sent_ix(rank, 128 * bid, 0, 8, 7168)
+            assert run.drain_before_final(bid, rank) == (read == sent)
 
 
 def test_c1_w2_scale_bytes():

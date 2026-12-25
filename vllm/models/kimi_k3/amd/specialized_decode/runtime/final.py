@@ -77,6 +77,7 @@ def _candidate(runner, by, aux):
         # The preceding group's packed scales belong to layers 87–90.
         ug_scale=0,
         w2_scale=0,
+        final_sync=0,
     )
     entry = _k2_key(first.layer, runner, 8, False, True, first.key, uv_bf16=True)
     if (
