@@ -2712,6 +2712,23 @@ def test_k2_tile_guards(monkeypatch):
         build_overrides(f.name for f in fields(key))
 
 
+def test_w2_row_ownership():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    for experts in range(16, 129):
+        total = 12 * experts
+        cut = (-total) % 256
+        owners = [
+            bid ^ 224 if run.swap_w2_row(bid, total) else bid for bid in range(256)
+        ]
+        assert sorted(owners) == list(range(256))
+        assert [i for i, row in enumerate(owners) if row != i] == (
+            [*range(16, 32), *range(240, 256)] if cut <= 16 else []
+        )
+        for bid, row in enumerate(owners):
+            assert (total + bid) // 256 == (total + row) // 256
+
+
 def test_k2_mx_early_guards(monkeypatch):
     from dataclasses import fields, replace
 
@@ -2773,6 +2790,9 @@ def test_k2_mx_early_guards(monkeypatch):
             assert not (compact and run.use_inter_prefetch(up))
             assert run.use_shared_w13_scales(up) == (compact and nb == 8)
             assert run.use_raw_moments(up) == (compact and nb == 8)
+            assert run.use_w2_swap(up) == (compact and nb == 8)
+            assert not run.use_w2_swap(replace(up, bw=1))
+            assert not run.use_w2_swap(replace(up, k1_perm=0))
             assert run.use_late_w13_tail(up) == (compact and nb == 4)
             assert run.use_batched_mx_x(up) == (compact and nb == 4)
             assert not run.use_batched_mx_x(replace(up, bw=1))

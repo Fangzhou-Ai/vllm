@@ -1154,6 +1154,11 @@ def use_raw_moments(key: RunBuild) -> bool:
     )
 
 
+def use_w2_swap(key: RunBuild) -> bool:
+    """Only the eight-block join with the streamed down projection."""
+    return bool(use_raw_moments(key) and key.opt & k2.OPT_DOWN_STREAM)
+
+
 def use_late_w13_tail(key: RunBuild) -> bool:
     """Issue the last two successor reads after the partial-sum barrier."""
     return bool(
@@ -2498,6 +2503,20 @@ def first_ug_task(c, bid):
     return task ^ ((task >> 5) & 3) if c.get("ug_interleave", False) else task
 
 
+def swap_w2_row(bid, total):
+    """Move rows 16..31 to CTAs 240..255 when the final round is full there.
+
+    W13 assigns tasks in reverse CTA order with a permutation inside
+    each quartet. Each expert adds 12 tasks, so the last round starts
+    on a quartet boundary. The two ranges do the same number of W13
+    tasks when the cutoff is at most 16. Only the high range gets an
+    early first tile, and these workers have one shared-down pair each.
+    """
+    cut = (1536 - total) & 255
+    alternate = ((bid & 31) >= 16) & (((bid >> 5) == 0) | ((bid >> 5) == 7))
+    return (cut <= 16) & alternate
+
+
 @traced
 def k2_body(c, key):
     """K2 of the layer (``layer.build``'s kernel body for a KDA layer, its
@@ -2674,18 +2693,22 @@ def k2_body(c, key):
                 if hb + NA * rr < s:
                     k2b.stage_h(c, hb + NA * rr)
             stamp(on, tls, tid, 13)
-    if bid < k2b.DOWN_TASKS:
+    # Keep physical CTA ownership for SD, normalization and UP.
+    down_bid = bid
+    if const_expr(use_w2_swap(key)):
+        down_bid = swap_w2_row(bid, total).select(bid ^ 224, bid)
+    if down_bid < k2b.DOWN_TASKS:
         if const_expr(key.opt & k2.OPT_DOWN_STREAM and s <= 8):
-            dops = k2b.down_win_loads(c, bid, nt)
+            dops = k2b.down_win_loads(c, down_bid, nt)
         else:
-            dops = k2b.down_loads(c, bid, nt, fx.min(c["wave"], nt - 1))
+            dops = k2b.down_loads(c, down_bid, nt, fx.min(c["wave"], nt - 1))
         if const_expr(k2b.inter_lds(s) and not key.w2_group):
             k2b.load_inter(c)
         stamp(on, tls, tid, 15)
         if const_expr(key.opt & k2.OPT_DOWN_STREAM and s <= 8):
-            k2b.stage_down_win(c, bid, nt, dops)
+            k2b.stage_down_win(c, down_bid, nt, dops)
         else:
-            k2b.stage_down(c, bid, nt, dops)
+            k2b.stage_down(c, down_bid, nt, dops)
         stamp(on, tls, tid, 16)
     if const_expr(key.tail):
         pass
@@ -3615,6 +3638,7 @@ def build(key: RunBuild):
         + ("_sdp1" if use_sd_pair(key) else "")
         + ("_aux" if key.snapshot else "")
         + ("_bx" if use_batched_mx_x(key) else "")
+        + ("_dw" if use_w2_swap(key) else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (
             f"_wt2j{key.premix_at // 256:x}"
