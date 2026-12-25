@@ -1285,7 +1285,19 @@ def _premix_at(run, head, key, device) -> int:
 def _mx_up_key(run, head, key, first, device):
     if not key.bw:
         candidate = replace(key, up_front=2)
-        return candidate if run.can_mx_up(candidate) else None
+        if not run.can_mx_up(candidate):
+            return None
+        if run.use_raw_moments(candidate):
+            at = _reserved_at(run, head, replace(key, premix_at=0), device)
+            end = at + run.PREMIX_BYTES + run.MOMENT_BYTES
+            if (
+                first != 87
+                or at != key.premix_at
+                or end >= 1 << 31
+                or head.owner.k1s.nbytes < end
+            ):
+                return None
+        return candidate
     if key.bw != 1 or key.premix_at or (first, key.nblocks) not in ((35, 4), (83, 8)):
         return None
     at = _reserved_at(run, head, key, device)
@@ -1858,13 +1870,19 @@ def install(decode, kinds: dict[int, str]) -> Runs | None:
     # This tensor stays owned by Runs through capture and graph replay.
     if not stub and 8 in runs.heads and os.getenv("K31_AR_PREMIX") == "1":
         at = (k1s + 255) // 256 * 256
-        try:
-            runs.k1s = torch.zeros(
-                at + run.PREMIX_BYTES, dtype=torch.uint8, device=runner.scratch.device
-            )
-            runs.premix_at = at
-        except torch.OutOfMemoryError as exc:
-            logger.warning("Kimi premix reservation failed (%s)", exc)
+        # An unavailable NB8 suffix must not disable the other premix groups.
+        extra = (run.MOMENT_BYTES, 0) if os.getenv("K31_UP_MXFP8") == "1" else (0,)
+        for size in extra:
+            try:
+                runs.k1s = torch.zeros(
+                    at + run.PREMIX_BYTES + size,
+                    dtype=torch.uint8,
+                    device=runner.scratch.device,
+                )
+                runs.premix_at = at
+                break
+            except torch.OutOfMemoryError as exc:
+                logger.warning("Kimi premix reservation failed (%s)", exc)
     if runs.k1s is None:
         runs.k1s = torch.zeros(k1s, dtype=torch.uint8, device=runner.scratch.device)
     return runs

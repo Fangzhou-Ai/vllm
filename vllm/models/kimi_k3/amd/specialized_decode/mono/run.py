@@ -779,6 +779,7 @@ def use_ar_coalesce(key: RunBuild) -> bool:
 AR_START = NA * 8 * 2 * 8
 AR_STRIDE = 8 * 8 * 8
 PREMIX_BYTES = 8 * premix.STRIDE
+MOMENT_BYTES = 7 * premix.MOMENT_BYTES
 
 
 def can_ar_ahead(key: RunBuild, *, write: bool = False) -> bool:
@@ -1142,6 +1143,17 @@ def use_shared_w13_scales(key: RunBuild) -> bool:
     )
 
 
+def use_raw_moments(key: RunBuild) -> bool:
+    """Single-wave finish for the unshifted, non-writing NB8 snapshot."""
+    return bool(
+        key.nblocks == 8
+        and key.snapshot == 1
+        and key.stream_states
+        and use_shared_w13_scales(key)
+        and mx_schedule(key) == 8
+    )
+
+
 def use_late_w13_tail(key: RunBuild) -> bool:
     """Issue the last two successor reads after the partial-sum barrier."""
     return bool(
@@ -1272,6 +1284,11 @@ def k1s_layout(key: RunBuild) -> dict:
         ):
             raise ValueError("Invalid AttnRes premix scratch offset")
         lay["premix"] = (key.premix_at, PREMIX_BYTES)
+        if use_raw_moments(key):
+            base = key.premix_at + PREMIX_BYTES
+            if base + MOMENT_BYTES >= 1 << 31:
+                raise ValueError("Invalid AttnRes moment scratch offset")
+            lay["moments"] = (base, MOMENT_BYTES)
     if key.write_up_at:
         end = max(o + n for o, n in lay.values())
         if (
@@ -3030,6 +3047,10 @@ def ahead_entry(env, key, bid, tid, appended=False):
                 n,
                 ptr,
                 use_compact_inter(key),
+                env["k1s"] + fx.Int64(key.premix_at + PREMIX_BYTES)
+                if use_raw_moments(key)
+                else None,
+                seam,
             )
         else:
             kda.ahead_static(
@@ -3592,6 +3613,8 @@ def build(key: RunBuild):
         + (
             f"_wt2j{key.premix_at // 256:x}"
             if use_late_w13_tail(key)
+            else f"_rs2j{key.premix_at // 256:x}"
+            if use_raw_moments(key)
             else f"_ws2j{key.premix_at // 256:x}"
             if use_shared_w13_scales(key)
             else f"_r2j{key.premix_at // 256:x}"
@@ -3793,6 +3816,12 @@ def build(key: RunBuild):
                     key.premix_at + fx.max(2 * li - 1, 0) * premix.STRIDE
                 )
                 c1["cross"] = sreg(c1["basis"], premix.ROW_BYTES, "part")
+                if use_raw_moments(key):
+                    c1["moments"] = k1s + fx.Int64(
+                        key.premix_at
+                        + PREMIX_BYTES
+                        + fx.max(2 * li - 1, 0) * premix.MOMENT_BYTES
+                    )
             c1["moment_poll"] = use_moment_poll(key)
             c1["put_words"] = mb1.put_words
             c1["ahead"] = sreg(
@@ -4009,6 +4038,12 @@ def build(key: RunBuild):
                         key.premix_at + (2 * li) * premix.STRIDE
                     )
                     c["cross"] = sreg(c["basis"], premix.ROW_BYTES, "part")
+                    if use_raw_moments(key):
+                        c["moments"] = k1s + fx.Int64(
+                            key.premix_at
+                            + PREMIX_BYTES
+                            + (2 * li) * premix.MOMENT_BYTES
+                        )
                 c["ahead"] = sreg(k1s, AR_START + 2 * li * AR_STRIDE, "part")
             if key.xpad & 2:
                 c["xrdy"] = sreg(k1s, lay1["xr2"][0], "xr2")
@@ -4421,6 +4456,15 @@ def run_launch(
     assert not key.exit_pre or nlayers < MAX_LAYERS
     assert not key.exit_pre or key.join or nlayers == 2 + key.dense_first
     assert k2.SENT_READY and k2.TAG_READY, "the runner's peer / tag regions"
+    if use_raw_moments(key) and (
+        nlayers != 4
+        or k1s.dtype != torch.uint8
+        or k1s.device != scratch.device
+        or not k1s.is_contiguous()
+        or k1s.data_ptr() % 256
+        or k1s.nbytes < k1s_bytes(key)
+    ):
+        raise ValueError("Invalid AttnRes moment scratch or layer count")
     assert k1s.numel() * k1s.element_size() >= k1s_bytes(key)
     f = build(key)
     _run_compiled(

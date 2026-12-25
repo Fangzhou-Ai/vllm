@@ -56,7 +56,13 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     traced,
     uniform,
 )
-from vllm.models.kimi_k3.amd.specialized_decode.mono.common.sync import publish
+from vllm.models.kimi_k3.amd.specialized_decode.mono.common.sync import (
+    SENT,
+    _spin,
+    _tag_tree,
+    publish,
+    sent_word,
+)
 
 # A private FP32 tile followed by 56 x 8 pairs of tagged FP32 moments.
 ROW_BYTES = 8 * HIDDEN * 4
@@ -65,10 +71,103 @@ STRIDE = 1 << 18
 INTER_OFFSET = STRIDE - 128 * 48 * 4
 assert ROW_BYTES + 56 * 8 * 2 * 8 <= INTER_OFFSET
 assert INTER_OFFSET % 256 == 0
+# The eight premix slots already hold tagged data, compact INTER or UP.
+# Reserve separate untagged storage for the seven internal seams.
+MOMENT_BYTES = 56 * 8 * 4 * 4
+assert MOMENT_BYTES == 7168 and GSL == 7
+
+
+def _store_moments(panel, offset, values):
+    # 0xffffffff is reserved for "pending". Only that negative NaN maps
+    # to another negative NaN. Signed zeros and all finite words are exact.
+    words = [sent_word(v.bitcast(fx.Int32)) for v in values]
+    bo.buffer_store(
+        fx.Vector.from_elements(words, fx.Int32),
+        rsrc(panel),
+        offset,
+        cache_modifier=CM_DEV,
+    )
+
+
+def _poll_moments(c, panel):
+    """Wave 5 waits for all four FP32 words of each slice in this lane."""
+    lane, mb = c["lane"], c["mb"]
+    desc = rsrc(panel)
+
+    def load_all():
+        words = []
+        for k in range(GSL):
+            v = fx.Vector(
+                bo.buffer_load(
+                    desc,
+                    4 * ahead_read(k, lane),
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
+                )
+            )
+            words.extend([v[i] for i in range(4)])
+        h = fx.Vector(
+            bo.buffer_load(
+                rsrc(c["ahead"].value),
+                4 * (lane % 8),
+                vec_width=4,
+                dtype=T.i32,
+                cache_modifier=CM_DEV,
+            )
+        )
+        words.extend([h[i] for i in range(4)])
+        return fx.Vector.from_elements(words, fx.Int32)
+
+    def pending(v):
+        # Each aligned word changes exactly once after the clear. Check
+        # every word independently of the order in which it becomes visible.
+        mx = _tag_tree([v[i] for i in range(28)], "v_max3_u32")
+        return (mx == fx.Int32(SENT)) | (v[29] != mb.tag) | (v[31] != mb.tag)
+
+    v = _spin(
+        load_all,
+        pending,
+        mb.health,
+        mb.alarm,
+        mb.region_ids.get("part", -1),
+        4 * lane,
+        SENT,
+    )
+    # Preserve the tagged poll's [SS, DT], [peak, denominator], [AZ, ZZ] order.
+    out = [[v[4 * k], v[4 * k + 1]] for k in range(GSL)]
+    out.append([v[28], v[30]])
+    out.extend([[v[4 * k + 2], v[4 * k + 3]] for k in range(GSL)])
+    return out
 
 
 @traced
-def prepare(a, red, ahead, put_words, t, lane, wave, nb, baseptr, compact_inter=False):
+def prepare(
+    a,
+    red,
+    ahead,
+    put_words,
+    t,
+    lane,
+    wave,
+    nb,
+    baseptr,
+    compact_inter=False,
+    moments=None,
+    seam=None,
+):
+    if const_expr(moments is not None):  # noqa: SIM102 - compile-time guard
+        # Eight token CTAs clear disjoint stripes. The store drain and
+        # barrier below precede the tagged ahead publication. All dynamic
+        # CTAs acquire all eight tags in loads() and cross the subsequent
+        # reduction barrier before publishing or polling any moment.
+        if (wave == 7) & (lane < 56):
+            bo.buffer_store(
+                fx.Vector.filled(4, SENT, fx.Int32),
+                rsrc(moments),
+                seam * (MOMENT_BYTES // 4) + t * 224 + lane * 4,
+                cache_modifier=CM_DEV,
+            )
     if const_expr(compact_inter):  # noqa: SIM102 - compile-time guard
         # One distinct tile per seam, rearmed by the eight static token CTAs.
         # The drain below precedes all eight tagged ahead messages. Dynamic
@@ -212,6 +311,8 @@ def finish(c, task, ld, split_blocks=0):
     snap = c.get("snapshot")
     mx_in = c.get("mx_in", False)
     mx_gate = c.get("mx_gate", 0)
+    panel = c.get("moments")
+    split = 0 if panel is not None else split_blocks
     tag_x, native, xp = (
         c.get("tag_x", False),
         c.get("native_x", False),
@@ -239,21 +340,34 @@ def finish(c, task, ld, split_blocks=0):
         ss = ordered_sum(c, ss, (16, 8, 4, 2, 1))
         dt = ordered_sum(c, dt, (16, 8, 4, 2, 1))
         at = ahead_index(task, t) * 2
-        if cc == 0:
-            c["put_words"](c["part"], at, [ss.bitcast(fx.Int32), dt.bitcast(fx.Int32)])
+        if const_expr(panel is None):  # noqa: SIM102 - compile-time guard
+            if cc == 0:
+                c["put_words"](
+                    c["part"], at, [ss.bitcast(fx.Int32), dt.bitcast(fx.Int32)]
+                )
         az = z[0] * v[0] + z[1] * v[1] + z[2] * v[2] + z[3] * v[3]
         az = ordered_sum(c, az, (16, 8, 4, 2, 1))
         zz = ordered_sum(c, _square(z), (16, 8, 4, 2, 1))
         if cc == 0:
-            c["put_words"](c["cross"], at, [az.bitcast(fx.Int32), zz.bitcast(fx.Int32)])
+            if const_expr(panel is not None):
+                _store_moments(panel, at * 2, [ss, dt, az, zz])
+            else:
+                c["put_words"](
+                    c["cross"], at, [az.bitcast(fx.Int32), zz.bitcast(fx.Int32)]
+                )
     # With split polls, wave 4 gathers cross moments while wave 5
     # computes the prefix logit. Keep the same seven-term folds.
     if wave == 5:
-        spec = [(c["part"], 2 * ahead_read(k, lane), 2) for k in range(GSL)]
-        spec = spec + [(c["ahead"], (lane % 8) * 2, 2)]
-        if const_expr(not split_blocks):
-            spec = spec + [(c["cross"], 2 * ahead_read(k, lane), 2) for k in range(GSL)]
-        got = c["poll"](spec, batch=8)
+        if const_expr(panel is not None):
+            got = _poll_moments(c, panel)
+        else:
+            spec = [(c["part"], 2 * ahead_read(k, lane), 2) for k in range(GSL)]
+            spec = spec + [(c["ahead"], (lane % 8) * 2, 2)]
+            if const_expr(not split):
+                spec = spec + [
+                    (c["cross"], 2 * ahead_read(k, lane), 2) for k in range(GSL)
+                ]
+            got = c["poll"](spec, batch=8)
         ss = sum_polled(got[:7])
         dt = f32_of(got[0][1])
         for k in range_constexpr(1, 7):
@@ -265,7 +379,7 @@ def finish(c, task, ld, split_blocks=0):
         x1 = hw_exp2(peak - m)
         x2 = hw_exp2(logit - m)
         denom = x1 * den + x2
-        if const_expr(split_blocks):
+        if const_expr(split):
             if lane < 8:
                 fx.ptr_store(x1, red + lane)
                 fx.ptr_store(x2, red + 8 + lane)
@@ -289,7 +403,7 @@ def finish(c, task, ld, split_blocks=0):
                 fx.ptr_store(x2, red + 8 + lane)
                 fx.ptr_store(denom, red + 16 + lane)
                 fx.ptr_store(r, red + 24 + lane)
-    if const_expr(split_blocks):
+    if const_expr(split):
         if wave == 4:
             xspec = [(c["cross"], 2 * ahead_read(k, lane), 2) for k in range(GSL)]
             res = c["poll"](xspec, batch=8)
@@ -303,7 +417,7 @@ def finish(c, task, ld, split_blocks=0):
                 fx.ptr_store(zz, red + 48 + lane)
         gpu.barrier()
         token = tid // 32 % 8
-        if const_expr(split_blocks == 4):
+        if const_expr(split == 4):
             if wave == 6:
                 nr, ok = _combine_moments(c, red, lane)
                 if lane == 0:

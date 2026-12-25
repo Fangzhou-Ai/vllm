@@ -463,21 +463,30 @@ def test_premix_scratch_after_all_widths(monkeypatch):
     monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "")
     monkeypatch.setattr(run, "k1s_bytes", lambda k: 513 if k.tokens == 16 else 123)
     monkeypatch.setenv("K31_AR_PREMIX", "1")
+    monkeypatch.delenv("K31_UP_MXFP8", raising=False)
     owner, _, _, compiled = _install(monkeypatch, 3, widths=(16, 8))
     assert owner.premix_at == 768
     assert owner.k1s.nbytes == 768 + run.PREMIX_BYTES
+    monkeypatch.setenv("K31_UP_MXFP8", "1")
+    extended, *_ = _install(monkeypatch, 3, widths=(16, 8))
+    assert extended.k1s.nbytes == owner.k1s.nbytes + run.MOMENT_BYTES
     assert all(k.premix_at == 0 for k in compiled)
     stub, *_ = _install(monkeypatch, 3, stub=True)
     assert stub.premix_at == 0 and stub.k1s.nbytes == 123
 
     zeros = torch.zeros
+    deny = {256 + run.PREMIX_BYTES + run.MOMENT_BYTES}
 
     def no_space(*args, **kwargs):
-        if args == (256 + run.PREMIX_BYTES,):
+        if len(args) == 1 and isinstance(args[0], int) and args[0] in deny:
             raise torch.OutOfMemoryError("optional workspace")
         return zeros(*args, **kwargs)
 
     monkeypatch.setattr(torch, "zeros", no_space)
+    smaller, *_ = _install(monkeypatch, 3)
+    assert smaller.premix_at == 256
+    assert smaller.k1s.nbytes == 256 + run.PREMIX_BYTES
+    deny.add(256 + run.PREMIX_BYTES)
     fallback, *_ = _install(monkeypatch, 3)
     assert fallback.premix_at == 0 and fallback.k1s.nbytes == 123
 
@@ -2289,6 +2298,83 @@ def test_premix_reservation_and_schedule():
     assert premix.ROW_BYTES + run.NA * 8 * 2 * 8 <= premix.STRIDE
 
 
+def test_raw_moment_layout():
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import kda, premix
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.common import sync
+
+    at = 848640
+    base = replace(
+        _w2_scale_base(),
+        nblocks=8,
+        group_heads=0,
+        snapshot=1,
+        stream_states=True,
+        k1_perm=1,
+        ug_scale=1,
+        w2_scale=1,
+        w2_group=1,
+        route_grid=1,
+        final_sync=1,
+        premix_at=at,
+        mx_input=1,
+        mx_gate=1,
+    )
+    key = replace(base, up_front=2)
+    assert run.use_raw_moments(key)
+    for change in (
+        dict(up_front=1),
+        dict(snapshot=0),
+        dict(pack_column=122),
+        dict(bw=1),
+        dict(final_join=True),
+        dict(stream_states=False),
+        dict(final_sync=0),
+        dict(mx_gate=0),
+        dict(ugp=4),
+        dict(premix_at=0),
+        dict(k1_perm=0),
+    ):
+        assert not run.use_raw_moments(replace(key, **change))
+    end = at + run.PREMIX_BYTES
+    lay = run.k1s_layout(key)
+    assert lay.pop("moments") == (end, 7 * 7168)
+    assert lay == run.k1s_layout(base)
+    assert run.k1s_bytes(key) == end + run.MOMENT_BYTES
+    with pytest.raises(ValueError, match="moment scratch"):
+        run.k1s_layout(replace(key, premix_at=(1 << 31) - run.PREMIX_BYTES - 256))
+
+    # TP admission precedes graph capture. Do not touch a shorter legacy buffer.
+    buf = _aligned_bytes(end + run.MOMENT_BYTES)
+    owner = SimpleNamespace(k1s=buf, premix_at=at)
+    head = SimpleNamespace(owner=owner, layers=[1, 2, 3])
+    assert runs_mod._mx_up_key(run, head, base, 87, buf.device) == key
+    assert runs_mod._mx_up_key(run, head, base, 83, buf.device) is None
+    for bad in (
+        buf[:-1],
+        buf[:end],
+        buf.view(torch.int32),
+        _aligned_bytes(buf.numel() + 1)[1:],
+    ):
+        owner.k1s = bad
+        assert runs_mod._mx_up_key(run, head, base, 87, buf.device) is None
+
+    assert sync.SENT == -1 and sync.SENT_NAN & 0xFFFFFFFF == 0xFFC0FFC0
+    assert premix.MOMENT_BYTES == 56 * 8 * 16
+    assert [
+        t * 224 + lane * 4 + j for t in range(8) for lane in range(56) for j in range(4)
+    ] == list(range(1792))
+    slots = {
+        kda.ahead_index(task, t): (task, t) for task in range(56) for t in range(8)
+    }
+    assert sorted(slots) == list(range(448))
+    for lane in range(64):
+        for k in range(7):
+            assert slots[kda.ahead_read(k, lane)] == (7 * (lane // 8) + k, lane % 8)
+
+
 def test_compact_inter_layout():
     from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import premix
     from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
@@ -2686,6 +2772,7 @@ def test_k2_mx_early_guards(monkeypatch):
             assert not run.use_compact_inter(replace(up, route_grid=0))
             assert not (compact and run.use_inter_prefetch(up))
             assert run.use_shared_w13_scales(up) == (compact and nb == 8)
+            assert run.use_raw_moments(up) == (compact and nb == 8)
             assert run.use_late_w13_tail(up) == (compact and nb == 4)
             assert not run.use_late_w13_tail(replace(up, k1_perm=0))
             assert not run.use_late_w13_tail(replace(up, bw=1))
@@ -2704,7 +2791,13 @@ def test_k2_mx_early_guards(monkeypatch):
             assert not run.can_mx_up(replace(up, premix_at=0))
             assert not run.can_mx_up(replace(up, mx_gate=0))
             assert not run.can_mx_up(replace(up, final_sync=1 - up.final_sync))
-            assert run.k1s_layout(up) == run.k1s_layout(packed)
+            layout = run.k1s_layout(up)
+            if compact and nb == 8:
+                assert layout.pop("moments") == (
+                    up.premix_at + run.PREMIX_BYTES,
+                    run.MOMENT_BYTES,
+                )
+            assert layout == run.k1s_layout(packed)
             assert run.k2_key(up) == run.k2_key(packed)
         assert run.k1s_layout(k) == run.k1s_layout(packed)
         assert run.k2_key(k) == run.k2_key(packed)
