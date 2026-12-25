@@ -104,6 +104,8 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ranks import sum_partials
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.sync import (
+    _spin,
+    _tag_tree,
     poll_sent,
     poll_sent4,
     publish,
@@ -1845,11 +1847,24 @@ def _ug_wave(c, gv, uv, tt, k, g, col, live):
     wave_pk = pk_fp4_f32(fx.Int32(0), v, xshfl(v, 1), wave_scale, 0)
     wave_pk = wave_pk | (xshfl(wave_pk, 2) << 8)
     wave_pk = wave_pk | (xshfl(wave_pk, 4) << 16)
-    if live & (col % 8 == 0):
-        wave_pick = tt * TOPK + k
-        c["put_words"](c["inter"], wave_pick * 48 + g * 4 + col // 8, [wave_pk])
-        if col == 0:
-            c["put"](c["isc"], _isc_index(c, wave_pick, g), code)
+    if const_expr(c.get("compact_inter", False)):
+        pick = tt * TOPK + k
+        ix = _isc_index(c, pick, g) * 4 + col // 8
+        p = rsrc(c["inter_data"])
+        # XOR maps eight E2M1 negative zeros to the all-ones marker.
+        # Canonicalize just that packet to eight positive zeros.
+        y = wave_pk ^ INTER_XOR
+        word = (y == fx.Int32(-1)).select(fx.Int32(INTER_XOR), y)
+        if live & (col % 8 == 0):
+            bo.buffer_store(word, p, ix, cache_modifier=CM_DEV)
+            if col == 0:
+                c["put"](c["isc"], _isc_index(c, pick, g), code)
+    else:
+        if live & (col % 8 == 0):
+            wave_pick = tt * TOPK + k
+            c["put_words"](c["inter"], wave_pick * 48 + g * 4 + col // 8, [wave_pk])
+            if col == 0:
+                c["put"](c["isc"], _isc_index(c, wave_pick, g), code)
 
 
 def _ug_scale_byte(sw, pack, i, st, rg):
@@ -2051,12 +2066,80 @@ def _inter_specs(c):
     ]
 
 
+INTER_XOR = 0x77777777
+
+
+def _compact_inter(c):
+    """Gather the three 128-column tiles in W2 order, one vector per K block.
+
+    Each payload word is single-writer and starts at the all-ones marker.
+    Check all twelve independently, plus the three ordinary scale tags.
+    A 16-byte read can see a partially published block.
+    """
+    tid, mb = c["tid"], c["mb"]
+    assert ip_row(c) == 52 and c["S"] == 8 and THREADS == 512
+
+    def load_all():
+        words = []
+        for i in range(W2_STEPS):
+            v = fx.Vector(
+                bo.buffer_load(
+                    rsrc(c["inter_data"]),
+                    4 * (tid + THREADS * i),
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
+                )
+            )
+            words.extend([v[j] for j in range(4)])
+        for i in range(W2_STEPS):
+            h = fx.Vector(
+                bo.buffer_load(
+                    rsrc(c["isc"].value),
+                    2 * (tid + THREADS * i),
+                    vec_width=2,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
+                )
+            )
+            words.extend([h[0], h[1]])
+        return fx.Vector.from_elements(words, fx.Int32)
+
+    def pending(v):
+        mx = _tag_tree([v[i] for i in range(12)], "v_max3_u32")
+        bad = mx == fx.Int32(-1)
+        return bad | (v[13] != mb.tag) | (v[15] != mb.tag) | (v[17] != mb.tag)
+
+    v = _spin(
+        load_all,
+        pending,
+        mb.health,
+        mb.alarm,
+        mb.region_ids.get("inter", -1),
+        tid * 4,
+        mb.tag,
+    )
+    base = c["interq"]
+    for i in range_constexpr(W2_STEPS):
+        at = (tid >> 2) * 52 + (tid & 3) * 4 + i * 16
+        payload = fx.Vector.from_elements(
+            [v[4 * i + j] ^ INTER_XOR for j in range(4)], fx.Int32
+        )
+        fx.ptr_store(payload, base + at)
+    codes = v[12] | (v[14] << 8) | (v[16] << 16)
+    fx.ptr_store(codes, base + ((tid >> 2) * 52 + 48 + (tid & 3)))
+
+
 @traced
 def _packed_inter(c, initial=None):
     """Load all tagged activations, packing three scales into the row padding."""
     tid = c["tid"]
     assert c["S"] == 8 and ip_row(c) == 52 and THREADS == 8 * TOPK * 4
     assert W2_STEPS == 3 and UG_GROUPS == 12
+    if const_expr(c.get("compact_inter", False)):
+        assert initial is None
+        _compact_inter(c)
+        return
     # One lane reads the three codes for (pick, K block). Keep a tag on
     # every payload word and every scale until after the full batch poll.
     got = c["poll"](_inter_specs(c), batch=9, initial=initial)

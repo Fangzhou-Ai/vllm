@@ -2289,6 +2289,49 @@ def test_premix_reservation_and_schedule():
     assert premix.ROW_BYTES + run.NA * 8 * 2 * 8 <= premix.STRIDE
 
 
+def test_compact_inter_layout():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import premix
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
+
+    assert premix.ROW_BYTES + 7168 <= premix.INTER_OFFSET
+    assert premix.INTER_OFFSET + 6144 * 4 == premix.STRIDE
+    # After the header drains, every producer must see a fresh marker.
+    clear = [
+        ((t * 3 + j) * 64 + lane) * 4 + k
+        for t in range(8)
+        for j in range(3)
+        for lane in range(64)
+        for k in range(4)
+    ]
+    assert clear == list(range(6144))
+    stored = {}
+    for pick in range(128):
+        for g in range(12):
+            at = moe._isc_index({"pack_down": True}, pick, g)
+            for j in range(4):
+                stored[at * 4 + j] = pick * 52 + g * 4 + j
+    assert sorted(stored) == clear
+    for tid in range(512):
+        for step in range(3):
+            at = (tid >> 2) * 52 + (tid & 3) * 4 + step * 16
+            for j in range(4):
+                assert stored[(tid + 512 * step) * 4 + j] == at + j
+
+
+def test_compact_inter_escapes_only_negative_zeros():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
+
+    # Each E2M1 nibble in 0x88888888 represents negative zero.
+    marker = 0xFFFFFFFF
+    assert marker ^ moe.INTER_XOR == 0x88888888
+    for word in (0, 0x88888888, 0x88888887, 0x88888889, marker):
+        encoded = word ^ moe.INTER_XOR
+        if encoded == marker:
+            encoded = moe.INTER_XOR
+        assert encoded != marker
+        assert encoded ^ moe.INTER_XOR == (0 if word == 0x88888888 else word)
+
+
 def test_c1_inter_poll_layout():
     from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
 
@@ -2635,6 +2678,11 @@ def test_k2_mx_early_guards(monkeypatch):
             up = replace(packed, up_front=mode)
             expected = mode == 2 and nb in (4, 6) and col == -1
             assert run.use_inter_prefetch(up) == expected
+            compact = mode == 2 and nb == 8 and col == -1
+            assert run.use_compact_inter(up) == compact
+            assert not run.use_compact_inter(replace(up, premix_at=0))
+            assert not run.use_compact_inter(replace(up, bw=1))
+            assert not run.use_compact_inter(replace(up, mx_gate=0))
             assert not run.use_inter_prefetch(packed)
             assert not run.use_inter_prefetch(replace(up, mx_gate=0))
             assert run.can_mx_up(up) == (mode == 2 or (nb in (4, 8) and col == -1))

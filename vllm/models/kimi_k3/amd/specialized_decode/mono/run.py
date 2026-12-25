@@ -1118,6 +1118,18 @@ def _mx_up_tail(key: RunBuild) -> bool:
     )
 
 
+def use_compact_inter(key: RunBuild) -> bool:
+    """One private activation tile per K2 seam, inside premix padding."""
+    return bool(
+        key.up_front == 2
+        and not key.bw
+        and key.nblocks == 8
+        and key.pack_column == -1
+        and use_ug_stream(key)
+        and can_mx_up(key)
+    )
+
+
 def use_inter_prefetch(key: RunBuild) -> bool:
     """Overlap the first INTER check with the last three W2 slots."""
     return bool(
@@ -2983,7 +2995,16 @@ def ahead_entry(env, key, bid, tid, appended=False):
         if seam < 7:
             ptr = env["k1s"] + fx.Int64(key.premix_at + seam * premix.STRIDE)
             premix.prepare(
-                a, env["red"], ahead, mb.put_words, bid % 8, tid % 64, tid // 64, n, ptr
+                a,
+                env["red"],
+                ahead,
+                mb.put_words,
+                bid % 8,
+                tid % 64,
+                tid // 64,
+                n,
+                ptr,
+                use_compact_inter(key),
             )
         else:
             kda.ahead_static(
@@ -3538,7 +3559,9 @@ def build(key: RunBuild):
         + ("_aux" if key.snapshot else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (
-            f"_i2j{key.premix_at // 256:x}"
+            f"_r2j{key.premix_at // 256:x}"
+            if use_compact_inter(key)
+            else f"_i2j{key.premix_at // 256:x}"
             if use_inter_prefetch(key)
             else f"_u{key.up_front}j{key.premix_at // 256:x}"
             if key.up_front and not key.bw
@@ -3857,6 +3880,11 @@ def build(key: RunBuild):
             c["ug_scale"] = key.ug_scale
             c["w2_scale"] = key.w2_scale
             c["w2_group"] = key.w2_group
+            if const_expr(use_compact_inter(key)):
+                c["compact_inter"] = True
+                c["inter_data"] = k1s + fx.Int64(
+                    key.premix_at + (2 * li) * premix.STRIDE + premix.INTER_OFFSET
+                )
             c["inter_prefetch"] = use_inter_prefetch(key)
             c["ug_interleave"] = mx_schedule(key) == 4
             c["ct_panel"] = mx_schedule(key) == 8

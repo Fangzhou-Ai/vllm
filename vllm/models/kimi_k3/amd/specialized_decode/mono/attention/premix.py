@@ -61,11 +61,26 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.sync import publish
 # A private FP32 tile followed by 56 x 8 pairs of tagged FP32 moments.
 ROW_BYTES = 8 * HIDDEN * 4
 STRIDE = 1 << 18
-assert ROW_BYTES + 56 * 8 * 2 * 8 <= STRIDE
+# A 24 KiB tile after the moments holds one copy of each routed activation.
+INTER_OFFSET = STRIDE - 128 * 48 * 4
+assert ROW_BYTES + 56 * 8 * 2 * 8 <= INTER_OFFSET
+assert INTER_OFFSET % 256 == 0
 
 
 @traced
-def prepare(a, red, ahead, put_words, t, lane, wave, nb, baseptr):
+def prepare(a, red, ahead, put_words, t, lane, wave, nb, baseptr, compact_inter=False):
+    if const_expr(compact_inter):  # noqa: SIM102 - compile-time guard
+        # One distinct tile per seam, rearmed by the eight static token CTAs.
+        # The drain below precedes all eight tagged ahead messages. Dynamic
+        # K2 workers acquire all eight before publishing the router input.
+        if wave == 7:
+            for j in range_constexpr(3):
+                bo.buffer_store(
+                    fx.Vector.filled(4, -1, fx.Int32),
+                    rsrc(baseptr),
+                    INTER_OFFSET // 4 + ((t * 3 + j) * 64 + lane) * 4,
+                    cache_modifier=CM_DEV,
+                )
     # Static logits with existing source order. Keep the raw operands live.
     cols = [ar8_col(wave, lane, it) for it in range(2)]
     vals = [[fx.Vector.filled(4, 0, fx.Int32) for it in range(2)] for src in range(nb)]
