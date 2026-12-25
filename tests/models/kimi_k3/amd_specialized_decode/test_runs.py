@@ -1870,8 +1870,8 @@ def test_c1_moment_and_latent_poll_schedules():
     )
     for nb in range(1, 9):
         k = replace(base, nblocks=nb, group_heads=int(nb <= 6), snapshot=int(nb >= 7))
-        assert run.use_moment_poll(k) == (nb in (4, 8))
-        assert run.use_latent_poll(k) == (nb == 4)
+        assert run.use_moment_poll(k) == (nb in (4, 7, 8))
+        assert run.use_latent_poll(k) == (nb in (4, 7))
     for column in (-1, 78):
         k = replace(base, pack_column=column)
         assert run.use_moment_poll(k)
@@ -1886,6 +1886,64 @@ def test_c1_moment_and_latent_poll_schedules():
     ):
         assert not run.use_moment_poll(other)
         assert not run.use_latent_poll(other)
+
+
+def test_paired_pv_schedule():
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    base = replace(
+        _w2_scale_base(),
+        stream_states=True,
+        k1_perm=1,
+        ug_scale=1,
+        w2_scale=1,
+        w2_group=1,
+        route_grid=1,
+    )
+    for nb in range(1, 9):
+        k = replace(
+            base,
+            nblocks=nb,
+            group_heads=int(nb <= 6),
+            snapshot=int(nb >= 7),
+            final_sync=int(nb in (4, 7, 8)),
+        )
+        assert run.use_moment_poll(k) == (nb in (2, 3, 4, 5, 6, 7, 8))
+        assert run.use_latent_poll(k) == (nb in (2, 3, 4, 5, 6, 7))
+        enabled = nb in (1, 2, 3, 5, 6, 8)
+        assert run.use_paired_pv(k) == enabled
+        for other in (
+            replace(k, bw=1, group_heads=0),
+            replace(k, join=1),
+            replace(k, final_sync=1 - k.final_sync),
+            replace(k, route_grid=0),
+            replace(k, w2_group=0),
+            replace(k, k1_perm=0),
+        ):
+            assert not run.use_paired_pv(other)
+
+
+def test_paired_pv_lane_order():
+    # Each 16-lane row starts with four columns per fragment.
+    # Swap row 1 of each even fragment with row 0 of the next
+    # fragment, and likewise for rows 3 and 2.
+    for wave in range(4):
+        got = {}
+        for pair in range(4):
+            start = wave * 128 + pair * 32
+            left = [list(range(start + 4 * g, start + 4 * g + 4)) for g in range(4)]
+            right = [[x + 16 for x in group] for group in left]
+            for g in (0, 2):
+                left[g + 1], right[g] = right[g], left[g + 1]
+            for g in range(4):
+                col = start + (g % 2) * 16 + (g // 2) * 8
+                assert col % 8 == 0
+                for i, x in enumerate(left[g] + right[g]):
+                    assert col + i not in got
+                    got[col + i] = x
+        assert got == {i: i for i in range(wave * 128, (wave + 1) * 128)}
 
 
 def test_c1_w2_group_ownership_and_offsets():

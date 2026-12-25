@@ -101,7 +101,11 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.dsa_fold import (
     LG_POS,
     fold_word,
 )
-from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import CM_DEV, traced
+from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
+    CM_DEV,
+    permlane_swap,
+    traced,
+)
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
     BLOCKS,
     KernelAbi,
@@ -313,12 +317,26 @@ def _shadow(c, key: DsaAttnBuild, v):
         rocdl.s_barrier()
 
 
+def _partial_values(fragment, inv_l, has_l, pull):
+    ov = Vec(fragment)
+    of = Vec.from_elements([fx.Float32(ov[j]) * inv_l for j in range(4)], fx.Float32)
+    if pull:
+        # A fully masked tile must return +0 even if an unused cache
+        # row contained non-finite data.
+        of = Vec.from_elements(
+            [has_l.select(fx.Float32(of[j]), fx.Float32(0.0)) for j in range(4)],
+            fx.Float32,
+        )
+    return of
+
+
 @traced
 def _body(c, key: DsaAttnBuild, v):
     """The stock kernel's body over item v's slice, waves 0 .. 3."""
     H, S, G = key.heads, key.tokens, key.groups
     has_invalid = key.has_invalid
     a = c["args"]
+    pair_pv = a.get("pair_pv", False)
     tid = fx.Int32(c["tid"])
     w = _readfirstlane(tid // 64)
     lane = tid % 64
@@ -713,31 +731,44 @@ def _body(c, key: DsaAttnBuild, v):
     pr = sj * S + qi
     if const_expr(G > 1):
         pr = pr * G + gi
-    o_elem = (pr * H + h_safe) * KVL + w * 128 + 4 * g
-    for dc in range_constexpr(8):
-        ov = Vec(fin[2 + dc])
-        of = Vec.from_elements([fx.Float32(ov[jj]) * inv_l for jj in range(4)],
-                               fx.Float32)  # fmt: skip
-        if const_expr(key.pull):
-            # A completely masked tile must return +0 even if an unused
-            # cache row contained non-finite data.
-            of = Vec.from_elements(
-                [has_l.select(fx.Float32(of[j]), fx.Float32(0.0)) for j in range(4)],
-                fx.Float32,
-            )
-        if const_expr(key.part_fp32):
-            val = of.bitcast(fx.Int32)
+    if const_expr(pair_pv):
+        assert key.pull and not key.part_fp32 and not key.standalone
+        assert (H, S, G, KVL) == (12, 8, 1, 512)
+        # A lane has four BF16 values per fragment. Swap odd and even
+        # 16-lane rows within a half-wave to join neighboring fragments.
+        # The low four lane bits still select the head, including padding.
+        for pi in range_constexpr(4):
+            halves = []
+            for di in range_constexpr(2):
+                of = _partial_values(fin[2 + pi * 2 + di], inv_l, has_l, True)
+                halves.append(of.to(fx.BFloat16).bitcast(fx.Int32))
+            a0, b0 = permlane_swap(16, halves[0][0], halves[1][0])
+            a1, b1 = permlane_swap(16, halves[0][1], halves[1][1])
+            packed = Vec.from_elements([a0, a1, b0, b1], fx.Int32)
+            col = (g % 2) * 16 + (g // 2) * 8
+            offset = (pr * H + h_safe) * KVL + w * 128 + pi * 32 + col
 
-            def _st(_v=val, _off=o_elem + dc * 16):
+            def _store_pair(_v=packed, _off=offset // 2):
                 o_t.store(_off, _v, vec_size=4)
 
-        else:
-            val = of.to(fx.BFloat16).bitcast(fx.Int32)
+            _guarded(h_ok, _store_pair)
+    else:
+        o_elem = (pr * H + h_safe) * KVL + w * 128 + 4 * g
+        for dc in range_constexpr(8):
+            of = _partial_values(fin[2 + dc], inv_l, has_l, key.pull)
+            if const_expr(key.part_fp32):
+                val = of.bitcast(fx.Int32)
 
-            def _st(_v=val, _off=(o_elem + dc * 16) // 2):
-                o_t.store(_off, _v, vec_size=2)
+                def _st(_v=val, _off=o_elem + dc * 16):
+                    o_t.store(_off, _v, vec_size=4)
 
-        _guarded(h_ok, _st)
+            else:
+                val = of.to(fx.BFloat16).bitcast(fx.Int32)
+
+                def _st(_v=val, _off=(o_elem + dc * 16) // 2):
+                    o_t.store(_off, _v, vec_size=2)
+
+            _guarded(h_ok, _st)
 
     # Natural-log LSE of softmax_scale * q.k over the unmasked keys; -inf when
     # there is none.

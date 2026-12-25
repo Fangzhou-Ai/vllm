@@ -953,14 +953,28 @@ def use_moment_poll(key: RunBuild) -> bool:
         and use_ug_epi(key)
         and use_k1_perm(key)
         and can_route_grid(key)
-        and key.final_sync == 1
-        and key.nblocks in (4, 8)
+        and key.nblocks in (2, 3, 4, 5, 6, 7, 8)
+        and key.final_sync == int(key.nblocks in (4, 7, 8))
+    )
+
+
+def use_paired_pv(key: RunBuild) -> bool:
+    """Use 16-byte stores for the BF16 DSA value partials on C1 joins."""
+    return bool(
+        key.join == 2
+        and not key.bw
+        and key.route_grid == key.w2_group == key.w2_scale == key.ug_scale == 1
+        and use_ug_epi(key)
+        and use_k1_perm(key)
+        and can_route_grid(key)
+        and key.nblocks in (1, 2, 3, 5, 6, 8)
+        and key.final_sync == int(key.nblocks in (4, 7, 8))
     )
 
 
 def use_latent_poll(key: RunBuild) -> bool:
     """Split SHP and LN readiness only on validated schedules."""
-    return use_moment_poll(key) and key.nblocks == 4
+    return use_moment_poll(key) and key.nblocks in (2, 3, 4, 5, 6, 7)
 
 
 def attn_vals_words(key: RunBuild) -> int:
@@ -2657,6 +2671,7 @@ def dsa_entry(env, key):
     if bid >= cta0:
         dargs = {
             "q": p(6),
+            "pair_pv": use_paired_pv(key),
             "stride_q": k2.dsa.NH * k2.dsa.ENTRY,
             "stride_qh": k2.dsa.ENTRY,
             "kv": p(7),
@@ -3094,7 +3109,9 @@ def build(key: RunBuild):
         + ("_aux" if key.snapshot else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (
-            "_mw5"
+            "_pv2"
+            if use_paired_pv(key)
+            else "_mw5"
             if use_latent_poll(key)
             else "_mw1"
             if use_moment_poll(key)
