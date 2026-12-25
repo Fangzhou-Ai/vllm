@@ -1123,7 +1123,7 @@ def use_compact_inter(key: RunBuild) -> bool:
     return bool(
         key.up_front == 2
         and not key.bw
-        and key.nblocks == 8
+        and key.nblocks in (4, 8)
         and key.pack_column == -1
         and use_ug_stream(key)
         and can_mx_up(key)
@@ -1145,7 +1145,7 @@ def use_inter_prefetch(key: RunBuild) -> bool:
     return bool(
         key.up_front == 2
         and not key.bw
-        and key.nblocks in (4, 6)
+        and key.nblocks == 6
         and key.pack_column == -1
         and use_ug_stream(key)
         and can_mx_up(key)
