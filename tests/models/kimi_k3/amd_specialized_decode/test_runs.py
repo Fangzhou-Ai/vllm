@@ -2857,6 +2857,24 @@ def test_w2_row_ownership():
             assert (total + bid) // 256 == (total + row) // 256
 
 
+def test_w2_short_workers():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    assert run.BLOCKS == 256 and run.k2b.DOWN_TASKS == 224
+    assert run.k2b.UG_GROUPS == 12
+    for interleaved in (False, True):
+        c = {"ug_interleave": interleaved}
+        for count in range(16, 129):
+            total = count * 12
+            depth = (total + 255) // 256
+            for bid in range(256):
+                start = run.first_ug_task(c, bid)
+                short = len(range(start, total, 256)) < depth
+                expected = short and count >= 40 and 32 <= bid < 224
+                assert run.w2_short_worker(bid, bid, count) == expected
+                assert not run.w2_short_worker(bid, bid ^ 224, count)
+
+
 def test_staggered_o_layout():
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
 
@@ -2983,6 +3001,9 @@ def test_k2_mx_early_guards(monkeypatch):
             assert run.use_raw_moments(up) == (compact and nb == 8)
             assert run.use_w2_swap(up) == (compact and nb == 8)
             assert run.use_staggered_o(up) == (compact and nb == 3)
+            assert run.use_w2_pacing(up) == (compact and nb == 4)
+            assert not run.use_w2_pacing(replace(up, final_sync=0))
+            assert not run.use_w2_pacing(replace(up, w2_group=0))
             for change in (
                 {"omap": 0},
                 {"group_heads": 0},

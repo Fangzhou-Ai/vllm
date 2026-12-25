@@ -1214,6 +1214,16 @@ def use_batched_mx_x(key: RunBuild) -> bool:
     return mx_schedule(key) == 4 and use_late_w13_tail(key)
 
 
+def use_w2_pacing(key: RunBuild) -> bool:
+    """Only grouped W2 following the four-block batched activation loads."""
+    return bool(
+        use_batched_mx_x(key)
+        and key.w2_group
+        and key.opt & k2.OPT_DOWN_STREAM
+        and key.opt & k2.OPT_H_LATE
+    )
+
+
 def use_inter_prefetch(key: RunBuild) -> bool:
     """Overlap the first INTER check with the last three W2 slots."""
     return bool(
@@ -2720,6 +2730,31 @@ def swap_w2_row(bid, total):
     return (cut <= 16) & alternate
 
 
+def w2_short_worker(bid, row, nt):
+    """True for early W2 workers that miss the last round of W13.
+
+    Twelve tasks per expert, 256 workgroups and a permutation within
+    each quartet leave a contiguous prefix of workgroups one round
+    short. A full last round gives a zero cutoff. Keep the H producers
+    and any reassigned rows on their original schedule.
+    """
+    cut = (1536 - nt * 12) & 255
+    return (nt >= 40) & (bid >= 32) & (bid < 224) & (bid < cut) & (bid == row)
+
+
+@traced
+def pace_w2(bid, row, nt):
+    # Stagger the first five W2 slots while the last W13 products are
+    # still streaming. Neither the delay nor its duration orders memory.
+    if w2_short_worker(bid, row, nt):
+        rocdl.sched_barrier(0)
+        if (bid & 8) == 0:
+            rocdl.s_sleep(16)
+        else:
+            rocdl.s_sleep(32)
+        rocdl.sched_barrier(0)
+
+
 @traced
 def k2_body(c, key):
     """K2 of the layer (``layer.build``'s kernel body for a KDA layer, its
@@ -2901,6 +2936,8 @@ def k2_body(c, key):
     if const_expr(use_w2_swap(key)):
         down_bid = swap_w2_row(bid, total).select(bid ^ 224, bid)
     if down_bid < k2b.DOWN_TASKS:
+        if const_expr(use_w2_pacing(key)):
+            pace_w2(bid, down_bid, nt)
         if const_expr(key.opt & k2.OPT_DOWN_STREAM and s <= 8):
             dops = k2b.down_win_loads(c, down_bid, nt)
         else:
@@ -3859,7 +3896,7 @@ def build(key: RunBuild):
         + (f"_join{key.join}" if key.join else "")
         + ("_sdp1" if use_sd_pair(key) else "")
         + ("_aux" if key.snapshot else "")
-        + ("_bx" if use_batched_mx_x(key) else "")
+        + ("_bp" if use_w2_pacing(key) else "_bx" if use_batched_mx_x(key) else "")
         + ("_fo" if key.owner_final else "")
         + ("_oc" if key.owner_final and use_staggered_o(key) else "")
         + ("_os" if not key.owner_final and use_staggered_o(key) else "")
