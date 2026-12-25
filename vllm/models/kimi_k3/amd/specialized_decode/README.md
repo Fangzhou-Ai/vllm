@@ -762,6 +762,21 @@ eight blocks with a snapshot. These reduced P90 in isolated TP8 trials.
 Six blocks regressed by 2.44 µs per four-layer launch. Block writes and
 the first and final specialized groups keep their existing schedules.
 
+### Optional eight-wave router on MI355X
+
+Set `K31_ROUTE_GRID=1` on all eight ranks before loading to score two
+experts per lane. This option is off by default. It requires an unshifted,
+non-writing WC1 join and four router partials (RLOGP).
+The one- and two-block layouts lack room for the partials and retain
+the original router. `K31_FINAL_SYNC=1` remains independent.
+
+The kernel compacts candidates in increasing expert ID order. Rows
+with more than 64 candidates repeat the original full selection. Ties
+still favor lower expert IDs and the sigmoid sum stays in rank order.
+Startup lists admitted DSA groups. Their kernel names use `_qv1` in
+place of `_rx1` while retaining `_bs1` or `_wc1`. If any rank fails
+admission or compilation, all ranks retain the existing fallback order.
+
 ### Packed W2 contributions on MI355X
 
 For the TP8 C1 inline join with packed W2 streaming, AttnRes lookahead,

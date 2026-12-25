@@ -548,6 +548,8 @@ class RunBuild:
     w2_scale: int = field(default=0, kw_only=True)
     # Runtime-only. Let UP senders overlap the next FINAL receive.
     final_sync: int = field(default=0, kw_only=True)
+    # TP-agreed paired router loads and compaction, only for C1 WC1.
+    route_grid: int = field(default=0, kw_only=True)
     # Restrict the W13 epilogue to complete active 32-lane token groups.
     ug_epi: int = field(default=0, kw_only=True)
     # Keep up to five W2 experts in flight per wave on the same C1 join.
@@ -628,6 +630,8 @@ class RunBuild:
             raise ValueError("KDA w2_scale requires 0 or 1 with packed W13")
         if self.final_sync not in (0, 1) or (self.final_sync and not self.w2_scale):
             raise ValueError("KDA final_sync requires 0 or 1 with packed W2")
+        if self.route_grid not in (0, 1) or (self.route_grid and not self.w2_scale):
+            raise ValueError("KDA route_grid requires 0 or 1 with packed W2")
         if self.ug_epi not in (0, 1):
             raise ValueError("KDA ug_epi must be 0 or 1")
         if self.w2_five not in (0, 1):
@@ -884,6 +888,11 @@ def can_overlap_final(key: RunBuild) -> bool:
         and key.kdr == key.tab == key.handoff == key.dma_in == 1
         and not (key.ent or key.cflag or key.xnap)
     )
+
+
+def can_route_grid(key: RunBuild) -> bool:
+    """Match the non-writing WC1 joins. Overflow rereads all four RLOGP parts."""
+    return can_overlap_final(key) and k2.k2_rlogp(k2_key(key))
 
 
 def drain_before_final(bid, rank):
@@ -2049,7 +2058,9 @@ def k2_body(c, key):
             stamp(on, tls, tid, 13)
         for rr in range_constexpr((s + NA - 1) // NA):
             if bid + NA * rr < s:
-                if const_expr(rlogp and bool(waits_of(key) & 1)):
+                if const_expr(key.route_grid):
+                    k2b.route_grid(c, bid + NA * rr)
+                elif const_expr(rlogp and bool(waits_of(key) & 1)):
                     # (layer.OPT_WAITS) the bias loads before the parts' poll
                     bias_v = k2b.route_bias(c)
                     k2b.route_parts(c, bid + NA * rr)
@@ -2931,6 +2942,14 @@ def build(key: RunBuild):
         assert (k2b.UP_TASKS, k2b.UP_N, k2b.ROWS, NA, COLS) == (56, 896, 16, 56, 128)
         assert gemv.token_tiles(s, gemv.tile_rows(k2b.LAT)) == [(0, 8)]
         fold_suffix = "_bs1"
+    if key.route_grid:
+        if not can_route_grid(key):
+            raise ValueError(
+                "KDA route_grid requires a non-writing WC1 join with RLOGP"
+            )
+        assert (s, L, TP_, THREADS, WAVES) == (8, 8, 8, 512, 8)
+        assert (k2b.E, k2b.TOPK, k2b.R_PARTS) == (896, 16, 4)
+        assert lds_bytes(RedF) >= (THREADS + WAVES) * 4
     if k1_stream:
         assert predecode and key.reorder and key.std and key.kda0 == 0
         assert (s, L, kda.PER_WAVE, WAVES, THREADS) == (8, 8, 7, 8, 512)
@@ -2994,7 +3013,9 @@ def build(key: RunBuild):
         + (f"_xp{key.xpad}" if key.xpad else "")
         + (f"_wt{waits_of(key)}" if waits_of(key) else "")
         + (
-            "_rx1"
+            "_qv1"
+            if key.route_grid
+            else "_rx1"
             if route_radix
             else "_rv1"
             if route_vote

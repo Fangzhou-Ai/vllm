@@ -975,6 +975,151 @@ def stage_route(c, t, bias_v=None):
     gpu.barrier()
 
 
+def route_grid_pair(wave, lane):
+    """First expert of an active pair in source-rank order."""
+    return wave * (E // TP) + lane * 2
+
+
+def _grid_values(got, j, bias):
+    lg = f32_of(got[0][j])
+    for part in range_constexpr(1, 4):
+        lg = lg + f32_of(got[part][j])
+    sg = hw_rcp(fx.Float32(1.0) + hw_exp2(lg * fx.Float32(-LOG2E)))
+    sc = sg + bias
+    return _okey((sc == sc).select(sc, fx.Float32(-3.0e38))), sg
+
+
+def _grid_position(mask, prior):
+    low = llvm.call_intrinsic(
+        T.i32,
+        "llvm.amdgcn.mbcnt.lo",
+        [as_ir_value(fx.Int32(mask)), as_ir_value(fx.Int32(prior))],
+        [],
+        [],
+    )
+    return fx.Int32(
+        llvm.call_intrinsic(
+            T.i32,
+            "llvm.amdgcn.mbcnt.hi",
+            [as_ir_value(fx.Int32(mask >> 32)), low],
+            [],
+            [],
+        )
+    )
+
+
+def _grid_limits(red, wave):
+    # Counts above red[0:512] stay live across fast-path compaction.
+    # On overflow, route_parts finishes with a barrier before stage_route
+    # reuses these words for inactive payloads.
+    parts = [
+        fx.Vector(
+            fx.ptr_load(
+                red + (THREADS + 4 * i), result_type=fx.Vector.make_type(4, fx.Float32)
+            )
+        )
+        for i in range(2)
+    ]
+    count = [parts[w // 4][w % 4].bitcast(fx.Int32) for w in range(8)]
+    total = count[0]
+    base = fx.Int32(0)
+    for w in range(1, 8):
+        base = (wave == w).select(total, base)
+        total = total + count[w]
+    return uniform(base), uniform(total)
+
+
+def _grid_entry(red, dst, key, e, sg):
+    fx.ptr_store(key.bitcast(fx.Float32), red + dst)
+    p = fx.Vector.from_elements([e.bitcast(fx.Float32), sg], fx.Float32)
+    fx.ptr_store(p, red + vote_payload(dst))
+
+
+@traced
+def _grid_finish(c, t, lane, red, n_c):
+    # Same <=32 / >32 dispatch as stage_route. The first n_c words
+    # are compacted in ascending expert order. Remaining keys are zero.
+    q = (n_c <= 32).select(fx.min(lane % 32, n_c - 1), fx.min(lane, n_c - 1))
+    mki = fx.ptr_load(red + q).bitcast(fx.Int32)
+    mk = fx.Uint32(mki)
+    pair = fx.Vector(
+        fx.ptr_load(
+            red + vote_payload(q), result_type=fx.Vector.make_type(2, fx.Float32)
+        )
+    )
+    me = pair[0].bitcast(fx.Int32)
+    ms = (pair[1] == pair[1]).select(pair[1], fx.Float32(0.0))
+    rank = fx.Int32(0)
+    if unlikely(n_c > 32):
+        rank = _rank_positions(mki, mk, lane, n_c)
+    else:
+        rank = _paired_vote(mk, lane, red)
+    _route_out(c, t, red, (lane < n_c) & (rank < TOPK), rank, me, ms)
+
+
+@traced
+def route_grid(c, t):
+    """One wave per source rank. Each lane sums two experts in part order.
+
+    The 56 stripe maxima cover disjoint sets of 16 experts. The upper
+    prefix of the sixteenth stripe maximum is a lower bound on the full
+    top-16 threshold, so ties must survive until the exact vote.
+    """
+    lane, wave, tid = c["lane"], c["wave"], c["tid"]
+    red = c["red"]
+    # Inactive lanes repeat the final aligned pair and contribute no vote.
+    e = route_grid_pair(wave, fx.min(lane, 55))
+    bias = fx.Vector(
+        bo.buffer_load(rsrc(c["args"]["bias"]), e, vec_width=2, dtype=T.f32)
+    )
+    r = e - wave * (E // TP)
+    specs = [
+        (c["rlogp_own"], rlogp_pair(wave, part, c["S"], t, r), 2) for part in range(4)
+    ]
+    got = c["poll"](specs, batch=4)
+    k0, s0 = _grid_values(got, 0, bias[0])
+    k1, s1 = _grid_values(got, 1, bias[1])
+    live = lane < 56
+    hi = (fx.Int32((k0 > k1).select(k0, k1)) >> 16) & 65535
+    fx.ptr_store(live.select(hi, fx.Int32(0)).bitcast(fx.Float32), red + tid)
+    gpu.barrier()
+    # All waves reconstruct the same 56 maxima and eight zeroes.
+    maxima = [fx.ptr_load(red + (64 * w + lane)).bitcast(fx.Int32) for w in range(8)]
+    high = maxima[0]
+    for w in range_constexpr(1, 8):
+        high = fx.max(high, maxima[w])
+    lower = _route_coarse(fx.Uint32(high) << 16)
+    keep0 = live & (k0 >= lower)
+    keep1 = live & (k1 >= lower)
+    b0, b1 = ballot(keep0), ballot(keep1)
+    n = popcount(b0) + popcount(b1)
+    prior = _grid_position(b1, _grid_position(b0, 0))
+    if lane == 0:
+        fx.ptr_store(n.bitcast(fx.Float32), red + (THREADS + wave))
+    gpu.barrier()
+    base, n_c = _grid_limits(red, wave)
+    if unlikely((n_c > 64) | (n_c < 16)):
+        # CTA-uniform. RLOGP remains live until this row publishes its picks.
+        route_parts(c, t)
+        stage_route(c, t)
+    else:
+        # No overflow addresses are formed before the CTA-wide guard.
+        # Two mbcnt operations count both members of each earlier pair.
+        pos = base + prior
+        if keep0:
+            _grid_entry(red, pos, k0, e, s0)
+        if keep1:
+            _grid_entry(
+                red, pos + keep0.select(fx.Int32(1), fx.Int32(0)), k1, e + 1, s1
+            )
+        if (wave == 0) & (lane >= n_c):
+            fx.ptr_store(fx.Float32(0.0), red + lane)
+        gpu.barrier()
+        if wave == 0:
+            _grid_finish(c, t, lane, red, n_c)
+        gpu.barrier()
+
+
 def bo_ld_f32(ptr, i):
     return fx.Float32(bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=T.f32))
 

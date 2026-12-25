@@ -74,6 +74,7 @@ _NOT_OVERRIDABLE = frozenset(
         "ug_scale",
         "w2_scale",
         "final_sync",
+        "route_grid",
         "ar_ahead",
         "final_join",
         "dense_first",
@@ -1160,11 +1161,11 @@ def _dense_join(first, head, aux, cpu):
         logger.info("K31_DENSE_JOIN enabled through DSA 3 projection")
 
 
-def _w2_options(key, ready, cpu):
-    """Use the existing W2 agreement for both layouts and the optional overlap."""
+def _w2_options(key, ready, cpu, *, grid=False):
+    """Agree on W2 options first. A grid compile failure keeps that ordering."""
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
 
-    from .peer import tp_min
+    from .peer import tp_agree, tp_min
 
     wc = replace(key, w2_scale=1)
     # A shifted column can be local to a single rank. All ranks must
@@ -1182,9 +1183,14 @@ def _w2_options(key, ready, cpu):
     agreed = tp_min(level, cpu)
     if not agreed:
         return []
+    options = [wc]
     if agreed == 2:
-        return [replace(wc, final_sync=1), wc]
-    return [wc]
+        options.insert(0, replace(wc, final_sync=1))
+    # This branch depends on the common startup decision. Check per-group
+    # eligibility separately, including rank-local shifted input columns.
+    if grid and tp_agree(run.can_route_grid(wc), cpu):
+        options.insert(0, replace(options[0], route_grid=1))
+    return options
 
 
 def configure_exits(runner, by, cpu, aux):
@@ -1218,6 +1224,10 @@ def configure_exits(runner, by, cpu, aux):
     write = ahead and tp_agree(os.getenv("K31_AR_WRITE") == "1", cpu)
     mode = agreed_mode(cpu, logger) if ahead else 0
     down_enabled = mode and tp_agree(os.getenv("K31_W2_SCALE") == "1", cpu)
+    grid = bool(down_enabled) and tp_agree(
+        os.getenv("K31_ROUTE_GRID") == "1" and cpu is not None and cpu.size() == 8, cpu
+    )
+    gridded: list[int] = []
     down_packed: list[int] = []
     overlapped: list[int] = []
     down_bytes = 0
@@ -1323,7 +1333,7 @@ def configure_exits(runner, by, cpu, aux):
                             logger.warning(
                                 "W2 scale setup failed at layer %d (%s)", i, exc
                             )
-                    extra = _w2_options(options[0], down is not None, cpu)
+                    extra = _w2_options(options[0], down is not None, cpu, grid=grid)
                     if extra:
                         options[:0] = extra
                     else:
@@ -1354,6 +1364,8 @@ def configure_exits(runner, by, cpu, aux):
                     down_packed.append(i - 1)
                 if option.final_sync:
                     overlapped.append(i - 1)
+                if option.route_grid:
+                    gridded.append(i - 1)
                 head.k2_tiles = tiles if option.k2tile else None
                 if head.k2_tiles is not None:
                     retained += head.k2_tiles.nbytes
@@ -1380,6 +1392,10 @@ def configure_exits(runner, by, cpu, aux):
         )
     if os.getenv("K31_FINAL_SYNC") == "1":
         logger.info("K31_FINAL_SYNC=1 overlapped FINAL on DSA groups %s", overlapped)
+    if os.getenv("K31_ROUTE_GRID") == "1":
+        logger.info(
+            "K31_ROUTE_GRID=1 using eight router waves on DSA groups %s", gridded
+        )
     if down_enabled:
         logger.info(
             "K31_W2_SCALE=1 retained %.3f GiB per rank for DSA groups %s",

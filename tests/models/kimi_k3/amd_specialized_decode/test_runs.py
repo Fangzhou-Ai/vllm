@@ -1499,6 +1499,69 @@ def test_c1_final_sync_guards(monkeypatch):
         assert not run.can_overlap_final(replace(wc, **change)), change
 
 
+def test_c1_route_grid_options(monkeypatch):
+    """The eight-wave route is optional even on an eligible W2 join."""
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer, run
+
+    up = replace(_w2_scale_base(), stream_states=True, k1_perm=1, ug_scale=1)
+    wc = replace(up, w2_scale=1)
+    assert not wc.route_grid and not run.can_route_grid(up)
+    with pytest.raises(ValueError, match="route_grid"):
+        replace(wc, route_grid=2)
+    with pytest.raises(ValueError, match="route_grid"):
+        replace(up, route_grid=1)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "route_grid=1")
+    with pytest.raises(ValueError, match="route_grid"):
+        build_overrides(f.name for f in fields(wc))
+    monkeypatch.delenv("K31_FINAL_SYNC", raising=False)
+    assert runs_mod._w2_options(up, True, None) == [wc]
+    grid = replace(wc, route_grid=1)
+    assert runs_mod._w2_options(up, True, None, grid=True) == [grid, wc]
+    assert runs_mod._w2_options(up, False, None, grid=True) == []
+    assert run.entry_key(grid) == run.entry_key(wc)
+    assert run.exit_build(grid) == run.exit_build(wc)
+    assert run.k1s_layout(grid) == run.k1s_layout(wc)
+    monkeypatch.setenv("K31_FINAL_SYNC", "1")
+    for nb in range(1, 9):
+        k = replace(up, nblocks=nb, snapshot=int(nb >= 7))
+        base = runs_mod._w2_options(k, True, None)
+        assert bool(base[0].final_sync) == (nb in (4, 7, 8))
+        # NB1 and NB2 have fewer than 4 * 896 words for route_parts.
+        assert run.can_route_grid(base[0]) == (nb >= 3)
+        extra = [replace(base[0], route_grid=1)] if nb >= 3 else []
+        assert runs_mod._w2_options(k, True, None, grid=True) == extra + base
+    for k in (
+        replace(up, bw=1),
+        replace(up, pack_column=78),
+        replace(up, ug_scale=2),
+        replace(up, opt=up.opt & ~layer.OPT_RLOG_PARTS),
+    ):
+        assert not run.can_route_grid(replace(k, w2_scale=1))
+        assert runs_mod._w2_options(k, True, None, grid=True) == runs_mod._w2_options(
+            k, True, None
+        )
+
+
+def test_route_grid_pairs():
+    """Pair compaction must preserve expert order, even at source boundaries."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
+
+    pairs = [moe.route_grid_pair(w, lane) for w in range(8) for lane in range(56)]
+    assert pairs == list(range(0, 896, 2))
+    indices: list[int] = []
+    for e in pairs:
+        source, local = divmod(e, 112)
+        for part in range(4):
+            for t in range(8):
+                pos = moe.rlogp_pair(source, part, 8, t, local)
+                assert pos % 2 == 0
+                assert pos + 1 == moe.rlogp_pair(source, part, 8, t, local + 1)
+                indices.extend((pos, pos + 1))
+    assert sorted(indices) == list(range(8 * 4 * 896))
+
+
 def test_c1_final_sync_drain_ownership():
     """Every DMA CTA and the seven local UP wave-zero aliases must drain."""
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
