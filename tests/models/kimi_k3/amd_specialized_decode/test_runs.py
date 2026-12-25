@@ -1404,6 +1404,104 @@ def test_c1_w13_scale_redirect():
         group.redirect(raw, 2, at)
 
 
+def test_c1_w2_scale_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    base = replace(
+        _ar_coalesce_base(),
+        ug_issue=2,
+        ug_first_row=1,
+        w2_fold=1,
+        ar_coalesce=1,
+        k1_stream=1,
+        tag_tree=1,
+        early_union=1,
+        ug_epi=1,
+        route_radix=1,
+        w2_five=1,
+    )
+    assert base.w2_scale == 0 and not run.can_pack_w2(base)
+    with pytest.raises(ValueError, match="w2_scale"):
+        replace(base, w2_scale=1)
+    with pytest.raises(ValueError, match="w2_scale"):
+        replace(base, ug_scale=1, w2_scale=2)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "w2_scale=1")
+    with pytest.raises(ValueError, match="w2_scale"):
+        build_overrides(f.name for f in fields(base))
+    for mode in (1, 2):
+        up = replace(base, ug_scale=mode)
+        for key in (up, replace(up, nblocks=8, bw=1, snapshot=1, pack_column=122)):
+            assert run.can_pack_w2(key)
+            down = replace(key, w2_scale=1)
+            assert run.entry_key(key) == run.entry_key(down)
+            assert run.exit_build(key) == run.exit_build(down)
+            assert run.k1s_layout(key) == run.k1s_layout(down)
+        assert not run.can_pack_w2(replace(up, route_radix=0))
+        assert not run.can_pack_w2(replace(up, w2_five=0))
+        assert not run.can_pack_w2(replace(up, final_join=True))
+
+
+def test_c1_w2_scale_bytes():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.common.mx import scale_index
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.w2_scale import pack_part
+
+    # Address each useful byte via the original reader. Poison all padding.
+    lane = torch.arange(64)
+    row = 16 * torch.arange(224)[:, None] + lane % 16
+    kb = 4 * torch.arange(3) + lane[:, None] // 16
+    at = scale_index(row[..., None], kb, 16)
+    raw = torch.full((2, 3584 * 16), 255, dtype=torch.uint8)
+    codes = torch.randint(112, 128, (2, 224, 64, 3), dtype=torch.uint8)
+    codes[:, 0, 0] = 112
+    codes[:, -1, -1] = 127
+    raw[:, at] = codes
+    prior = raw.clone()
+    packed, valid = pack_part(raw)
+    assert valid and torch.equal(raw, prior)
+    assert packed.shape == (2, 224, 32, 4)
+    words = packed.contiguous().view(torch.int32).squeeze(-1)
+    restored = ((words[..., lane >> 1] >> (4 * (lane & 1))) & 0x0F0F0F) + 0x707070
+    for step in range(3):
+        assert torch.equal(((restored >> (8 * step)) & 255).byte(), codes[..., step])
+    for bad in (0, 111, 128, 255):
+        raw[-1, at[-1, -1, -1]] = bad
+        assert not pack_part(raw)[1]
+
+
+def test_c1_w2_scale_redirect():
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.w2_scale import (
+        W2Scales,
+        _disjoint,
+    )
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.w13_scale import _identity
+
+    raw = torch.zeros((4, 64), dtype=torch.uint8)
+    sources = tuple(raw.unbind())
+    assert _disjoint(sources)
+    assert not _disjoint((*sources, raw[2, 32:]))
+    data = torch.zeros((4, 32), dtype=torch.uint8)
+    group = W2Scales(3, sources, data, tuple(_identity(t) for t in (*sources, data)))
+    at = ("slot", "skip_k1", "w13s", "w2s").index
+    base = [[3 + i, int(i == 0), 51, src.data_ptr()] for i, src in enumerate(sources)]
+    rows = [row.copy() for row in base]
+    group.redirect(rows, at)
+    for i, row in enumerate(rows):
+        assert row == [3 + i, int(i == 0), 51, data[i].data_ptr()]
+        assert base[i][-1] == sources[i].data_ptr()
+    changed = [row.copy() for row in base]
+    changed[-1][-1] = 0
+    for bad in (base[:-1], base[::-1], changed, rows):
+        prior = [row.copy() for row in bad]
+        with pytest.raises(RuntimeError, match="layout changed"):
+            group.redirect(bad, at)
+        assert bad == prior
+    raw[1].zero_()
+    with pytest.raises(RuntimeError, match="layout changed"):
+        group.redirect(base, at)
+
+
 def test_c1_early_union_guards(monkeypatch):
     from dataclasses import fields, replace
 

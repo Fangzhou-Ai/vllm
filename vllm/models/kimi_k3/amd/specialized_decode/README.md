@@ -728,6 +728,23 @@ launches and the first and final groups
 keep their original tensors. Weights must stay immutable for the
 model lifetime. Rebuild the model and graphs after changing weights.
 
+### Optional W2 scales on MI355X
+
+Set `K31_W2_SCALE=1` on all eight ranks before loading to pair adjacent
+lane scales in each W2 wave. This requires an admitted W13 mode above
+and `route_radix=1`. The default keeps the original W2 descriptors.
+
+The reader restores the three active E8M0 bytes per lane in K order.
+It accepts exponents 112–127 and ignores the fourth, unused K step.
+Each four-layer group uses the combined `_wc1` or `_wc2` decoder only
+after every rank validates the loaded scales and compiles the kernel.
+A failed W2 check leaves the W13 option available.
+
+Each admitted group retains 98 MiB more per rank. Across 22 groups this
+adds 2.105 GiB per rank, or 3.910 GiB including the W13 copies. The
+original weights and prefill descriptors remain in place. Keep the
+weights immutable for the lifetime of the model and its captured graphs.
+
 ### Packed W2 contributions on MI355X
 
 For the TP8 C1 inline join with packed W2 streaming, AttnRes lookahead,

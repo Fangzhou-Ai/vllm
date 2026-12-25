@@ -544,6 +544,8 @@ class RunBuild:
     early_union: int = field(default=0, kw_only=True)
     # Private W13 descriptors, only assigned by configure_exits.
     ug_scale: int = field(default=0, kw_only=True)
+    # Private W2 descriptors, only in combination with packed W13.
+    w2_scale: int = field(default=0, kw_only=True)
     # Restrict the W13 epilogue to complete active 32-lane token groups.
     ug_epi: int = field(default=0, kw_only=True)
     # Keep up to five W2 experts in flight per wave on the same C1 join.
@@ -620,6 +622,8 @@ class RunBuild:
             raise ValueError("KDA early_union must be 0 or 1")
         if self.ug_scale not in (0, 1, 2):
             raise ValueError("KDA ug_scale must be 0, 1 or 2")
+        if self.w2_scale not in (0, 1) or (self.w2_scale and not self.ug_scale):
+            raise ValueError("KDA w2_scale requires 0 or 1 with packed W13")
         if self.ug_epi not in (0, 1):
             raise ValueError("KDA ug_epi must be 0 or 1")
         if self.w2_five not in (0, 1):
@@ -856,6 +860,11 @@ def use_w2_five(key: RunBuild) -> bool:
 def can_pack_w13(key: RunBuild) -> bool:
     """Only the scored, streamed join with both W13 and W2 options set."""
     return bool(key.ug_epi and use_w2_five(key))
+
+
+def can_pack_w2(key: RunBuild) -> bool:
+    """Only a streamed, scored W13 join can use the paired-lane reader."""
+    return bool(key.ug_scale and can_pack_w13(key) and use_route_radix(key))
 
 
 def k1_key(key: RunBuild) -> kda.KdaPreBuild:
@@ -2868,6 +2877,11 @@ def build(key: RunBuild):
             raise ValueError("W13 packed scales require the streamed C1 join")
         assert (k2b.RI, k2b.W13_STEPS, k2b.UG_GROUPS) == (384, 28, 12)
         fold_suffix = f"_ec{key.ug_scale}"
+    if key.w2_scale:
+        if not can_pack_w2(key):
+            raise ValueError("W2 packed scales require the streamed C1 W13 join")
+        assert (k2b.W2_STEPS, k2b.DOWN_TASKS, k2b.LAT) == (3, 224, 3584)
+        fold_suffix = f"_wc{key.ug_scale}"
     if k1_stream:
         assert predecode and key.reorder and key.std and key.kda0 == 0
         assert (s, L, kda.PER_WAVE, WAVES, THREADS) == (8, 8, 7, 8, 512)
@@ -3193,6 +3207,7 @@ def build(key: RunBuild):
             c["ug_wave"] = bool(key.opt & k2.OPT_UG_WAVE) and s <= 8
             c["w2_fold"] = w2_fold
             c["ug_scale"] = key.ug_scale
+            c["w2_scale"] = key.w2_scale
             c["ug_epi"] = ug_epi
             c["w2_window"] = 5 if w2_five else k2b.DOWN_WIN
             c["pack_down"] = k2.pack_down_enabled(s, key.opt)

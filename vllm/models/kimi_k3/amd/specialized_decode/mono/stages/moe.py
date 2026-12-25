@@ -1926,6 +1926,7 @@ def _down_slot(c, tiles, codes, sl, nu):
         picked = (sl < nu) & (k >= 0) & (lane % 16 < s)
         pick = t * TOPK + fx.max(k, 0)
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
+    compact = c.get("w2_scale", 0)
     for st in range_constexpr(W2_STEPS):
         bw = fx.Vector(
             fx.ptr_load(
@@ -1933,6 +1934,9 @@ def _down_slot(c, tiles, codes, sl, nu):
                 result_type=fx.Vector.make_type(4, fx.Int32),
             )
         )
+        if const_expr(compact):
+            acc = mfma_scaled(tiles[st], bw, acc, codes[0], sb, FP4, FP4, st, st)
+            continue
         if const_expr(packed):
             acc = mfma_scaled(
                 tiles[st], bw, acc, codes[st // 2], sb, FP4, FP4, (st % 2) * 2, st
@@ -1975,15 +1979,17 @@ DOWN_SLOTS = max_u(8) // WAVES  # a wave's slots at most (16)
 
 
 def _down_slot_issue(c, rgd, nu, sl):
-    """Slot ``sl``'s w2 tiles and its two scale words (``w2_scales``'s under
-    ``down_sc``, not yet unpacked) for this wave: five loads."""
+    """Three W2 tiles and one paired-lane or two original scale words."""
     lane = c["lane"]
     if c.get("pack_down", False):
         # Both callers predicate the slot before issuing any loads. The
         # shuffled 16-column scale row occupies two 64-dword wave tiles.
         e = uniform(fx.ptr_load(c["rt"]["expert"] + sl))
-        base = e * (LAT * 4) + (rgd >> 1) * 128 + lane
-        indices = [base, base + 64]
+        if c.get("w2_scale", 0):
+            indices = [(e * DOWN_TASKS + rgd) * 32 + (lane >> 1)]
+        else:
+            base = e * (LAT * 4) + (rgd >> 1) * 128 + lane
+            indices = [base, base + 64]
     else:
         e = uniform(fx.ptr_load(c["rt"]["expert"] + fx.min(sl, nu - 1)))
         row = e * LAT + rgd * ROWS + lane % 16
@@ -2020,6 +2026,8 @@ def down_win_loads(c, rgd, nu):
         fx.Int32(0),
         fx.Int32(0),
     ]
+    if c.get("w2_scale", 0):
+        zero = zero[:-1]
     window = c.get("w2_window", DOWN_WIN)
     out = []
     for j in range(window):
@@ -2037,7 +2045,8 @@ def _down_chain(c, rgd, nu, ops, i, stop):
     before the fold, so each path is a straight line whose products wait for
     their own operands and for nothing issued after them."""
     window = c.get("w2_window", DOWN_WIN)
-    n = DOWN_SLOT_OPS
+    compact = c.get("w2_scale", 0)
+    n = DOWN_SLOT_OPS - compact
     packed = c.get("pack_down", False)
     lane = c["lane"]
     if const_expr(i < stop):
@@ -2045,7 +2054,11 @@ def _down_chain(c, rgd, nu, ops, i, stop):
         if uniform(sl) < nu:
             g = i % window
             o = ops[g * n : (g + 1) * n]
-            if const_expr(packed):
+            if const_expr(compact):
+                # Restore original E8M0 bytes 0..2 from adjacent lane pairs.
+                shift = (lane & 1) * 4
+                codes = [((o[W2_STEPS] >> shift) & 0x0F0F0F) + 0x707070]
+            elif const_expr(packed):
                 # The two original AITER words contain adjacent row groups.
                 # Select this group's parity once, then MFMA bytes 0, 2, 0.
                 shift = (rgd & 1) * 8

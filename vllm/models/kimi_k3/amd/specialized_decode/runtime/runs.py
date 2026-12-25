@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.decode import Step
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import WholeLayer
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import K2Tiles
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.w2_scale import W2Scales
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.w13_scale import W13Scales
 
 logger = init_logger(__name__)
@@ -71,6 +72,7 @@ _NOT_OVERRIDABLE = frozenset(
         "exit_pre",
         "k2tile",
         "ug_scale",
+        "w2_scale",
         "ar_ahead",
         "final_join",
         "dense_first",
@@ -498,6 +500,11 @@ class PendingExit(NamedTuple):
                     if scales is None:
                         raise RuntimeError("Missing W13 scales for the joined exit")
                     scales.redirect(rows, key.ug_scale, run.ROW_FIELDS.index)
+                    if key.w2_scale:
+                        down = self.head.w2_scales
+                        if down is None:
+                            raise RuntimeError("Missing W2 scales for the joined exit")
+                        down.redirect(rows, run.ROW_FIELDS.index)
                 if key.ar_ahead:
                     # The helper may read the last row at kernel entry.
                     # Recheck the write schedule before capturing any descriptor.
@@ -521,6 +528,7 @@ class KdaRun:
         self.join_key = None
         self.k2_tiles: K2Tiles | None = None
         self.w13_scales: W13Scales | None = None
+        self.w2_scales: W2Scales | None = None
         self.exit_key = None
         self.dense_exit = None
         self.exit_layer = None
@@ -1159,6 +1167,7 @@ def configure_exits(runner, by, cpu, aux):
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_agree, tp_min
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import K2Tiles
 
+    from .w2_scale import W2Scales
     from .w13_scale import W13Scales, agreed_mode
 
     if not tp_agree(os.getenv("K31_JOIN_EXIT") == "1" and runner.pull is not None, cpu):
@@ -1180,6 +1189,9 @@ def configure_exits(runner, by, cpu, aux):
     ahead = tile and tp_agree(os.getenv("K31_AR_AHEAD") == "1", cpu)
     write = ahead and tp_agree(os.getenv("K31_AR_WRITE") == "1", cpu)
     mode = agreed_mode(cpu, logger) if ahead else 0
+    down_enabled = mode and tp_agree(os.getenv("K31_W2_SCALE") == "1", cpu)
+    down_packed: list[int] = []
+    down_bytes = 0
     packed: list[int] = []
     scale_bytes = 0
     early: list[int] = []
@@ -1231,9 +1243,10 @@ def configure_exits(runner, by, cpu, aux):
             continue
         assert candidate is not None  # A nonzero minimum requires local support.
         options = [candidate]
-        layers = []
+        layers: list[Any] = []
         tiles = None
         scales = None
+        down = None
         if level == 2:
             shared_key = replace(candidate, share_off=offset)
             options.insert(0, shared_key)
@@ -1266,6 +1279,25 @@ def configure_exits(runner, by, cpu, aux):
                     logger.warning("W13 scale setup failed at layer %d (%s)", i, exc)
             if tp_agree(scales is not None, cpu):
                 options.insert(0, replace(options[0], ug_scale=mode))
+                if down_enabled:
+                    if run.can_pack_w2(options[0]):
+                        try:
+                            down = W2Scales.prepare(
+                                layers, scales, runner.scratch.device
+                            )
+                        except (
+                            AttributeError,
+                            TypeError,
+                            ValueError,
+                            RuntimeError,
+                        ) as exc:
+                            logger.warning(
+                                "W2 scale setup failed at layer %d (%s)", i, exc
+                            )
+                    if tp_agree(down is not None, cpu):
+                        options.insert(0, replace(options[0], w2_scale=1))
+                    else:
+                        down = None
             else:
                 scales = None
         for option in options:
@@ -1285,6 +1317,11 @@ def configure_exits(runner, by, cpu, aux):
                     head.owner.tables.keep.append(head.w13_scales.data)
                     scale_bytes += head.w13_scales.data.nbytes
                     packed.append(i - 1)
+                head.w2_scales = down if option.w2_scale else None
+                if head.w2_scales is not None:
+                    head.owner.tables.keep.append(head.w2_scales.data)
+                    down_bytes += head.w2_scales.data.nbytes
+                    down_packed.append(i - 1)
                 head.k2_tiles = tiles if option.k2tile else None
                 if head.k2_tiles is not None:
                     retained += head.k2_tiles.nbytes
@@ -1308,6 +1345,12 @@ def configure_exits(runner, by, cpu, aux):
             mode,
             scale_bytes / 2**30,
             packed,
+        )
+    if down_enabled:
+        logger.info(
+            "K31_W2_SCALE=1 retained %.3f GiB per rank for DSA groups %s",
+            down_bytes / 2**30,
+            down_packed,
         )
     if ahead:
         logger.info("K31_AR_AHEAD precomputed AttnRes for DSA groups %s", early)
