@@ -612,6 +612,12 @@ flight. The DMA wait, BF16 values and accumulation order are unchanged.
 The option defaults to 0. Eligible kernels use `_ks2` in place of
 `_ac2`. Other builds keep their existing schedule and kernel name.
 
+With `k1_stream=1` active, append `,k1_perm=1` to the same variable
+to unpack BF16 offsets using `v_pk_lshrrev_b16` and `v_perm_b32`.
+This setting defaults to 0. It enables the `_ks3` schedule for
+non-writing joins. Block-write joins retain `_ks2` to avoid the
+additional scalar spills observed on gfx950.
+
 ### Tagged mailbox polls on MI355X
 
 For scored TP8 C1 packed inline joins with `ar_coalesce=1`, `ug_issue=2`,
@@ -669,6 +675,24 @@ still wait for the sorted union before issuing their first W13 reads.
 The W13 task order, W2 fold, deadlines and common barrier are unchanged.
 The option defaults to 0. Eligible kernels replace `_fr2` with `_eh2`,
 independently of `tag_tree`. Other builds keep their existing schedule.
+
+### Routed expert scheduling on MI355X
+
+These settings apply to eight-row TP8 joins with both `early_union=1`
+and `tag_tree=1` active. They default to 0. Other builds keep the
+original schedule.
+
+Append `,ug_epi=1` to `VLLM_KIMI_SD_RUN_BUILD` to transpose W13
+accumulators in the existing reduction buffer. Each live token uses a
+complete group of 32 lanes for SiTU, scale reduction and FP4 packing.
+The kernel keeps the original two barriers and uses suffix `_ep1`.
+Block-write groups keep the original W13 epilogue.
+
+Append `,w2_five=1` to `VLLM_KIMI_SD_RUN_BUILD` to issue up to five
+W2 experts per wave ahead of the fold instead of three. No wave
+issues a load past the live union. Expert products and the top-k fold
+keep their original order. The kernel uses suffix `_ww3`.
+When both settings are active the suffix is `_ew1`.
 
 ### Packed W2 contributions on MI355X
 

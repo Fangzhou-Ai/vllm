@@ -1188,6 +1188,50 @@ def test_c1_k1_perm_guards(monkeypatch):
         assert not run.use_k1_perm(replace(key, **changes)), changes
 
 
+@pytest.mark.parametrize("option", ("ug_epi", "w2_five"))
+def test_c1_w13_w2_guards(monkeypatch, option):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer, run
+
+    base = replace(
+        _ar_coalesce_base(),
+        ug_issue=2,
+        ug_first_row=1,
+        w2_fold=1,
+        ar_coalesce=1,
+        k1_stream=1,
+        tag_tree=1,
+        early_union=1,
+    )
+    enabled = getattr(run, "use_" + option)
+    assert not enabled(base)
+    with pytest.raises(ValueError, match=option):
+        replace(base, **{option: 2})
+    names = [f.name for f in fields(base)]
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", f"{option}=-1")
+    with pytest.raises(ValueError, match=option):
+        build_overrides(names)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", f"{option}=1")
+    key = replace(base, **build_overrides(names))
+    assert enabled(key)
+    write = replace(key, nblocks=8, bw=1, snapshot=1, pack_column=122)
+    assert enabled(write) == (option != "ug_epi")
+    for other in (
+        replace(key, tag_tree=0),
+        replace(key, early_union=0),
+        replace(key, k1_stream=0),
+        replace(key, w2_fold=0),
+        replace(key, opt=key.opt & ~layer.OPT_DOWN_STREAM),
+        replace(key, opt=key.opt & ~layer.OPT_UG_WAVE),
+        replace(key, opt=key.opt & ~layer.OPT_DOWN_PACK),
+        replace(key, tokens=4, qlen=4),
+        replace(key, final_join=True),
+        replace(key, timeline=True),
+    ):
+        assert not enabled(other)
+
+
 def test_c1_early_union_guards(monkeypatch):
     from dataclasses import fields, replace
 

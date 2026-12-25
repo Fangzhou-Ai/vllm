@@ -540,6 +540,10 @@ class RunBuild:
     ug_first_row: int = field(default=0, kw_only=True)
     # Poll the union and latent input before issuing first-token W13 reads.
     early_union: int = field(default=0, kw_only=True)
+    # Restrict the W13 epilogue to complete active 32-lane token groups.
+    ug_epi: int = field(default=0, kw_only=True)
+    # Keep up to five W2 experts in flight per wave on the same C1 join.
+    w2_five: int = field(default=0, kw_only=True)
     # A rank-local column within each 128-wide tile. -1 keeps plain packing.
     pack_column: int = -1
     # With reordered eight-row KDA, fetch the output gate with Q/K/V and
@@ -608,6 +612,10 @@ class RunBuild:
             raise ValueError("KDA ug_first_row must be 0 or 1")
         if self.early_union not in (0, 1):
             raise ValueError("KDA early_union must be 0 or 1")
+        if self.ug_epi not in (0, 1):
+            raise ValueError("KDA ug_epi must be 0 or 1")
+        if self.w2_five not in (0, 1):
+            raise ValueError("KDA w2_five must be 0 or 1")
         if self.lat_pair not in (0, 1, 2):
             raise ValueError("KDA lat_pair must be 0, 1 or 2")
         if self.k2tile not in (0, 2):
@@ -813,6 +821,18 @@ def use_tag_tree(key: RunBuild) -> bool:
         and use_ug_first_row(key)
         and use_w2_fold(key)
     )
+
+
+def use_ug_epi(key: RunBuild) -> bool:
+    """Restrict the live-token path to eight-row packed W13 joins."""
+    return bool(
+        key.ug_epi and not key.bw and use_tag_tree(key) and use_early_union(key)
+    )
+
+
+def use_w2_five(key: RunBuild) -> bool:
+    """Keep the original three slots for all other W2 streams."""
+    return bool(key.w2_five and use_tag_tree(key) and use_early_union(key))
 
 
 def k1_key(key: RunBuild) -> kda.KdaPreBuild:
@@ -2813,6 +2833,12 @@ def build(key: RunBuild):
     k1_stream = use_k1_stream(key)
     tag_tree = use_tag_tree(key)
     fold_suffix = "_pe2" if tag_tree else "_wf1"
+    ug_epi, w2_five = use_ug_epi(key), use_w2_five(key)
+    if ug_epi or w2_five:
+        assert (s, WAVES, THREADS, k2b.TOPK, k2b.ROWS) == (8, 8, 512, 16, 16)
+        assert k2.pack_down_enabled(s, key.opt) and k2b.few_rows(s)
+        assert lds_bytes(RedF) >= 2048 * 4 and k2b.DOWN_SLOTS == 16
+        fold_suffix = "_ew1" if ug_epi and w2_five else "_ep1" if ug_epi else "_ww3"
     if k1_stream:
         assert predecode and key.reorder and key.std and key.kda0 == 0
         assert (s, L, kda.PER_WAVE, WAVES, THREADS) == (8, 8, 7, 8, 512)
@@ -3129,6 +3155,8 @@ def build(key: RunBuild):
             }
             c["ug_wave"] = bool(key.opt & k2.OPT_UG_WAVE) and s <= 8
             c["w2_fold"] = w2_fold
+            c["ug_epi"] = ug_epi
+            c["w2_window"] = 5 if w2_five else k2b.DOWN_WIN
             c["pack_down"] = k2.pack_down_enabled(s, key.opt)
             c["k2tile"] = key.k2tile
             c["route_wave"] = key.route_wave

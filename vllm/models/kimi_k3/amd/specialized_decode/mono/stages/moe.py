@@ -1485,6 +1485,29 @@ def _isc_index(c, pick, g):
     return pick * UG_GROUPS + g
 
 
+def _ug_value(gv, uv):
+    v = situ_aiter(gv, uv)
+    amax = butterfly(abs(v), (16, 8, 4, 2, 1), fx.max)
+    code = e8m0_roundup(amax)
+    return v, code
+
+
+@traced
+def _ug_wave(c, gv, uv, tt, k, g, col, live):
+    # All lanes in the token's 32-column group participate until the
+    # final store. The scale reduction and FP4 packing stay in that group.
+    v, code = _ug_value(gv, uv)
+    wave_scale = (code << 23).bitcast(fx.Float32)
+    wave_pk = pk_fp4_f32(fx.Int32(0), v, xshfl(v, 1), wave_scale, 0)
+    wave_pk = wave_pk | (xshfl(wave_pk, 2) << 8)
+    wave_pk = wave_pk | (xshfl(wave_pk, 4) << 16)
+    if live & (col % 8 == 0):
+        wave_pick = tt * TOPK + k
+        c["put_words"](c["inter"], wave_pick * 48 + g * 4 + col // 8, [wave_pk])
+        if col == 0:
+            c["put"](c["isc"], _isc_index(c, wave_pick, g), code)
+
+
 @traced
 def stage_ug(c, task, ops, latent=(), cached=None):
     """Pick tile task / 12, 32-column group task % 12: gate rows 32 g .. and up
@@ -1566,6 +1589,26 @@ def stage_ug(c, task, ops, latent=(), cached=None):
         # the code's byte (st % 2) 2 + rg % 2 of the word; rg % 2 is the wave's
         sa = (sw[i // 2] >> ((st % 2) * 16 + (rg % 2) * 8)) & 0xFF
         acc = mfma_scaled(av[i], bw, acc, sa, sb, FP4, FP4, 0, 0)
+    if const_expr(c.get("ug_epi", False)):
+        # Use the same 2048 words. Four planes hold gate and up for the
+        # two K halves. XOR the 4-column group by token in both directions.
+        tt = (tid >> 5) & 7
+        col = tid & 31
+        k = fx.ptr_load(rt["kof"] + (slot * 8 + tt))
+        live = (tid < 256) & (k >= 0)
+        row = ((wave & 1) * 4 + (lane >> 4)) ^ (lane & 7)
+        at = (wave >> 1) * 512 + (lane & 15) * 32 + row * 4
+        fx.ptr_store(acc, red + at)
+        gpu.barrier()
+        # EXEC only masks complete half-waves. Every selected token
+        # has all 32 lanes for permlane16_swap and the in-row DPPs.
+        if live:
+            base = red + tt * 32 + (col ^ (tt << 2))
+            gv = fx.Float32(0.0) + fx.ptr_load(base) + fx.ptr_load(base + 1024)
+            uv = fx.Float32(0.0) + fx.ptr_load(base + 512) + fx.ptr_load(base + 1536)
+            _ug_wave(c, gv, uv, tt, k, g, col, live)
+        gpu.barrier()
+        return
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
     # thread (pick, column): g / u summed over the K halves, SiTUv2
@@ -1587,24 +1630,11 @@ def stage_ug(c, task, ops, latent=(), cached=None):
     uv = first.select(
         row_sum(red, r, tt, waves=(2, 6)), row_sum(red, r, tt, waves=(3, 7))
     )
-    v = situ_aiter(gv, uv)
-    amax = butterfly(abs(v), (16, 8, 4, 2, 1), fx.max)
-    code = e8m0_roundup(amax)
     if const_expr(c.get("ug_wave", False)):
-        # Eight adjacent columns supply a packed word. One lane per pair
-        # converts to FP4, then the first lane in each group collects the
-        # bytes with DPP. All lanes participate until the final store.
-        wave_scale = (code << 23).bitcast(fx.Float32)
-        wave_pk = pk_fp4_f32(fx.Int32(0), v, xshfl(v, 1), wave_scale, 0)
-        wave_pk = wave_pk | (xshfl(wave_pk, 2) << 8)
-        wave_pk = wave_pk | (xshfl(wave_pk, 4) << 16)
-        if live & (col % 8 == 0):
-            wave_pick = tt * TOPK + k
-            c["put_words"](c["inter"], wave_pick * 48 + g * 4 + col // 8, [wave_pk])
-            if col == 0:
-                c["put"](c["isc"], _isc_index(c, wave_pick, g), code)
+        _ug_wave(c, gv, uv, tt, k, g, col, live)
         gpu.barrier()
         return
+    v, code = _ug_value(gv, uv)
     # the values through red, its MFMA sums read
     gpu.barrier()
     fx.ptr_store(v, red + tid)
@@ -1905,14 +1935,15 @@ def _down_slot_loads(c, rgd, nu, sl, prev):
 
 
 def down_win_loads(c, rgd, nu):
-    """``down_win``: the operands of a wave's first DOWN_WIN slots (wave, wave +
+    """``down_win``: the operands of a wave's initial window of slots (wave, wave +
     8, ...), flat (``stage_down_win`` takes them); nothing issued past |U|."""
     zero = [fx.Vector.filled(4, 0, fx.Int32) for _ in range(W2_STEPS)] + [
         fx.Int32(0),
         fx.Int32(0),
     ]
+    window = c.get("w2_window", DOWN_WIN)
     out = []
-    for j in range(DOWN_WIN):
+    for j in range(window):
         out += _down_slot_loads(c, rgd, nu, c["wave"] + WAVES * j, zero)
     return out
 
@@ -1920,19 +1951,20 @@ def down_win_loads(c, rgd, nu):
 @traced
 def _down_chain(c, rgd, nu, ops, i, stop):
     """A wave's slots i .. stop - 1 (its i-th is slot wave + 8 i; slot i's
-    operands are group i % DOWN_WIN of ``ops``): the product, then, on the main
-    chain (``stop`` DOWN_SLOTS), the slot DOWN_WIN on issued into the group the
+    operands are group i % window of ``ops``): the product, then, on the main
+    chain (``stop`` DOWN_SLOTS), the slot one window ahead issued into the group the
     product freed if U has that slot; if not, the slots still in flight and no
     more loads. Every branch is on the wave's slot count and no two paths join
     before the fold, so each path is a straight line whose products wait for
     their own operands and for nothing issued after them."""
+    window = c.get("w2_window", DOWN_WIN)
     n = DOWN_SLOT_OPS
     packed = c.get("pack_down", False)
     lane = c["lane"]
     if const_expr(i < stop):
         sl = c["wave"] + WAVES * i
         if uniform(sl) < nu:
-            g = i % DOWN_WIN
+            g = i % window
             o = ops[g * n : (g + 1) * n]
             if const_expr(packed):
                 # The two original AITER words contain adjacent row groups.
@@ -1958,14 +1990,14 @@ def _down_chain(c, rgd, nu, ops, i, stop):
                     for st in range(W2_STEPS)
                 ]
             _down_slot(c, o[:W2_STEPS], codes, sl, nu)
-            if const_expr(stop == DOWN_SLOTS and i + DOWN_WIN < DOWN_SLOTS):
-                if uniform(sl + WAVES * DOWN_WIN) < nu:
-                    new = _down_slot_issue(c, rgd, nu, sl + WAVES * DOWN_WIN)
+            if const_expr(stop == DOWN_SLOTS and i + window < DOWN_SLOTS):
+                if uniform(sl + WAVES * window) < nu:
+                    new = _down_slot_issue(c, rgd, nu, sl + WAVES * window)
                     _down_chain(
                         c, rgd, nu, ops[: g * n] + new + ops[(g + 1) * n :], i + 1, stop
                     )
                 else:
-                    _down_chain(c, rgd, nu, ops, i + 1, i + DOWN_WIN)
+                    _down_chain(c, rgd, nu, ops, i + 1, i + window)
             else:
                 _down_chain(c, rgd, nu, ops, i + 1, stop)
 
@@ -1974,7 +2006,7 @@ def _down_chain(c, rgd, nu, ops, i, stop):
 def stage_down_win(c, rgd, nu, ops0):
     """``stage_down``'s products as a stream (``down_win``; ``ops0``:
     ``down_win_loads``): a wave multiplies its oldest slot in flight and issues
-    the slot DOWN_WIN on into the registers that product freed, so it never
+    the slot one window ahead into the registers that product freed, so it never
     waits for a whole batch, multiplies no slot past |U| and issues nothing
     past it. The same products of the same operands -> ``down_fold``."""
     _down_chain(c, rgd, nu, ops0, 0, DOWN_SLOTS)
