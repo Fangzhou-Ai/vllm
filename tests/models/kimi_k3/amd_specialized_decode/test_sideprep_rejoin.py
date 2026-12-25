@@ -138,3 +138,60 @@ def test_draft_rejoin(monkeypatch, mode):
             ("side", "post"),
             ("main", "wait", "side"),
         ]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "normal",
+        "high",
+        "disabled",
+        "no_rejoin",
+        "no_share",
+        "batch",
+        "dp",
+        "width",
+        "steps",
+        "unavailable",
+    ],
+)
+def test_prep_priority(monkeypatch, case):
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import sideprep as sp
+
+    spec = SimpleNamespace(
+        max_num_reqs=2 if case == "batch" else 1,
+        dp_size=2 if case == "dp" else 1,
+        num_query_per_req=6 if case == "width" else 7,
+        num_speculative_steps=6 if case == "steps" else 7,
+    )
+    runner = SimpleNamespace(device=object(), speculator=spec)
+    for name, off in [
+        ("K31_PREP_PRIORITY", "disabled"),
+        ("K31_DRAFT_REJOIN", "no_rejoin"),
+        ("K31_SHARED_PREP_STREAM", "no_share"),
+    ]:
+        monkeypatch.setenv(name, "0" if case == off else "1")
+
+    calls = []
+
+    def current_stream(device):
+        assert device is runner.device
+        calls.append("main")
+        return SimpleNamespace(priority=-1 if case == "high" else 0)
+
+    def allocate(device, priority=None):
+        assert device is runner.device
+        calls.append(priority)
+        if case == "unavailable" and priority == -1:
+            raise RuntimeError("unsupported priority")
+        return SimpleNamespace(priority=priority or 0)
+
+    monkeypatch.setattr(torch.cuda, "current_stream", current_stream)
+    monkeypatch.setattr(torch.cuda, "Stream", allocate)
+    stream = sp._prep_stream(runner)
+    assert stream.priority == (-1 if case == "normal" else 0)
+    assert calls == {
+        "normal": ["main", -1],
+        "high": ["main", 0],
+        "unavailable": ["main", -1, None],
+    }.get(case, [None])

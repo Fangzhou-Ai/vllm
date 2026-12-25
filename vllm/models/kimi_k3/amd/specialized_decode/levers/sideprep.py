@@ -41,12 +41,42 @@ _MARK = "__sd_sideprep__"
 _PROBE = os.getenv("VLLM_K31_SIDEPREP_PROBE", "0") == "1"
 
 
+def _prep_stream(runner):
+    """Use the other HIP priority pool to avoid sharing a busy forward queue."""
+    dev = runner.device
+    if (
+        os.getenv("K31_PREP_PRIORITY") == "1"
+        and os.getenv("K31_DRAFT_REJOIN") == "1"
+        and os.getenv("K31_SHARED_PREP_STREAM") == "1"
+        and runner.speculator.max_num_reqs == 1
+        and runner.speculator.dp_size == 1
+        and runner.speculator.num_query_per_req == 7
+        and runner.speculator.num_speculative_steps == 7
+    ):
+        # Distinct PyTorch streams at the same priority can serialize on
+        # one hardware queue. Keep the same event edges and tensor owners.
+        main = torch.cuda.current_stream(device=dev)
+        desired = -1 if main.priority == 0 else 0
+        try:
+            stream = torch.cuda.Stream(device=dev, priority=desired)
+        except RuntimeError:
+            logger.warning("K31_PREP_PRIORITY unavailable, using normal prep stream")
+        else:
+            logger.info(
+                "K31_PREP_PRIORITY=1 forward priority %d, prep priority %d",
+                main.priority,
+                stream.priority,
+            )
+            return stream
+    return torch.cuda.Stream(device=dev)
+
+
 class _Prep:
     def __init__(self, runner):
         bt = runner.block_tables
         spec = runner.speculator
         dev = runner.device
-        self.stream = torch.cuda.Stream(device=dev)
+        self.stream = _prep_stream(runner)
         self.ready = torch.cuda.Event()  # drafter inputs consumed (before replay)
         self.done = torch.cuda.Event()  # drafter (and its eager tail) done
         self.have_ready = False
