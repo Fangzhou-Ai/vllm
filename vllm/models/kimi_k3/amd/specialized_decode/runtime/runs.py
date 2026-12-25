@@ -76,6 +76,7 @@ _NOT_OVERRIDABLE = frozenset(
         "final_sync",
         "route_grid",
         "w2_group",
+        "premix_at",
         "ar_ahead",
         "final_join",
         "dense_first",
@@ -914,6 +915,7 @@ class Runs:
         self.limit, self.stub, self.over = limit, stub, over
         self.tables = RunTables(device, run.MAX_LAYERS, run.ROW_WORDS)
         self.k1s: torch.Tensor | None = None
+        self.premix_at = 0
         # width -> (runs, layers in runs, KDA layers, layers left out)
         self.stats: dict[int, tuple[int, int, int, tuple[int, ...]]] = {}
         self.heads: dict[int, list[KdaRun]] = {}
@@ -1240,6 +1242,32 @@ def _w2_options(key, ready, cpu, *, grid=False, group=False):
     return options
 
 
+def _premix_at(run, head, key, device) -> int:
+    """Byte offset of this rank's private premix storage, zero if unavailable."""
+    owner = getattr(head, "owner", None)
+    at = getattr(owner, "premix_at", 0)
+    buf = getattr(owner, "k1s", None)
+    if (
+        type(at) is int
+        and at > 0
+        and at % 256 == 0
+        and not getattr(owner, "stub", False)
+        and len(head.layers) == 3
+        and key.join == 2
+        and isinstance(buf, torch.Tensor)
+        and buf.dtype == torch.uint8
+        and buf.device == device
+        and buf.is_contiguous()
+        and buf.data_ptr() != 0
+        and buf.data_ptr() % 256 == 0
+        and at + run.PREMIX_BYTES <= buf.nbytes
+        and run.can_premix(key)
+        and at >= run.k1s_bytes(key)
+    ):
+        return at
+    return 0
+
+
 def configure_exits(runner, by, cpu, aux):
     """Append one scored DSA projection to each compatible group."""
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
@@ -1274,6 +1302,8 @@ def configure_exits(runner, by, cpu, aux):
     grid = bool(down_mode) and tp_agree(
         os.getenv("K31_ROUTE_GRID") == "1" and cpu is not None and cpu.size() == 8, cpu
     )
+    premix = tp_agree(os.getenv("K31_AR_PREMIX") == "1", cpu)
+    premixed: list[int] = []
     gridded: list[int] = []
     down_packed: list[int] = []
     overlapped: list[int] = []
@@ -1394,6 +1424,12 @@ def configure_exits(runner, by, cpu, aux):
                         down = None
             else:
                 scales = None
+        if premix and not first:
+            # Every rank votes, including those with a local column shift or
+            # allocation failure. Preserve the existing fallback order.
+            at = _premix_at(run, head, options[0], runner.scratch.device)
+            if tp_agree(bool(at), cpu):
+                options.insert(0, replace(options[0], premix_at=at))
         for option in options:
             if option not in compiled:
                 try:
@@ -1416,6 +1452,8 @@ def configure_exits(runner, by, cpu, aux):
                     head.owner.tables.keep.append(head.w2_scales.data)
                     down_bytes += head.w2_scales.data.nbytes
                     down_packed.append(i - 1)
+                if premix and option.premix_at:
+                    premixed.append(i - 1)
                 if option.final_sync:
                     overlapped.append(i - 1)
                 if option.w2_group:
@@ -1439,6 +1477,8 @@ def configure_exits(runner, by, cpu, aux):
     from .final import configure_final
 
     configure_final(runner, by, cpu, aux)
+    if premix:
+        logger.info("K31_AR_PREMIX=1 enabled on DSA groups %s", premixed)
     if mode:
         logger.info(
             "K31_W13_SCALE=%d retained %.3f GiB per rank for DSA groups %s",
@@ -1664,7 +1704,18 @@ def install(decode, kinds: dict[int, str]) -> Runs | None:
     if not runs.heads:
         logger.info("%s: no run of 2 .. %d KDA layers; separate launches", OFF, limit)
         return None
-    # K1's regions of the runs (``run.k1s_layout``): K1 of a layer starts
-    # while CTAs still poll the layer before's K2 regions in the runner's
-    runs.k1s = torch.zeros(k1s, dtype=torch.uint8, device=runner.scratch.device)
+    # K1 can start while CTAs still poll K2 in the runner's scratch.
+    # Reserve a separate tail once after the maximum across all widths.
+    # This tensor stays owned by Runs through capture and graph replay.
+    if not stub and 8 in runs.heads and os.getenv("K31_AR_PREMIX") == "1":
+        at = (k1s + 255) // 256 * 256
+        try:
+            runs.k1s = torch.zeros(
+                at + run.PREMIX_BYTES, dtype=torch.uint8, device=runner.scratch.device
+            )
+            runs.premix_at = at
+        except torch.OutOfMemoryError as exc:
+            logger.warning("Kimi premix reservation failed (%s)", exc)
+    if runs.k1s is None:
+        runs.k1s = torch.zeros(k1s, dtype=torch.uint8, device=runner.scratch.device)
     return runs

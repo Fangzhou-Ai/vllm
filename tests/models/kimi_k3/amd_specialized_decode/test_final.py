@@ -192,6 +192,20 @@ def test_final_join_uses_original_scales(
     assert (head.exit_key.ug_scale, head.exit_key.w2_scale) == (ug_scale, w2_scale)
 
 
+def test_final_join_clears_premix_offset(monkeypatch):
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    r, by = _fixture(monkeypatch)
+    head = by[88]
+    at = (head.owner.k1s.nbytes + 255) // 256 * 256
+    head.owner.k1s = torch.empty(at + run.PREMIX_BYTES, dtype=torch.uint8)
+    monkeypatch.setattr(run, "can_premix", lambda key: True)
+    head.exit_key = replace(head.exit_key, premix_at=at)
+    candidate = final._candidate(r, by, AUX)
+    assert candidate is not None and candidate.key.premix_at == 0
+    assert head.exit_key.premix_at == at
+
+
 def test_final_join_requires_rank_agreement(monkeypatch):
     r, by = _fixture(monkeypatch)
     monkeypatch.setenv("K31_FINAL_JOIN", "1")

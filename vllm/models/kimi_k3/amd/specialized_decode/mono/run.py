@@ -57,7 +57,11 @@ from flydsl.expr.typing import Int32, Int64, T, as_ir_value
 from vllm.models.kimi_k3.amd.specialized_decode.mono import dense
 from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
 from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import back as k2a
-from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre, kda
+from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import (
+    dsa_pre,
+    kda,
+    premix,
+)
 from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.kda import (
     COLS,
     HIDDEN,
@@ -552,6 +556,8 @@ class RunBuild:
     route_grid: int = field(default=0, kw_only=True)
     # Only the runtime can enable a five-slot W2 issue group.
     w2_group: int = field(default=0, kw_only=True)
+    # Byte offset into this rank's K1 scratch, chosen by the installer.
+    premix_at: int = field(default=0, kw_only=True)
     # Restrict the W13 epilogue to complete active 32-lane token groups.
     ug_epi: int = field(default=0, kw_only=True)
     # Keep up to five W2 experts in flight per wave on the same C1 join.
@@ -754,6 +760,7 @@ def use_ar_coalesce(key: RunBuild) -> bool:
 # through the scored exit, even at NB1 where PART has just 1792 pairs.
 AR_START = NA * 8 * 2 * 8
 AR_STRIDE = 8 * 8 * 8
+PREMIX_BYTES = 8 * premix.STRIDE
 
 
 def can_ar_ahead(key: RunBuild, *, write: bool = False) -> bool:
@@ -958,6 +965,24 @@ def use_moment_poll(key: RunBuild) -> bool:
     )
 
 
+def can_premix(key: RunBuild) -> bool:
+    """The seven internal seams all read the same immutable block list."""
+    return bool(
+        key.join == 2
+        and key.ar_ahead
+        and not (key.bw or key.timeline or key.dbg)
+        and key.route_grid == key.w2_group == key.w2_scale == key.ug_scale == 1
+        and key.opt & k2.OPT_BATCH
+        and use_ar_coalesce(key)
+        and use_ug_epi(key)
+        and use_k1_perm(key)
+        and can_route_grid(key)
+        and key.nblocks in (1, 2, 3, 4, 5, 6, 7, 8)
+        and key.group_heads == int(key.nblocks <= 6)
+        and key.final_sync == int(key.nblocks in (4, 7, 8))
+    )
+
+
 def use_paired_pv(key: RunBuild) -> bool:
     """Use 16-byte stores for the BF16 DSA value partials on C1 joins."""
     return bool(
@@ -1056,6 +1081,16 @@ def k1s_layout(key: RunBuild) -> dict:
                 start=(end + 63) // 64 * 64,
             )
         )
+    if key.premix_at:
+        end = max(o + n for o, n in lay.values())
+        if (
+            type(key.premix_at) is not int
+            or key.premix_at % 256
+            or key.premix_at < end
+            or key.premix_at + PREMIX_BYTES >= 1 << 31
+        ):
+            raise ValueError("Invalid AttnRes premix scratch offset")
+        lay["premix"] = (key.premix_at, PREMIX_BYTES)
     return lay
 
 
@@ -1992,9 +2027,14 @@ def k1_body(c, c2, cp, key, li):
         # launches there is no such constraint.
         # the slice's loads first: in flight under the hand-off's poll
         if const_expr(key.ar_ahead):
-            ld = kda.ahead_loads(c, bid)
-            reduce_keep(cp, bid, hand, None)
-            kda.ahead_finish(c, bid, ld)
+            if const_expr(key.premix_at != 0):
+                ld = premix.loads(c, bid)
+                reduce_keep(cp, bid, hand, None)
+                premix.finish(c, bid, ld)
+            else:
+                ld = kda.ahead_loads(c, bid)
+                reduce_keep(cp, bid, hand, None)
+                kda.ahead_finish(c, bid, ld)
             rearm_final(cp, bid)
         else:
             sld = k2a.slice_loads(c, bid)
@@ -2120,9 +2160,14 @@ def k2_body(c, key):
         stage_oproj_run(c, bid + BLOCKS - NA, on, rtl)
         stamp(on, tls, tid, 18)
         if const_expr(key.ar_ahead):
-            ld = kda.ahead_loads(c, bid)
-            k2a.stage_reduce(c, bid)
-            kda.ahead_finish(c, bid, ld)
+            if const_expr(key.premix_at != 0):
+                ld = premix.loads(c, bid)
+                k2a.stage_reduce(c, bid)
+                premix.finish(c, bid, ld)
+            else:
+                ld = kda.ahead_loads(c, bid)
+                k2a.stage_reduce(c, bid)
+                kda.ahead_finish(c, bid, ld)
             k2a.rearm_ar(c, bid)
         else:
             if const_expr(key.opt & k2.OPT_PRELOAD):
@@ -2606,9 +2651,21 @@ def ahead_entry(env, key, bid, tid, appended=False):
     ahead = sreg(env["k1s"], AR_START + seam * AR_STRIDE, "part")
     n = 1 if appended else key.nblocks - key.bw
     origin = key.nblocks - 1 if appended else 0
-    kda.ahead_static(
-        a, env["red"], ahead, mb.put, bid % 8, tid % 64, tid // 64, n, origin
-    )
+    if const_expr(key.premix_at != 0):
+        # The eighth seam feeds the scored DSA exit, which reads plain logits.
+        if seam < 7:
+            ptr = env["k1s"] + fx.Int64(key.premix_at + seam * premix.STRIDE)
+            premix.prepare(
+                a, env["red"], ahead, mb.put_words, bid % 8, tid % 64, tid // 64, n, ptr
+            )
+        else:
+            kda.ahead_static(
+                a, env["red"], ahead, mb.put, bid % 8, tid % 64, tid // 64, n
+            )
+    else:
+        kda.ahead_static(
+            a, env["red"], ahead, mb.put, bid % 8, tid % 64, tid // 64, n, origin
+        )
 
 
 @traced
@@ -3037,6 +3094,10 @@ def build(key: RunBuild):
         assert (k2b.UP_TASKS, k2b.UP_N, k2b.ROWS, NA, COLS) == (56, 896, 16, 56, 128)
         assert gemv.token_tiles(s, gemv.tile_rows(k2b.LAT)) == [(0, 8)]
         fold_suffix = "_bs1"
+    if key.premix_at:
+        if not can_premix(key):
+            raise ValueError("AttnRes premix requires an eligible non-writing exit")
+        assert lds_bytes(RedF) >= 1546 * 4
     if key.w2_group:
         # WC1 already requires the streamed packed down path, five slots,
         # 224 W2 tasks and twelve W13 tasks per expert.
@@ -3109,7 +3170,9 @@ def build(key: RunBuild):
         + ("_aux" if key.snapshot else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (
-            "_pv2"
+            f"_p{key.premix_at // 256:x}"
+            if key.premix_at
+            else "_pv2"
             if use_paired_pv(key)
             else "_mw5"
             if use_latent_poll(key)
@@ -3279,6 +3342,11 @@ def build(key: RunBuild):
             c1["rotate"] = use_lat_pair(key) and key.lat_pair == 2
             c1["ar_write"] = key.bw
             c1["ar_coalesce"] = ar_coalesce
+            if key.premix_at:
+                c1["basis"] = k1s + fx.Int64(
+                    key.premix_at + fx.max(2 * li - 1, 0) * premix.STRIDE
+                )
+                c1["cross"] = sreg(c1["basis"], premix.ROW_BYTES, "part")
             c1["moment_poll"] = use_moment_poll(key)
             c1["put_words"] = mb1.put_words
             c1["ahead"] = sreg(
@@ -3468,6 +3536,11 @@ def build(key: RunBuild):
             if key.ar_ahead:
                 c["ar_write"] = key.bw
                 c["ar_coalesce"] = ar_coalesce
+                if key.premix_at:
+                    c["basis"] = k1s + fx.Int64(
+                        key.premix_at + (2 * li) * premix.STRIDE
+                    )
+                    c["cross"] = sreg(c["basis"], premix.ROW_BYTES, "part")
                 c["ahead"] = sreg(k1s, AR_START + 2 * li * AR_STRIDE, "part")
             if key.xpad & 2:
                 c["xrdy"] = sreg(k1s, lay1["xr2"][0], "xr2")

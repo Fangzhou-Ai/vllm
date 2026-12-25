@@ -375,7 +375,16 @@ def test_step_layers_route_through_the_run(monkeypatch, capturing):
     assert step.layer(7) is None
 
 
-def _install(monkeypatch, limit, fail=(), reasons=(), stub=False, aux=(), restart=True):
+def _install(
+    monkeypatch,
+    limit,
+    fail=(),
+    reasons=(),
+    stub=False,
+    aux=(),
+    restart=True,
+    widths=(8,),
+):
     """``runs.install`` over a 16-layer model (K K K D ...; block-write layer
     12) with recorded compiles; returns (runs, kernels by layer, log lines).
     ``restart``: the run kernel takes a block-write layer as a run's first."""
@@ -432,10 +441,124 @@ def _install(monkeypatch, limit, fail=(), reasons=(), stub=False, aux=(), restar
     decode = SimpleNamespace(
         runner=SimpleNamespace(scratch=torch.zeros(1), fault={}),
         backbone=SimpleNamespace(aux_hidden_state_layers=aux),
-        config=SimpleNamespace(widths=(8,)),
-        kernels={8: dict(kernels)},
+        config=SimpleNamespace(widths=widths),
+        kernels={w: dict(kernels) for w in widths},
     )
     return runs_mod.install(decode, kinds), decode.kernels[8], lines, compiled
+
+
+def test_premix_scratch_after_all_widths(monkeypatch):
+    from dataclasses import fields
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "premix_at=256")
+    with pytest.raises(ValueError, match="premix_at"):
+        build_overrides(f.name for f in fields(run.RunBuild))
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "")
+    monkeypatch.setattr(run, "k1s_bytes", lambda k: 513 if k.tokens == 16 else 123)
+    monkeypatch.setenv("K31_AR_PREMIX", "1")
+    owner, _, _, compiled = _install(monkeypatch, 3, widths=(16, 8))
+    assert owner.premix_at == 768
+    assert owner.k1s.nbytes == 768 + run.PREMIX_BYTES
+    assert all(k.premix_at == 0 for k in compiled)
+    stub, *_ = _install(monkeypatch, 3, stub=True)
+    assert stub.premix_at == 0 and stub.k1s.nbytes == 123
+
+    zeros = torch.zeros
+
+    def no_space(*args, **kwargs):
+        if args == (256 + run.PREMIX_BYTES,):
+            raise torch.OutOfMemoryError("optional workspace")
+        return zeros(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "zeros", no_space)
+    fallback, *_ = _install(monkeypatch, 3)
+    assert fallback.premix_at == 0 and fallback.k1s.nbytes == 123
+
+
+def _aligned_bytes(size):
+    buf = torch.empty(size + 255, dtype=torch.uint8)
+    return buf.narrow(0, -buf.data_ptr() % 256, size)
+
+
+def test_premix_scratch_guards():
+    run = SimpleNamespace(
+        PREMIX_BYTES=512, k1s_bytes=lambda k: 513, can_premix=lambda k: True
+    )
+    head = SimpleNamespace(owner=SimpleNamespace(), layers=[1, 2, 3])
+    key = SimpleNamespace(join=2)
+    buf = _aligned_bytes(1280)
+
+    def offset():
+        return runs_mod._premix_at(run, head, key, buf.device)
+
+    assert offset() == 0
+    head.owner.k1s = buf
+    head.owner.premix_at = 768
+    assert offset() == 768
+    for at in (0, 512, 767, 1024):
+        head.owner.premix_at = at
+        assert offset() == 0
+    head.owner.premix_at = 768
+    for invalid in (None, buf[:-1], buf.view(torch.int32), _aligned_bytes(1281)[1:]):
+        head.owner.k1s = invalid
+        assert offset() == 0
+    head.owner.k1s = buf
+    head.owner.stub = True
+    assert offset() == 0
+
+
+@pytest.mark.parametrize("case", ["off", "denied", "remote", "compile", "ok"])
+def test_premix_compile_fallback(monkeypatch, case):
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import dsa, peer
+
+    # Isolate the exit option list from the real kernel's geometry checks.
+    head, _, owner = _run(monkeypatch, [], layers=(4, 5, 6))
+    runner = head.runner
+    runner.pull, runner.scratch = object(), torch.empty(1)
+    base = _w2_scale_base()
+    head.join_key = replace(base, exit_pre=0, share_off=0)
+    owner.premix_at = 768
+    owner.k1s = _aligned_bytes(768 + run.PREMIX_BYTES)
+    nxt = object.__new__(dsa.DsaM1Layer)
+    nxt.layer = SimpleNamespace(layer_idx=7, is_block_write_layer=False)
+    nxt.pre, nxt.pair_iq, nxt.front = True, True, None
+    nxt.width = nxt.q = 8
+    nxt.chunks = [(0, 8, 7)]
+    monkeypatch.setattr(nxt, "_pre_key", lambda delta, score: run.exit_build(base))
+    monkeypatch.setenv("K31_JOIN_EXIT", "1")
+    monkeypatch.setenv("K31_AR_PREMIX", "0" if case == "off" else "1")
+    for name in ("K31_FIRST_EXIT", "K31_FINAL_JOIN", "K31_K2_TILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(run, "k1s_bytes", lambda k: 512)
+    monkeypatch.setattr(run, "can_premix", lambda k: case != "denied")
+    attempts = []
+
+    def record(_, key):
+        attempts.append(key.premix_at)
+        if case == "compile" and key.premix_at:
+            raise RuntimeError("optional kernel unavailable")
+
+    def agree(ok, cpu):
+        return ok and not (case == "remote" and attempts == [768])
+
+    monkeypatch.setattr(peer, "tp_agree", agree)
+    monkeypatch.setattr(runs_mod, "compile_run", record)
+    runs_mod.configure_exits(runner, {4: head, 7: nxt}, None, ())
+    expected = {
+        "off": [0],
+        "denied": [0],
+        "remote": [768, 0],
+        "compile": [768, 0],
+        "ok": [768],
+    }
+    assert attempts == expected[case]
+    assert head.join_key.premix_at == 0
+    assert head.exit_key == replace(base, share_off=0, premix_at=attempts[-1])
 
 
 def test_a_block_write_layer_starts_its_run(monkeypatch):
@@ -1944,6 +2067,59 @@ def test_paired_pv_lane_order():
                     assert col + i not in got
                     got[col + i] = x
         assert got == {i: i for i in range(wave * 128, (wave + 1) * 128)}
+
+
+def test_premix_reservation_and_schedule():
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import premix
+
+    base = replace(
+        _w2_scale_base(),
+        stream_states=True,
+        k1_perm=1,
+        ug_scale=1,
+        w2_scale=1,
+        w2_group=1,
+        route_grid=1,
+    )
+    keys = [
+        replace(
+            base,
+            nblocks=nb,
+            group_heads=int(nb <= 6),
+            snapshot=int(nb >= 7),
+            final_sync=int(nb in (4, 7, 8)),
+        )
+        for nb in range(1, 9)
+    ]
+    keys.extend(
+        replace(keys[i - 1], pack_column=column)
+        for i, column in ((1, 74), (4, 78), (5, 117))
+    )
+    at = (max(map(run.k1s_bytes, keys)) + 255) // 256 * 256
+    for k in keys:
+        assert run.can_premix(k)
+        assert not run.can_premix(replace(k, bw=1, group_heads=0, final_sync=0))
+        assert not run.can_premix(replace(k, ar_ahead=0))
+        assert not run.can_premix(replace(k, route_grid=0))
+        assert not run.can_premix(replace(k, final_sync=1 - k.final_sync))
+        assert not run.can_premix(replace(k, k1_perm=0))
+        assert not run.can_premix(replace(k, join=1))
+        for bad in (at - 1, -256, 256, 1 << 31):
+            with pytest.raises(ValueError, match="premix scratch"):
+                run.k1s_bytes(replace(k, premix_at=bad))
+        active = replace(k, premix_at=at)
+        assert run.can_premix(active)
+        layout = run.k1s_layout(active)
+        assert layout.pop("premix") == (at, run.PREMIX_BYTES)
+        assert layout == run.k1s_layout(k)
+        assert run.k1s_bytes(active) == at + run.PREMIX_BYTES
+    # Each seam is one FP32 tile and 2 tagged words per token per CTA.
+    assert run.PREMIX_BYTES == 8 * premix.STRIDE == 2 << 20
+    assert premix.ROW_BYTES == 8 * run.HIDDEN * 4
+    assert premix.ROW_BYTES + run.NA * 8 * 2 * 8 <= premix.STRIDE
 
 
 def test_c1_w2_group_ownership_and_offsets():

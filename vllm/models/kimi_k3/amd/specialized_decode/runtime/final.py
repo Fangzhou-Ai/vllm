@@ -80,6 +80,7 @@ def _candidate(runner, by, aux):
         final_sync=0,
         route_grid=0,
         w2_group=0,
+        premix_at=0,
     )
     entry = _k2_key(first.layer, runner, 8, False, True, first.key, uv_bf16=True)
     if (
