@@ -676,6 +676,18 @@ The W13 task order, W2 fold, deadlines and common barrier are unchanged.
 The option defaults to 0. Eligible kernels replace `_fr2` with `_eh2`,
 independently of `tag_tree`. Other builds keep their existing schedule.
 
+### Router prefix search on MI355X
+
+Append `,route_radix=1` to `VLLM_KIMI_SD_RUN_BUILD` for a packed
+eight-row TP8 join with `route_vote=1`, `tag_tree=1` and `early_union=1`
+active. This defaults to 0. Eligible kernels use `_rx1` in place of
+`_rv1`. Other launches keep their original search.
+
+Two Wave64 ballots check whether the 16th largest lane maximum falls
+inside a 256-value interval of upper words. A miss restores the upper
+byte before searching the lower byte. Candidate refinement, exact ties,
+rank order and FP32 normalization are unchanged.
+
 ### Routed expert scheduling on MI355X
 
 These settings apply to eight-row TP8 joins with both `early_union=1`

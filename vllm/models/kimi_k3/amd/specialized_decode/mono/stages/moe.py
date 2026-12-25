@@ -39,6 +39,7 @@ import math
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
@@ -727,6 +728,51 @@ def route_bias(c):
     return bv
 
 
+def _route_count(mask):
+    """A Wave64 ballot count fits an i32. Keep it in a scalar register."""
+    return fx.Int32(
+        llvm.inline_asm(
+            T.i32,
+            [fx.Int64(mask).ir_value()],
+            "s_bcnt1_i32_b64 $0, $1",
+            "=s,s,~{scc}",
+            has_side_effects=False,
+        )
+    )
+
+
+def _route_binary(high, start, top, bottom):
+    probe = start
+    for bit in range(top, bottom - 1, -1):
+        # The bracket need not be aligned. Add each bit to its lower bound.
+        candidate = probe + (1 << bit)
+        take = _route_count(ballot(high >= candidate)) >= TOPK
+        probe = take.select(candidate, probe)
+    return probe
+
+
+def _route_interval(pivot):
+    low = fx.min(fx.max(pivot - 64, 0), 65536 - 256)
+    return low, low + 255
+
+
+@traced
+def _route_coarse(lm):
+    """Upper 16 bits of the 16th largest lane maximum, shifted back."""
+    high = (fx.Int32(lm) >> 16) & 65535
+    low, upper = _route_interval(uniform(high))
+    lower_mask = ballot(high >= low)
+    upper_mask = ballot(high > upper)
+    # Include ties at both ends. A miss restores the high byte and
+    # rejoins the same eight probes with an aligned lower bound.
+    miss = (_route_count(lower_mask) < TOPK) | (_route_count(upper_mask) >= TOPK)
+    base = low
+    if unlikely(miss):
+        base = _route_binary(high, fx.Int32(0), 15, 8)
+    threshold = _route_binary(high, base, 7, 0)
+    return fx.Uint32(threshold) << 16
+
+
 @traced
 def stage_route(c, t, bias_v=None):
     """Token t (wave 0): 896 logits, 14 a lane (expert lane + 64 i) -> sigmoid
@@ -740,6 +786,7 @@ def stage_route(c, t, bias_v=None):
     lane, wave, red = c["lane"], c["wave"], c["red"]
     a = c["args"]
     coarse = 16 if c.get("route_bound", False) else 0
+    radix = c.get("route_radix", False)
     vote = c.get("route_vote", False)
     route_wave = c.get("route_wave", 0)
     if wave == 0:
@@ -795,10 +842,14 @@ def stage_route(c, t, bias_v=None):
         # A prefix of the lane-max threshold is a valid lower bound.
         # If more than a wave survives, refine the remaining bits before
         # resorting to full radix selection. Rank always uses all bits.
-        t0 = fx.Uint32(0)
-        for bit in range_constexpr(31, coarse - 1, -1):
-            cand = t0 | fx.Uint32(1 << bit)
-            t0 = (popcount(ballot(lm >= cand)) >= TOPK).select(cand, t0)
+        if const_expr(radix):
+            assert coarse == TOPK == 16 and vote
+            t0 = _route_coarse(lm)
+        else:
+            t0 = fx.Uint32(0)
+            for bit in range_constexpr(31, coarse - 1, -1):
+                cand = t0 | fx.Uint32(1 << bit)
+                t0 = (popcount(ballot(lm >= cand)) >= TOPK).select(cand, t0)
         n_c = count_ge(t0)
         # Separate compile-time specialization from the wave-uniform branch.
         if const_expr(coarse):  # noqa: SIM102

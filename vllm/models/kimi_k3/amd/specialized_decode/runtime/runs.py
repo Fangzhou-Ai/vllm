@@ -116,6 +116,8 @@ def build_overrides(names) -> dict[str, int]:
         raise ValueError("KDA exit_regs must be 0 or 1")
     if out.get("route_vote", 0) not in (0, 1):
         raise ValueError("KDA route_vote must be 0 or 1")
+    if out.get("route_radix", 0) not in (0, 1):
+        raise ValueError("KDA route_radix must be 0 or 1")
     if out.get("ar_coalesce", 0) not in (0, 1):
         raise ValueError("KDA ar_coalesce must be 0 or 1")
     if out.get("k1_stream", 0) not in (0, 1):

@@ -510,6 +510,8 @@ class RunBuild:
     w2_fold: int = field(default=0, kw_only=True)
     # Pair router ranking lanes only on admitted C1 AR-ahead joins.
     route_vote: int = field(default=0, kw_only=True)
+    # Accelerate the high-word search for the router's candidate threshold.
+    route_radix: int = field(default=0, kw_only=True)
     # Runtime-only. The entry computes all immutable AttnRes logits.
     ar_ahead: int = field(default=0, kw_only=True)
     # Coalesce the eight-row AttnRes reads on pulled, scored joins.
@@ -596,6 +598,8 @@ class RunBuild:
             object.__setattr__(self, "dbt", k2.LEAN_ON[2] if lean_on else 0)
         if self.route_vote not in (0, 1):
             raise ValueError("KDA route_vote must be 0 or 1")
+        if self.route_radix not in (0, 1):
+            raise ValueError("KDA route_radix must be 0 or 1")
         if self.ar_coalesce not in (0, 1):
             raise ValueError("KDA ar_coalesce must be 0 or 1")
         if self.k1_stream not in (0, 1):
@@ -820,6 +824,16 @@ def use_tag_tree(key: RunBuild) -> bool:
         and key.ug_issue == 2
         and use_ug_first_row(key)
         and use_w2_fold(key)
+    )
+
+
+def use_route_radix(key: RunBuild) -> bool:
+    """Only the packed eight-row TP8 join uses the short prefix search."""
+    return bool(
+        key.route_radix
+        and use_route_vote(key)
+        and use_tag_tree(key)
+        and use_early_union(key)
     )
 
 
@@ -2699,6 +2713,7 @@ def build(key: RunBuild):
         i: RedI
 
     route_vote = use_route_vote(key)
+    route_radix = use_route_radix(key)
     ug_issue = key.ug_issue if use_ug_issue(key) else 0
     ug_first_row = use_ug_first_row(key)
     if ug_first_row:
@@ -2901,7 +2916,15 @@ def build(key: RunBuild):
         + (f"_db{dbt_of(key)}" if dbt_of(key) else "")
         + (f"_xp{key.xpad}" if key.xpad else "")
         + (f"_wt{waits_of(key)}" if waits_of(key) else "")
-        + ("_rv1" if route_vote else "_rw1" if key.route_wave else "")
+        + (
+            "_rx1"
+            if route_radix
+            else "_rv1"
+            if route_vote
+            else "_rw1"
+            if key.route_wave
+            else ""
+        )
         + ("_dx1" if use_exit_regs(key) else "")
         + (
             "_ks3"
@@ -3161,6 +3184,7 @@ def build(key: RunBuild):
             c["k2tile"] = key.k2tile
             c["route_wave"] = key.route_wave
             c["route_vote"] = route_vote
+            c["route_radix"] = route_radix
             c["ug_issue"] = ug_issue
             c["ug_first_row"] = ug_first_row
             c["route_bound"] = bool(key.opt & k2.OPT_ROUTE_BOUND) and s <= 8

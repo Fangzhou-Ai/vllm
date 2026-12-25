@@ -1232,6 +1232,71 @@ def test_c1_w13_w2_guards(monkeypatch, option):
         assert not enabled(other)
 
 
+def test_c1_route_radix_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer, run
+
+    base = replace(
+        _ar_coalesce_base(),
+        ug_issue=2,
+        ug_first_row=1,
+        w2_fold=1,
+        ar_coalesce=1,
+        k1_stream=1,
+        tag_tree=1,
+        early_union=1,
+    )
+    assert not run.use_route_radix(base)
+    names = [f.name for f in fields(base)]
+    with pytest.raises(ValueError, match="route_radix"):
+        replace(base, route_radix=2)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "route_radix=-1")
+    with pytest.raises(ValueError, match="route_radix"):
+        build_overrides(names)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "route_radix=1")
+    key = replace(base, **build_overrides(names))
+    assert run.use_route_radix(key)
+    assert run.k1s_layout(key) == run.k1s_layout(base)
+    assert run.entry_key(key) == run.entry_key(base)
+    write = replace(key, nblocks=8, bw=1, snapshot=1, pack_column=122)
+    assert run.use_route_radix(write)
+    for other in (
+        replace(key, route_vote=0),
+        replace(key, early_union=0),
+        replace(key, tag_tree=0),
+        replace(key, opt=key.opt & ~layer.OPT_ROUTE_BOUND),
+        replace(key, tokens=4, qlen=4),
+        replace(key, final_join=True),
+        replace(key, timeline=True),
+    ):
+        assert not run.use_route_radix(other)
+
+
+def test_route_prefix_search(monkeypatch):
+    """The lower bound may be unaligned, or miss above or below a tied key."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
+
+    class Count(int):
+        def __ge__(self, value):
+            return SimpleNamespace(select=lambda a, b: a if int(self) >= value else b)
+
+    monkeypatch.setattr(moe, "fx", SimpleNamespace(min=min, max=max))
+    monkeypatch.setattr(moe, "ballot", lambda mask: mask.count_nonzero().item())
+    monkeypatch.setattr(moe, "_route_count", Count)
+    for pivot in (0, 65, 0xBF13, 65535):
+        low, upper = moe._route_interval(pivot)
+        assert 0 <= low <= pivot <= upper <= 65535 and upper - low == 255
+        for target in (low - 1, low, upper, upper + 1):
+            if not 0 <= target <= 65535:
+                continue
+            high = torch.tensor([pivot] + [65535] * 14 + [target] * 17 + [0] * 32)
+            base = low
+            if target < low or target > upper:
+                base = moe._route_binary(high, 0, 15, 8)
+            assert moe._route_binary(high, base, 7, 0) == target
+
+
 def test_c1_early_union_guards(monkeypatch):
     from dataclasses import fields, replace
 
