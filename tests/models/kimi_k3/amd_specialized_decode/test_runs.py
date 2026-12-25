@@ -2855,6 +2855,52 @@ def test_w2_row_ownership():
             assert (total + bid) // 256 == (total + row) // 256
 
 
+def test_staggered_o_layout():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    # Each CT word is read once. In the live half of every DPP row the
+    # two local words and two words from lane + 8 form the old LDS vector.
+    words: list[int] = []
+    for chunk in range(12):
+        for lane in range(64):
+            local = run.o_core_offsets(chunk, lane)
+            for start in local:
+                words.extend((start, start + 1))
+            if lane & 8:
+                continue
+            other = run.o_core_offsets(chunk, lane + 8)
+            k = chunk * 128 + (lane // 16) * 8
+            for q in range(4):
+                ref = (k // 16 + 2 * q) * 64 + (lane % 16) * 8 + k % 16 // 2
+                assert (local[q], other[q]) == (ref, ref + 2)
+    assert sorted(words) == list(range(6144))
+
+    # Track every FP32 partial to the sending lane, including the true
+    # short tail of 128 tiles in the third round.
+    first, step, rounds = run.omap_of(96)
+    assert (first, step, rounds) == (96, 160, 3)
+    tiles: list[int] = []
+    owners = {}
+    for j in range(rounds):
+        tiles.extend(range(j * step, min((j + 1) * step, 448)))
+        for tid in range(512):
+            addr = j * 2048 + run.o_partial_offset(tid)
+            for k in range(4):
+                assert addr + k not in owners
+                owners[addr + k] = (j, tid // 64, 4 * (tid % 64 // 16) + k, tid % 16)
+    assert tiles == list(range(448))
+    assert 4 * (max(owners) + 1) <= run.DMA_BASE
+    for j in range(rounds):
+        for lane in range(64):
+            token, pair = divmod(lane, 8)
+            tid = 16 * (pair // 2) + token
+            addr = j * 2048 + run.o_partial_offset(tid) + 2 * (pair & 1)
+            for wave in range(8):
+                for k in range(2):
+                    actual = owners[addr + wave * 256 + k]
+                    assert actual == (j, wave, 2 * pair + k, token)
+
+
 def test_k2_mx_early_guards(monkeypatch):
     from dataclasses import fields, replace
 
@@ -2917,6 +2963,12 @@ def test_k2_mx_early_guards(monkeypatch):
             assert run.use_shared_w13_scales(up) == (compact and nb == 8)
             assert run.use_raw_moments(up) == (compact and nb == 8)
             assert run.use_w2_swap(up) == (compact and nb == 8)
+            assert not run.use_staggered_o(up)
+            owner = replace(up, owner_final=1)
+            assert run.use_staggered_o(owner) == (compact and nb == 8)
+            assert not run.use_staggered_o(replace(owner, omap=0))
+            assert not run.use_staggered_o(replace(owner, cflag=1))
+            assert not run.use_staggered_o(replace(owner, xnap=1))
             assert not run.use_w2_swap(replace(up, bw=1))
             assert not run.use_w2_swap(replace(up, k1_perm=0))
             if nb in (3, 5):

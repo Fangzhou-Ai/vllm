@@ -28,7 +28,7 @@ The hand-offs (what a launch boundary was):
 - K1(i) -> K2(i), the core rows (96 KDA tasks -> every o_proj CTA): tagged
   pairs (no store drain) behind a flag a task that is put without a drain; an
   o_proj CTA, its weights in flight, spins on the flags and then polls the
-  tagged rows into LDS.
+  tagged rows. The eight-block owner path assembles them in registers.
 
 The descriptor table (and the peer bases) is copied into LDS at the launch's
 start (``tab`` 1) and a layer's body reads its row there (``RowArgs``): a
@@ -49,6 +49,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
@@ -1179,6 +1180,18 @@ def can_owner_final(key: RunBuild) -> bool:
     return bool(key.nblocks == 8 and key.up_front == 2 and use_w2_swap(key))
 
 
+def use_staggered_o(key: RunBuild) -> bool:
+    """Panel CT, eight live tokens and one-shot peer stores in DSA 87."""
+    return bool(
+        key.owner_final
+        and can_owner_final(key)
+        and key.omap
+        and not key.xnap
+        and key.opt & k2.OPT_SENT
+        and not k2a.two_shot(key.tokens)
+    )
+
+
 def use_late_w13_tail(key: RunBuild) -> bool:
     """Issue the last two successor reads after the partial-sum barrier."""
     return bool(
@@ -1562,6 +1575,120 @@ def omap_of(ntask):
     return ob0, n_o, (k2.OTASKS + n_o - 1) // n_o
 
 
+def o_core_offsets(chunk, lane):
+    """Pairs of BF16 words for one 128-column panel, in CT mailbox order."""
+    group = lane // 16
+    token = lane % 8
+    half = (lane // 8) % 2
+    start = chunk * 512 + (group // 2) * 64 + token * 8 + (group % 2) * 4 + half * 2
+    return [start + 128 * q for q in range(4)]
+
+
+@traced
+def o_core_registers(c):
+    """Acquire the 12 tagged CT chunks across eight waves without an LDS copy."""
+    wave = c["wave"]
+
+    def packet(chunk):
+        return [(c["ct"], off, 2) for off in o_core_offsets(chunk, c["lane"])]
+
+    def words(pairs):
+        return fx.Vector.from_elements([v for pair in pairs for v in pair], fx.Int32)
+
+    first = fx.Vector.filled(8, 0, fx.Int32)
+    second = fx.Vector.filled(8, 0, fx.Int32)
+    if wave < 4:
+        data = c["poll"](packet(wave) + packet(wave + WAVES), batch=8)
+        first = words(data[:4])
+        second = words(data[4:])
+    else:
+        low = c["poll"](packet(wave), batch=4)
+        first = words(low)
+    return first, second
+
+
+def o_fragments(packets):
+    # In each group of 16 lanes, lanes 0..7 supply the first four BF16s
+    # and lanes 8..15 the second four for the same eight output tokens.
+    # DPP shifts the upper half into the lanes with live accumulators.
+    def other(v):
+        return fx.Int32(update_dpp_i32(v, v, 0x108, 0xF, 0x3, False))
+
+    return [
+        fx.Vector.from_elements(
+            [v[2 * q], v[2 * q + 1], other(v[2 * q]), other(v[2 * q + 1])],
+            fx.Int32,
+        )
+        for v in packets
+        for q in range(4)
+    ]
+
+
+def o_partial_offset(tid):
+    # Swap the two eight-token halves on alternate sets of four rows.
+    return (tid ^ ((tid >> 1) & 8)) * 4
+
+
+def o_reduce_pair(partials, token, pair):
+    start = o_partial_offset(16 * (pair // 2) + token) + 2 * (pair & 1)
+    lo, hi = fx.Float32(0.0), fx.Float32(0.0)
+    for wave in range(WAVES):
+        values = fx.Vector(
+            fx.ptr_load(
+                partials + start + 256 * wave,
+                result_type=fx.Vector.make_type(2, fx.Int32),
+            )
+        ).bitcast(fx.Float32)
+        lo = lo + values[0]
+        hi = hi + values[1]
+    return bf16_round(lo), bf16_round(hi)
+
+
+def o_product(xs, ops):
+    acc = fx.Vector.filled(4, 0.0, fx.Float32)
+    for q in range(8):
+        acc = k2a.mfma_bf16(
+            ops[q // 4][q % 4].bitcast(fx.BFloat16), xs[q].bitcast(fx.BFloat16), acc
+        )
+    return acc
+
+
+@traced
+def staggered_oproj(c, g, step, rounds):
+    """Wave j sends tile j while the other waves start the next product.
+
+    Each tile owns 8 KiB of retired XL storage. Its partials stay live
+    until the last barrier. No sender waits for another tile's reduction.
+    """
+    assert (rounds, step, k2.OTASKS) == (3, 160, 448)
+    assert rounds * THREADS * 4 * 4 <= DMA_BASE
+    wave, lane = c["wave"], c["lane"]
+    ops = [
+        k2a.o_loads(
+            c,
+            fx.min(g + step * j, k2.OTASKS - 1),
+            (g + step * j < k2.OTASKS) if j == 2 else None,
+        )
+        for j in range(rounds)
+    ]
+    xs = o_fragments(o_core_registers(c))
+    for j in range_constexpr(rounds):
+        tile = g + j * step
+        if tile < k2.OTASKS:
+            acc = o_product(xs, ops[j])
+            dst = c["xl"] + j * 2048
+            fx.ptr_store(acc.bitcast(fx.Int32), dst + o_partial_offset(c["tid"]))
+            gpu.barrier()
+            if wave == j:
+                token, pair = lane // 8, lane % 8
+                lo, hi = o_reduce_pair(dst, token, pair)
+                word = k2a.sent_word(bf16_pair(lo, hi))
+                idx = k2a.sent_ix(c["rank"], tile * 16 + 2 * pair, token, 8, HIDDEN)
+                for p in range_constexpr(TP_):
+                    k2a.put_sent(c["ars_peer"][p], idx, word)
+    gpu.barrier()
+
+
 @traced
 def oproj_tasks(c, g, step, rounds, on, rtl):
     """o_proj tasks g, g + step, .. (``rounds``; past 447: none) on the core
@@ -1629,8 +1756,12 @@ def stage_oproj_run(c, gi, on, rtl):
     placement (a CTA in front of it has no o_proj task and no core poll)."""
     if const_expr(c["omap"]):
         ob0, step, rounds = omap_of(c["ntask"])
+        staggered = c.get("staggered_o", False)
         if c["bid"] >= ob0:
-            oproj_tasks(c, c["bid"] - ob0, step, rounds, on, rtl)
+            if const_expr(staggered):
+                staggered_oproj(c, c["bid"] - ob0, step, rounds)
+            else:
+                oproj_tasks(c, c["bid"] - ob0, step, rounds, on, rtl)
     else:
         oproj_tasks(c, gi, k2.O_N, k2.O_ROUNDS, on, rtl)
 
@@ -3676,6 +3807,7 @@ def build(key: RunBuild):
         + ("_aux" if key.snapshot else "")
         + ("_bx" if use_batched_mx_x(key) else "")
         + ("_fo" if key.owner_final else "")
+        + ("_os" if use_staggered_o(key) else "")
         + ("_dw" if use_w2_swap(key) else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (
@@ -4021,6 +4153,7 @@ def build(key: RunBuild):
             c["inter_prefetch"] = use_inter_prefetch(key)
             c["ug_interleave"] = mx_schedule(key) == 4
             c["ct_panel"] = mx_schedule(key) == 8
+            c["staggered_o"] = use_staggered_o(key)
             c["moment_poll"] = use_moment_poll(key)
             c["latent_poll"] = use_latent_poll(key)
             c["final_sync"] = key.final_sync
