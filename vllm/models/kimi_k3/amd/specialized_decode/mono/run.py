@@ -1164,6 +1164,11 @@ def use_late_w13_tail(key: RunBuild) -> bool:
     )
 
 
+def use_batched_mx_x(key: RunBuild) -> bool:
+    """Issue each K2 activation panel before starting its matrix products."""
+    return mx_schedule(key) == 4 and use_late_w13_tail(key)
+
+
 def use_inter_prefetch(key: RunBuild) -> bool:
     """Overlap the first INTER check with the last three W2 slots."""
     return bool(
@@ -3609,6 +3614,7 @@ def build(key: RunBuild):
         + (f"_join{key.join}" if key.join else "")
         + ("_sdp1" if use_sd_pair(key) else "")
         + ("_aux" if key.snapshot else "")
+        + ("_bx" if use_batched_mx_x(key) else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (
             f"_wt2j{key.premix_at // 256:x}"
@@ -3960,6 +3966,7 @@ def build(key: RunBuild):
             c["pack_down"] = k2.pack_down_enabled(s, key.opt)
             c["k2tile"] = key.k2tile
             c["mx_gate"] = key.mx_gate
+            c["batch_mx_x"] = use_batched_mx_x(key)
             if key.up_front:
                 c["up_front"] = key.up_front
                 # Four 64 KiB panels in premix slot 7, one per layer.

@@ -578,6 +578,10 @@ def mx_early_compute(c, kind, i, q, ops):
             for h in range(2)
         ]
         xs.append((code, x))
+    if const_expr(c.get("batch_mx_x", False)):
+        # Keep the later X loads in flight while the first MFMA consumes
+        # its three inputs. This only constrains instruction scheduling.
+        rocdl.sched_barrier(0)
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
     for j in range_constexpr(per):
         code, x = xs[j]
