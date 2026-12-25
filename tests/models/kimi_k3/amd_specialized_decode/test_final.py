@@ -201,7 +201,13 @@ def test_final_join_clears_premix_offset(monkeypatch):
     head.owner.k1s = torch.empty(at + run.PREMIX_BYTES, dtype=torch.uint8)
     monkeypatch.setattr(run, "can_premix", lambda key: True)
     head.exit_key = replace(
-        head.exit_key, premix_at=at, mx_input=1, mx_gate=1, up_front=2, owner_final=1
+        head.exit_key,
+        premix_at=at,
+        mx_input=1,
+        mx_gate=1,
+        up_front=2,
+        owner_final=1,
+        o_tile=1,
     )
     candidate = final._candidate(r, by, AUX)
     assert candidate is not None and candidate.key.premix_at == 0
@@ -209,6 +215,7 @@ def test_final_join_clears_premix_offset(monkeypatch):
     assert candidate.key.mx_input == 0 and head.exit_key.mx_input == 1
     assert candidate.key.mx_gate == 0 and head.exit_key.mx_gate == 1
     assert candidate.key.up_front == 0 and head.exit_key.up_front == 2
+    assert candidate.key.o_tile == 0 and head.exit_key.o_tile == 1
     assert candidate.key.owner_final == 0 and head.exit_key.owner_final == 1
 
 
@@ -351,6 +358,7 @@ def test_terminal_layout(monkeypatch):
         {"bw": 1},
         {"snapshot": 1},
         {"k2tile": 2},
+        {"o_tile": 1},
         {"owner_final": 1},
         {"mx_gate": 1},
         {"ar_ahead": 1},

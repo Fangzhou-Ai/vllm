@@ -3179,6 +3179,7 @@ def test_k2_mx_storage():
         for name, (src, _) in tiles.items():
             row[at(name)] = src.address
     before = plain.rows(rows)
+    _check_o_tile_rows(mx, rows)
     desc = mx.rows(rows, mx_gate=True)
     for name, source, parts in (("w_ld", w[-448:], 2), ("w_sgu", w[:1536], 1)):
         # Decode every physical byte independently, including four padded
@@ -3270,6 +3271,151 @@ def test_k2_tile_layout():
     for bad in (w[:112], w.t(), w.view(torch.int16), w.t().contiguous().t()):
         with pytest.raises(ValueError, match="BF16"):
             _k2_weight("w_gate", bad, 0, device)
+
+
+def test_o_tile_options(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    monkeypatch.delenv("K31_O_TILE", raising=False)
+    assert not runs_mod._o_tile_blocks(run)
+    for value in ("0", "1", "4,7", "3,,5", "44", "on"):
+        monkeypatch.setenv("K31_O_TILE", value)
+        assert not runs_mod._o_tile_blocks(run)
+    monkeypatch.setenv("K31_O_TILE", "4")
+    assert runs_mod._o_tile_blocks(run) == {4}
+    monkeypatch.setenv("K31_O_TILE", "3,4,5,6,8")
+    assert runs_mod._o_tile_blocks(run) == {3, 4, 5, 6, 8}
+
+    base = replace(_raw_moment_base(), up_front=2)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "o_tile=1")
+    with pytest.raises(ValueError, match="o_tile"):
+        build_overrides(f.name for f in fields(base))
+    for bad in (-1, True, 2):
+        with pytest.raises(ValueError, match="o_tile"):
+            replace(base, o_tile=bad)
+    assert not base.o_tile and not run.can_tile_o(base)
+    for nb in range(1, 9):
+        k = replace(
+            base,
+            nblocks=nb,
+            snapshot=int(nb >= 7),
+            group_heads=int(nb <= 6),
+            owner_final=int(nb == 8),
+            final_sync=int(nb in (4, 7, 8)),
+        )
+        if nb not in (3, 4, 5, 6, 8):
+            assert not run.can_tile_o(k)
+            continue
+        assert run.can_tile_o(k)
+        tiled = replace(k, o_tile=1)
+        assert run.entry_key(k) == run.entry_key(tiled)
+        assert run.exit_build(k) == run.exit_build(tiled)
+        assert run.k1s_layout(k) == run.k1s_layout(tiled)
+        for change in (
+            dict(pack_column=78),
+            dict(terminal=True),
+            dict(final_join=True),
+            dict(bw=1),
+            dict(dense_first=True),
+            dict(ohold=1),
+            dict(xnap=1),
+            dict(up_front=1),
+            dict(exit_pre=0.0),
+            dict(share_off=0),
+            dict(mx_gate=0),
+            dict(k2tile=0),
+        ):
+            assert not run.can_tile_o(replace(k, **change)), change
+
+    key = replace(base, nblocks=4, snapshot=0, group_heads=1)
+    tiles = SimpleNamespace(first=39)
+    packed = object()
+    tiled = replace(key, o_tile=1)
+    seen = []
+
+    def fail(*args):
+        raise RuntimeError("injected")
+
+    choose = runs_mod._tile_o
+    monkeypatch.setattr(runs_mod, "compile_run", fail)
+    tiles.with_o = lambda layers: packed
+    assert choose(run, key, tiles, [], {}) == (key, tiles)
+    monkeypatch.setattr(runs_mod, "compile_run", lambda mod, k: seen.append(k))
+    compiled: dict[object, bool] = {}
+    tiles.with_o = fail
+    assert choose(run, key, tiles, [], compiled) == (key, tiles)
+    tiles.with_o = lambda layers: packed
+    assert choose(run, key, tiles, [], compiled) == (tiled, packed)
+    tiles.first = 43
+    shifted = replace(key, pack_column=78)
+    assert choose(run, shifted, tiles, [], compiled) == (shifted, tiles)
+    assert choose(run, key, tiles, [], compiled) == (tiled, packed)
+    assert seen == [tiled]
+
+
+@torch.inference_mode(False)
+def _check_o_tile_rows(mx, ordinary):
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import O_GROUP_BYTES
+
+    gen = torch.Generator().manual_seed(635)
+    at = run.ROW_FIELDS.index
+    raw = torch.randint(
+        -32768, 32768, (4, 7168, 1536), dtype=torch.int16, generator=gen
+    )
+    raw[:, 0, :6] = torch.tensor([0, -32768, 1, -32767, 32704, -1])
+    layers = []
+    rows = [r.copy() for r in ordinary]
+    for i, row in enumerate(rows):
+        w = raw[i].view(torch.bfloat16)
+        row[at("w_o")] = w.data_ptr()
+        proj = SimpleNamespace(weight=w)
+        layers.append(
+            SimpleNamespace(
+                layer_idx=mx.first + i, self_attn=SimpleNamespace(o_proj=proj)
+            )
+        )
+    before = mx.rows(rows, mx_gate=True)
+    tiles = mx.with_o(layers)
+    assert tiles.nbytes - mx.nbytes == O_GROUP_BYTES == 84 * 2**20
+    assert not mx.o_addresses
+    captured = tiles.rows(rows, mx_gate=True, o_tile=True)
+    assert mx.rows(rows, mx_gate=True) == before
+    for i, row in enumerate(captured):
+        src, dst = tiles.layers[i]["w_o"]
+        assert src.address == rows[i][at("w_o")] != dst.address
+        expected = before[i].copy()
+        expected[at("w_o")] = dst.address
+        assert row == expected
+        # One 128-column chunk per wave plus four extra chunks on waves 0..3.
+        # Compare raw bits including subnormals, both zeros and NaN payloads.
+        physical = dst.tensor.view(torch.int16).view(448, 12, 4, 4, 16, 8)
+        assert torch.equal(
+            physical.permute(0, 4, 1, 2, 3, 5), raw[i].view(448, 16, 12, 4, 4, 8)
+        )
+    with pytest.raises(RuntimeError, match="O layout"):
+        tiles.rows(rows, mx_gate=True)
+    with pytest.raises(RuntimeError, match="O layout"):
+        mx.rows(rows, mx_gate=True, o_tile=True)
+    with pytest.raises(ValueError, match="four-layer"):
+        mx.with_o(layers[::-1])
+    for name in ("w_o", "bw", "skip_k1", "slot"):
+        corrupt = [r.copy() for r in rows]
+        corrupt[0][at(name)] += 1
+        with pytest.raises(RuntimeError, match="changed"):
+            tiles.rows(corrupt, mx_gate=True, o_tile=True)
+    with pytest.raises(RuntimeError, match="changed"):
+        tiles._replace(o_addresses=tiles.o_addresses[::-1]).rows(
+            rows, mx_gate=True, o_tile=True
+        )
+    dst.tensor.zero_()
+    with pytest.raises(RuntimeError, match="changed"):
+        tiles.rows(rows, mx_gate=True, o_tile=True)
+    raw.zero_()
+    with pytest.raises(RuntimeError, match="changed"):
+        tiles.rows(rows, mx_gate=True, o_tile=True)
 
 
 def test_k2_tile_rows():

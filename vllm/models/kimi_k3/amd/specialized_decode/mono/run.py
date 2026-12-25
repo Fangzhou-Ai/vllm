@@ -557,6 +557,8 @@ class RunBuild:
     final_sync: int = field(default=0, kw_only=True)
     # Runtime-only. Reduce FINAL on the rank that owns the UP rows.
     owner_final: int = field(default=0, kw_only=True)
+    # Private rank-local BF16 tiles for the four joined output projections.
+    o_tile: int = field(default=0, kw_only=True)
     # TP-agreed paired router loads and compaction, only for C1 WC1.
     route_grid: int = field(default=0, kw_only=True)
     # Only the runtime can enable a five-slot W2 issue group.
@@ -652,6 +654,8 @@ class RunBuild:
             raise ValueError("KDA final_sync requires 0 or 1 with packed W2")
         if type(self.owner_final) is not int or self.owner_final not in (0, 1):
             raise ValueError("KDA owner_final must be 0 or 1")
+        if type(self.o_tile) is not int or self.o_tile not in (0, 1):
+            raise ValueError("KDA o_tile must be 0 or 1")
         if self.route_grid not in (0, 1) or (self.route_grid and not self.w2_scale):
             raise ValueError("KDA route_grid requires 0 or 1 with packed W2")
         if self.w2_group not in (0, 1) or (
@@ -1111,6 +1115,26 @@ def can_mx_up(key: RunBuild) -> bool:
     )
 
 
+O_TILE_BLOCKS = (3, 4, 5, 6, 8)
+
+
+def can_tile_o(key: RunBuild) -> bool:
+    """Local O layout only on regular, unshifted, scored C1 groups."""
+    return bool(
+        key.nblocks in O_TILE_BLOCKS
+        and key.tokens == key.qlen == 8
+        and key.pack_column == -1
+        and key.up_front == key.join == key.k2tile == 2
+        and key.snapshot == int(key.nblocks >= 7)
+        and key.owner_final == int(key.nblocks == 8)
+        and key.omap == 1
+        and not (key.ohold or key.xnap or key.terminal or key.cflag or key.ent)
+        and key.inline_top
+        and key.share_off
+        and can_mx_up(key)
+    )
+
+
 def can_mx_write_up(key: RunBuild) -> bool:
     """Keep the append and full FINAL drain. Only the eighth slot is used."""
     return bool(
@@ -1370,7 +1394,13 @@ def can_terminal(key: RunBuild) -> bool:
         and use_sd_pair(key)
         and not (key.bw or key.snapshot or key.dense_first or key.final_join)
         and not (key.exit_pre or key.exit_regs or key.share_off or key.ar_ahead)
-        and not (key.k2tile or key.owner_final or key.final_sync or key.route_grid)
+        and not (
+            key.k2tile
+            or key.owner_final
+            or key.o_tile
+            or key.final_sync
+            or key.route_grid
+        )
         and not (key.ug_scale or key.w2_scale or key.w2_group or key.premix_at)
         and not (key.mx_input or key.mx_gate or key.up_front)
     )
@@ -3788,6 +3818,8 @@ def build(key: RunBuild):
         assert WAVES == TP_ == k2b.TP == 8 and THREADS == WAVES * 64
         assert xl_words >= (WAVES - 1) * 64
         assert DMA_BASE >= (WAVES - 1) * 64 * 4
+    if key.o_tile and not can_tile_o(key):
+        raise ValueError("Tiled O requires a regular unshifted eight-row MX join")
     if key.up_front:
         if not (can_mx_up(key) or can_mx_write_up(key)):
             raise ValueError("MX latent up requires a paired eight-row MX projection")
@@ -3872,7 +3904,10 @@ def build(key: RunBuild):
     name = (
         f"k3_mono_kda_run_s{s}_l{L}_nb{key.nblocks}_o{key.opt}_late{key.late}"
         f"_ip{key.inproj}_k{key.kda0}_cf{key.cflag}_tail{key.tail}_tab{key.tab}_nap{key.nap}"
-        f"_xb{key.xb}n{key.xbn}_pre{key.pre}_oh{key.ohold}_xn{key.xnap}_om{key.omap}_wv{key.wv}_kd{key.kdr}"
+        f"_xb{key.xb}n{key.xbn}_pre{key.pre}"
+        # The tiled schedule fixes ohold=xnap=0. Keep long NB8 names short.
+        + ("_op" if key.o_tile else f"_oh{key.ohold}_xn{key.xnap}")
+        + f"_om{key.omap}_wv{key.wv}_kd{key.kdr}"
         + (
             "_eh2"
             if use_early_union(key)
@@ -3991,6 +4026,9 @@ def build(key: RunBuild):
         + ("_dbg" if key.dbg else "")
         + ("_bw" if key.bw else "")
     )
+
+    if key.o_tile and len(name) > 249:
+        raise ValueError("Tiled O kernel symbol too long")
 
     @traced
     def layer_iter(env, li):
@@ -4245,6 +4283,7 @@ def build(key: RunBuild):
                 )
             c["inter_prefetch"] = use_inter_prefetch(key)
             c["ug_interleave"] = mx_schedule(key) == 4
+            c["o_tile"] = key.o_tile
             c["ct_panel"] = mx_schedule(key) == 8
             c["staggered_o"] = use_staggered_o(key)
             c["moment_poll"] = use_moment_poll(key)

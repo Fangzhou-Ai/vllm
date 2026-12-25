@@ -75,6 +75,7 @@ _NOT_OVERRIDABLE = frozenset(
         "k2tile",
         "ug_scale",
         "w2_scale",
+        "o_tile",
         "owner_final",
         "final_sync",
         "route_grid",
@@ -506,7 +507,9 @@ class PendingExit(NamedTuple):
             if key.k2tile:
                 if self.head.k2_tiles is None:
                     raise RuntimeError("Missing K2 tiles for the joined exit")
-                rows = self.head.k2_tiles.rows(rows, mx_gate=bool(key.mx_gate))
+                rows = self.head.k2_tiles.rows(
+                    rows, mx_gate=bool(key.mx_gate), o_tile=bool(key.o_tile)
+                )
                 if key.up_front:
                     if self.head.mx_up is None:
                         raise RuntimeError("Missing joined K2 MX up weights")
@@ -1328,6 +1331,43 @@ def _mx_up_options(run, key, first, cpu):
     return [key]
 
 
+def _o_tile_blocks(run) -> frozenset[int]:
+    """Opt in by regular block count, for example K31_O_TILE=4."""
+    value = os.getenv("K31_O_TILE", "")
+    if value in ("", "0"):
+        return frozenset()
+    blocks = value.split(",")
+    if not set(blocks).issubset(map(str, run.O_TILE_BLOCKS)):
+        logger.warning("Ignoring unsupported K31_O_TILE=%r", value)
+        return frozenset()
+    return frozenset(map(int, blocks))
+
+
+def _tile_o(run, key, tiles, layers, compiled):
+    """The ordinary key and MX tiles have already been admitted on every rank.
+
+    O pointers are rank-local. This permutation changes neither the products
+    nor the peer protocol. A shifted rank or a failed allocation can keep
+    its original key and descriptors without another TP agreement.
+    """
+    if not run.can_tile_o(key) or (tiles.first + 1) // 12 + 1 != key.nblocks:
+        return key, tiles
+    candidate = replace(key, o_tile=1)
+    if candidate not in compiled:
+        try:
+            compile_run(run, candidate)
+            compiled[candidate] = True
+        except Exception as exc:
+            logger.warning("O tile build failed at DSA %d (%s)", tiles.first, exc)
+            compiled[candidate] = False
+    if compiled[candidate]:
+        try:
+            return candidate, tiles.with_o(layers)
+        except Exception as exc:
+            logger.warning("O tile setup failed at DSA %d (%s)", tiles.first, exc)
+    return key, tiles
+
+
 def configure_exits(runner, by, cpu, aux):
     """Append one scored DSA projection to each compatible group."""
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
@@ -1338,7 +1378,7 @@ def configure_exits(runner, by, cpu, aux):
 
     from .mx_input import EXTRA_BYTES, pack_inputs
     from .mx_up import MXUp
-    from .tiled import MX_GROUP_BYTES
+    from .tiled import MX_GROUP_BYTES, O_GROUP_BYTES
     from .w2_scale import W2Scales
     from .w13_scale import W13Scales, agreed_mode
 
@@ -1376,6 +1416,8 @@ def configure_exits(runner, by, cpu, aux):
     )
     gate = mx and tp_agree(os.getenv("K31_K2_MXFP8") == "1", cpu)
     up = gate and premix and tp_agree(os.getenv("K31_UP_MXFP8") == "1", cpu)
+    o_blocks = _o_tile_blocks(run) if up else frozenset()
+    o_groups: list[int] = []
     up_groups: list[tuple[int, int]] = []
     up_bytes = 0
     gate_groups: list[int] = []
@@ -1586,6 +1628,13 @@ def configure_exits(runner, by, cpu, aux):
                     mx_groups.append(i - 1)
                     if option.bw:
                         mx_writes.append(i - 1)
+                if option.up_front and option.nblocks in o_blocks:
+                    assert candidate_tiles is not None
+                    option, candidate_tiles = _tile_o(
+                        run, option, candidate_tiles, layers, compiled
+                    )
+                    if option.o_tile:
+                        o_groups.append(i - 1)
                 head.w13_scales = scales if option.ug_scale else None
                 if head.w13_scales is not None:
                     # A graph can retain descriptor addresses after recapture.
@@ -1680,6 +1729,13 @@ def configure_exits(runner, by, cpu, aux):
         )
     if ahead:
         logger.info("K31_AR_AHEAD precomputed AttnRes for DSA groups %s", early)
+    if o_blocks:
+        logger.info(
+            "K31_O_TILE rank %d retained %d MiB for DSA groups %s",
+            runner.rank,
+            len(o_groups) * O_GROUP_BYTES // 2**20,
+            o_groups,
+        )
     if tile:
         logger.info("K31_K2_TILE=2 retained %.3f GiB per rank", retained / 2**30)
     logger.info("K31_JOIN_EXIT compiled DSA projection layers %s", linked)

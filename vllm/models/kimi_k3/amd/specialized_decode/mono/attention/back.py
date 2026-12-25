@@ -38,6 +38,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.kda import (
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.debug import stamp
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
+    CM_NT,
     bf2_f32,
     bf16_pair,
     bf16_round,
@@ -149,18 +150,24 @@ def scratch_layout(s: int, nblocks: int) -> dict:
 
 def o_loads(c, rg, live=None):
     """Rows 16 rg .. of o_proj, this wave's K chunks (wave, wave + 8 < 12): a lane
-    64 B of its row a chunk. Plain loads (NT is slower, cold or warm); a chunk
+    64 B of its row a chunk. Only the tiled view uses NT loads. A chunk
     past 11 or a task off ``live`` reads past the buffer's end: zeros, no
     memory request."""
     lane, wave = c["lane"], c["wave"]
     r_w = rsrc(c["args"]["w_o"], OROWS * OK * 2)
+    tiled = c.get("o_tile", 0)
     row = rg * ROWS + lane % ROWS
     g = lane // ROWS
     oob = OROWS * OK // 2
     out = []
     for i in range(2):
         ch = fx.min(wave + WAVES * i, OKCH - 1)
-        base = (row * OK + ch * 128 + g * 8) // 2
+        if tiled:
+            # runtime.tiled.pack stores [row group, K/32, lane, 8 BF16].
+            assert (OROWS, OK, ROWS, WAVES, OKCH) == (7168, 1536, 16, 8, 12)
+            base = ((rg * 12 + ch) * 256 + lane) * 4
+        else:
+            base = (row * OK + ch * 128 + g * 8) // 2
         if i == 1:
             base = (wave + WAVES < OKCH).select(base, oob)
         if live is not None:
@@ -170,9 +177,10 @@ def o_loads(c, rg, live=None):
                 fx.Vector(
                     bo.buffer_load(
                         r_w,
-                        base + 16 * q,
+                        base + (256 if tiled else 16) * q,
                         vec_width=4,
                         dtype=T.i32,
+                        cache_modifier=CM_NT if tiled else 0,
                     )
                 )
                 for q in range(4)

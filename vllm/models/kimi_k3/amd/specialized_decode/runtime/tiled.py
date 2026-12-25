@@ -68,6 +68,10 @@ _K2_SHAPES = {
 }
 
 
+_O_SHAPE = (7168, 1536)
+O_GROUP_BYTES = 4 * 7168 * 1536 * 2
+
+
 class _K2Ref(NamedTuple):
     """Keep allocations alive and detect replacements while writing descriptors."""
 
@@ -176,6 +180,7 @@ class K2Tiles(NamedTuple):
     device: torch.device
     layers: list[dict[str, tuple[_K2Ref, _K2Ref]]]
     mx_addresses: tuple[int, ...] = ()
+    o_addresses: tuple[int, ...] = ()
 
     @classmethod
     def prepare(cls, layers, rank, device):
@@ -219,19 +224,50 @@ class K2Tiles(NamedTuple):
         )
         return self._replace(layers=packed, mx_addresses=addresses)
 
-    def rows(self, rows, *, mx_gate: bool = False):
+    def with_o(self, layers):
+        """Attach four private O tiles without modifying the original MX group."""
+        if (
+            self.first not in range(3, 88, 4)
+            or (self.first + 1) % 12 == 0
+            or len(self.layers) != 4
+            or len(self.mx_addresses) != 8
+            or self.o_addresses
+            or [m.layer_idx for m in layers] != list(range(self.first, self.first + 4))
+        ):
+            raise ValueError("Expected a regular four-layer K2 MX group")
+        packed = []
+        pointers: list[int] = []
+        for layer, row in zip(layers, self.layers, strict=True):
+            if row.keys() != _K2_SHAPES.keys():
+                raise ValueError("Unexpected K2 tile layout")
+            weight = layer.self_attn.o_proj.weight
+            src = _K2Ref.retain(weight, _O_SHAPE, self.device)
+            dst = _K2Ref.retain(pack(weight), _O_SHAPE, self.device)
+            packed.append(dict(row, w_o=(src, dst)))
+            pointers.extend((src.address, dst.address))
+        addresses = sorted(pointers)
+        if any(b - a < O_GROUP_BYTES // 4 for a, b in zip(addresses, addresses[1:])):
+            raise ValueError("Overlapping O projections")
+        return self._replace(layers=packed, o_addresses=tuple(pointers))
+
+    def rows(self, rows, *, mx_gate: bool = False, o_tile: bool = False):
         """Only the captured, scored exit receives these private descriptors."""
         from vllm.models.kimi_k3.amd.specialized_decode.mono import run
 
         if bool(self.mx_addresses) != mx_gate:
             raise RuntimeError("K2 MX layout changed")
+        if bool(self.o_addresses) != o_tile or (
+            o_tile and (not mx_gate or len(self.o_addresses) != 8)
+        ):
+            raise RuntimeError("K2 O layout changed")
+        expected = _K2_SHAPES.keys() | {"w_o"} if o_tile else _K2_SHAPES.keys()
         if len(rows) != 4 or len(rows) != len(self.layers):
             raise RuntimeError("K2 tile group changed")
         at = run.ROW_FIELDS.index
         out = []
         for i, (row, tiles) in enumerate(zip(rows, self.layers)):
             if (
-                tiles.keys() != _K2_SHAPES.keys()
+                tiles.keys() != expected
                 or len(row) != run.ROW_WORDS
                 or row[at("slot")] != self.first + i
                 or row[at("skip_k1")] != int(i == 0)
@@ -241,6 +277,18 @@ class K2Tiles(NamedTuple):
             for name, (src, dst) in tiles.items():
                 if row[at(name)] != src.check(self.device):
                     raise RuntimeError(f"K2 {name} source changed")
+                if name == "w_o" and (
+                    row[at("bw")]
+                    or src.shape != _O_SHAPE
+                    or dst.shape != _O_SHAPE
+                    or any(
+                        ref.tensor.storage_offset() * 2 + O_GROUP_BYTES // 4
+                        > ref.tensor.untyped_storage().nbytes()
+                        for ref in (src, dst)
+                    )
+                    or self.o_addresses[2 * i : 2 * i + 2] != (src.address, dst.address)
+                ):
+                    raise RuntimeError("K2 O descriptor changed")
                 if mx_gate and name in _MX_SHAPES:
                     n, k = _MX_SHAPES[name]
                     buf = dst.tensor
