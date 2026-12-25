@@ -67,11 +67,11 @@ def pack_snapshot(model, step, outputs, prefix, delta, bank, prior):
     )
 
 
-def overlap(call):
+def overlap(call, *, terminal=False):
     ctx = _active.get()
     if ctx is None or ctx.middle is None:
         return nullcontext()
-    return ctx.middle.publish(call)
+    return ctx.middle.publish(call, terminal=terminal)
 
 
 def take_local(fc, hidden, aux):

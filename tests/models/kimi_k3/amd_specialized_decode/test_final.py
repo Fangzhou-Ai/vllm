@@ -217,7 +217,7 @@ def test_final_join_requires_rank_agreement(monkeypatch):
     monkeypatch.setenv("K31_FINAL_JOIN", "1")
     monkeypatch.setattr(runs, "compile_run", lambda *_: None)
     for admitted in (False, True):
-        votes = iter([True, admitted])
+        votes = iter([True, admitted, False])
         monkeypatch.setattr(peer, "tp_agree", lambda *_, votes=votes: next(votes))
         final.configure_final(r, by, None, AUX)
         assert (by[91].final_join is not None) == admitted
@@ -320,3 +320,149 @@ def test_final_join_emit(monkeypatch):
     assert rows[0] == row and rows[1][: len(words)] == words
     assert rows[2][:5] == [x.data_ptr() for x in aux]
     assert rows[2][5] and rows[2][5] % 16 == 0
+
+
+def _terminal_fixture(monkeypatch):
+    monkeypatch.setenv("K31_FINAL_JOIN", "1")
+    monkeypatch.setenv("K31_TERMINAL_PAIR4", "1")
+    runner, by = _fixture(monkeypatch)
+    owner = by[88].owner
+    size = owner.k1s.nbytes
+    raw = torch.empty(size + 255, dtype=torch.uint8)
+    owner.k1s = raw.narrow(0, -raw.data_ptr() % 256, size)
+    return runner, by
+
+
+def test_terminal_layout(monkeypatch):
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    runner, by = _terminal_fixture(monkeypatch)
+    plan = final._candidate(runner, by, AUX)
+    pair = final._terminal(plan)
+    assert pair is not None and pair.owner is plan.owner
+    key = pair.key
+    assert key.terminal and not (key.exit_pre or key.share_off or key.final_join)
+    assert run.entry_key(key) == run.entry_key(plan.key)
+    for change in (
+        {"nblocks": 7},
+        {"tokens": 4},
+        {"inline_top": ""},
+        {"join": 1},
+        {"bw": 1},
+        {"snapshot": 1},
+        {"k2tile": 2},
+        {"owner_final": 1},
+        {"mx_gate": 1},
+        {"ar_ahead": 1},
+        {"final_join": True},
+        {"exit_pre": 0.0125},
+    ):
+        assert not run.can_terminal(replace(key, **change)), change
+    for obj, field, bad in (
+        (plan.owner, "k1s", pair.owner.k1s[1:]),
+        (plan.owner, "k1s", pair.owner.k1s[:128]),
+        (by[92].layer, "prev_valid_blocks", 7),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(obj, field, bad)
+            assert final._terminal(plan) is None
+
+
+@pytest.mark.parametrize("mode", ["off", "disabled_peer", "compile", "peer", "on"])
+def test_terminal_rollback(monkeypatch, mode):
+    runner, by = _terminal_fixture(monkeypatch)
+    if mode == "off":
+        monkeypatch.delenv("K31_TERMINAL_PAIR4")
+    votes, builds = [], []
+
+    def agree(ok, cpu):
+        votes.append(ok)
+        return ok and not (
+            (len(votes) == 3 and mode == "disabled_peer")
+            or (len(votes) == 4 and mode == "peer")
+        )
+
+    def compile_run(run, key):
+        builds.append(key.terminal)
+        if key.terminal and mode == "compile":
+            raise RuntimeError("terminal only")
+
+    monkeypatch.setattr(peer, "tp_agree", agree)
+    monkeypatch.setattr(runs, "compile_run", compile_run)
+    final.configure_final(runner, by, None, AUX)
+    assert by[91].final_join.key.final_join
+    assert (by[92].terminal_join is not None) == (mode == "on")
+    assert builds == ([False] if mode in ("off", "disabled_peer") else [False, True])
+    if mode == "compile":
+        assert votes[-1] is False
+
+
+def test_terminal_launch(monkeypatch):
+    from contextlib import contextmanager
+
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+        context_cat,
+        context_middle,
+    )
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import dsa
+
+    r, by = _terminal_fixture(monkeypatch)
+    terminal = final._terminal(final._candidate(r, by, AUX))
+    last = by[92]
+    last.terminal_join = terminal
+    tables = runs.RunTables(torch.device("cpu"), run.MAX_LAYERS, run.ROW_WORDS)
+    terminal.owner.tables = tables
+    r.launch_args = r.peer_args = dict
+    prefix = torch.empty(8, 7168, dtype=torch.bfloat16)
+    r.pull.words = torch.zeros(17, dtype=torch.int32)
+    r.pull.workspace, r.pull.local = torch.empty(1), 16
+    logits, ends = torch.empty(1), torch.empty(1)
+    call = pull._Call(r.pull, 12, 7, defer=True, pending=(logits, ends))
+    middle = object.__new__(context_middle.Projection)
+    monkeypatch.setattr(middle, "_same_fc", lambda: True)
+    packed = torch.empty(1)
+    middle.pending = (r.pull, 12, 7, prefix, (), packed)
+    events = []
+
+    @contextmanager
+    def project(source):
+        assert source is packed and call.pending is None
+        events.append("fc")
+        yield source
+        events.append("rejoin")
+
+    def entry(*args, **kw):
+        x = kw["dsa_in"]["inline_pair4"]
+        assert x[0] is logits and x[1] is ends and x[2] is r.pull.workspace
+        assert kw["defer_final"] and kw["join_key"] == terminal.key
+        row = [0] * run.ROW_WORDS
+        row[run.ROW_FIELDS.index("out")] = kw["terminal_out"].data_ptr()
+        return SimpleNamespace(row=row)
+
+    def launch(key, **kw):
+        assert key == terminal.key and kw["nlayers"] == 1
+        assert kw["k1s"] is terminal.owner.k1s
+        assert tables.pending[0][0] is kw["table"]
+        events.append("launch")
+
+    monkeypatch.setattr(middle, "_project", project)
+    monkeypatch.setattr(layers, "_k2", entry)
+    monkeypatch.setattr(dsa, "verify_on", lambda: False)
+    monkeypatch.setattr(run, "run_launch", launch)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda: SimpleNamespace(cuda_stream=7)
+    )
+    token = context_cat._active.set(SimpleNamespace(middle=middle))
+    try:
+        attn = {"pending_pull": call, "pull_metadata": r.pull.words}
+        out = last.post(None, prefix, None, {}, attn)
+    finally:
+        context_cat._active.reset(token)
+    assert events == ["fc", "launch", "rejoin"]
+    assert middle.completed is not None
+    assert middle.completed[2] is packed and not call.published
+    assert out.data_ptr() != prefix.data_ptr()
+    assert len(tables.pending) == 1
+    assert tables.pending[0][1][0][run.ROW_FIELDS.index("out")] == out.data_ptr()

@@ -186,6 +186,7 @@ def _k2(
     front=None,
     defer_final=False,
     join_key=None,
+    terminal_out=None,
 ):
     """K2 from ``core`` (o_proj's input): ``prefix`` updated in place (written,
     when ``reset``), the MoE output returned. ``m1b_in``: ``mla_post``'s inputs,
@@ -204,7 +205,11 @@ def _k2(
     w_up = m.routed_expert_up_proj.weight
     if not getattr(m.routed_output_transform, "row_sharded", False):
         w_up = w_up.narrow(0, runner.rank * moe.UP_N, moe.UP_N)
-    out = torch.empty_like(prefix) if join_key is None else None
+    # A regular join hands FINAL to the next layer. Only the terminal
+    # join binds a standalone BF16 delta for the model output.
+    if terminal_out is not None:
+        assert join_key is not None and join_key.terminal
+    out = torch.empty_like(prefix) if join_key is None else terminal_out
     uv_bf16 = m1b_in is not None and m1b_in["w_v_scale"] is None
     key = _k2_key(
         layer,

@@ -100,6 +100,79 @@ def _candidate(runner, by, aux):
     return FinalJoin(head.owner, last, key, head.exit_scratch)
 
 
+class TerminalJoin(NamedTuple):
+    """DSA 92 owns a private descriptor and reuses the previous launch's scratch."""
+
+    owner: Any
+    key: Any
+
+    def launch(self, op, call, core, prefix, bank, m1b, attn):
+        from vllm.models.kimi_k3.amd.specialized_decode.levers import context_cat
+        from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+        from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import _k2
+
+        # The call owns both score tensors until this stream consumes them.
+        call.finish(attn, inline=True)
+        runner = op.runner
+        out = torch.empty_like(prefix)
+        entry = _k2(
+            op.layer,
+            runner,
+            core,
+            prefix,
+            bank,
+            m1b_in=m1b,
+            dsa=op.key,
+            dsa_in=attn,
+            defer_final=True,
+            join_key=self.key,
+            terminal_out=out,
+        )
+        table = self.owner.tables.take()
+        self.owner.tables.defer(table, [entry.row])
+        # Only the local projection can overlap this launch. Rejoin before
+        # returning the delta to the model's output AttnRes.
+        with context_cat.overlap(call, terminal=True):
+            run.run_launch(
+                self.key,
+                table=table,
+                nlayers=1,
+                k1s=self.owner.k1s,
+                **runner.launch_args(),
+                **runner.peer_args(),
+            )
+        return out
+
+
+def _terminal(final):
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import _k2_key
+
+    last, scratch = final.consumer, final.owner.k1s
+    runner = last.runner
+    key = replace(
+        final.key,
+        final_join=False,
+        terminal=True,
+        exit_pre=0.0,
+        exit_regs=0,
+        share_off=0,
+    )
+    entry = _k2_key(last.layer, runner, 8, False, True, last.key, uv_bf16=True)
+    if (
+        not run.can_terminal(key)
+        or getattr(runner, "k2_tl", None) is not None
+        or run.entry_key(key) != replace(entry, m1b_off=0, reduce=False, dsa_pull=True)
+        or scratch.dtype != torch.uint8
+        or scratch.device != runner.scratch.device
+        or not scratch.is_contiguous()
+        or scratch.data_ptr() % 256
+        or scratch.nbytes < run.k1s_bytes(key)
+    ):
+        return None
+    return TerminalJoin(final.owner, key)
+
+
 def configure_final(runner, by, cpu, aux):
     """Only after successful admission of the preceding shared TP8 exit."""
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
@@ -118,6 +191,18 @@ def configure_final(runner, by, cpu, aux):
     if tp_agree(final is not None, cpu):
         by[91].final_join = final
         logger.info("K31_FINAL_JOIN compiled DSA 91 through DSA 92 scoring")
+        if not tp_agree(os.getenv("K31_TERMINAL_PAIR4") == "1", cpu):
+            return
+        try:
+            terminal = _terminal(final)
+            if terminal is not None:
+                compile_run(run, terminal.key)
+        except Exception as exc:
+            logger.warning("K31_TERMINAL_PAIR4 setup failed (%s)", exc)
+            terminal = None
+        if tp_agree(terminal is not None, cpu):
+            by[92].terminal_join = terminal
+            logger.info("K31_TERMINAL_PAIR4 compiled DSA 92 selector and K2")
 
 
 class FinalPending:

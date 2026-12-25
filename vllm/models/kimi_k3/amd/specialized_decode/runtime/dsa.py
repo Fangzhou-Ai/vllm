@@ -138,7 +138,7 @@ def dsa_reasons(runner: MonoRunner, layer) -> list[str]:
         return ["VLLM_KIMI_SD_DSA=off"]
     w = getattr(layer.self_attn, "mla_attn", None)
     a = getattr(w, "mla_attn", None)
-    if a is None or w.indexer is None or not w.is_sparse:
+    if w is None or a is None or w.indexer is None or not w.is_sparse:
         return ["a layer without DSA's sparse MLA"]
     shapes = layer_shapes(layer)
     dcp = runner.dcp > 1
@@ -1046,6 +1046,7 @@ class DsaM1Layer(MlaOpsLayer):
     M1b, then o_proj and the MoE)."""
 
     final_join = None
+    terminal_join = None
 
     def __init__(self, layer, runner: MonoRunner, width: int):
         super().__init__(layer, runner, width)
@@ -1365,6 +1366,10 @@ class DsaM1Layer(MlaOpsLayer):
         # An ordinary publisher (e.g. split scoring) has already advanced
         # the generation. Never run an inline selector on that row.
         call = dsa_in.pop("pending_pull", None) if dsa_in is not None else None
+        if call is not None and self.terminal_join is not None and not verify_on():
+            return self.terminal_join.launch(
+                self, call, core, prefix_sum, block_residual, m1b_in, dsa_in
+            )
         if call is not None and self.final_join is not None and not verify_on():
             return FinalPending(
                 self, call, core, prefix_sum, block_residual, m1b_in, dsa_in
@@ -1446,6 +1451,7 @@ class DsaM1Layer(MlaOpsLayer):
                 iw_out=prep[2],
             )
         extra = runner.launch_args()
+        terminal = self.terminal_join is not None and isinstance(delta, FinalPending)
         if isinstance(delta, (PendingExit, FinalPending)):
             if scored is None:
                 delta = delta.materialize()
@@ -1490,7 +1496,7 @@ class DsaM1Layer(MlaOpsLayer):
             if call is not None and self.next_run is not None:
                 joined = self.next_run.join_key
                 call.defer = joined is not None and bool(joined.inline_top)
-            elif call is not None and self.final_join is not None:
+            elif call is not None and (self.final_join is not None or terminal):
                 call.defer = True
             group, ends, score = scored
             _consume_shard_logits(

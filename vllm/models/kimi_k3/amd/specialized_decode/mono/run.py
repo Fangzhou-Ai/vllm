@@ -507,6 +507,7 @@ class RunBuild:
     k2tile: int = field(default=0, kw_only=True)
     # One DSA K2 row, one D1a row, and a third descriptor holding the FC pointers.
     final_join: bool = field(default=False, kw_only=True)
+    terminal: bool = field(default=False, kw_only=True)
     # Wave-local activations for shared C1 DSA exits with sd_pair.
     exit_regs: int = field(default=0, kw_only=True)
     # Pair shared-down jobs on an eligible pulled C1 join. The runtime
@@ -1348,6 +1349,21 @@ def k1s_layout(key: RunBuild) -> dict:
             raise ValueError("Invalid writing MX up scratch offset")
         lay["write_up"] = (key.write_up_at, premix.STRIDE)
     return lay
+
+
+def can_terminal(key: RunBuild) -> bool:
+    """One pulled DSA row with inline selection and a normal FINAL output."""
+    return bool(
+        key.tokens == key.qlen == key.nblocks == 8
+        and key.join == 2
+        and key.omap
+        and use_sd_pair(key)
+        and not (key.bw or key.snapshot or key.dense_first or key.final_join)
+        and not (key.exit_pre or key.exit_regs or key.share_off or key.ar_ahead)
+        and not (key.k2tile or key.owner_final or key.final_sync or key.route_grid)
+        and not (key.ug_scale or key.w2_scale or key.w2_group or key.premix_at)
+        and not (key.mx_input or key.mx_gate or key.up_front)
+    )
 
 
 def k1s_bytes(key: RunBuild) -> int:
@@ -3026,6 +3042,14 @@ def dsa_row(
         slot=layer - 128,
         skip_k1=1,
     )
+    if key.terminal:
+        # The only joined entry with a materialized output. M1b still
+        # delivers the internal core through the tagged CT region.
+        assert layer == 220 and out is not None
+        assert out.dtype == torch.bfloat16 and out.device == prefix.device
+        assert out.shape == prefix.shape == (8, 7168) and out.is_contiguous()
+        assert out.data_ptr() % 16 == 0 and out.data_ptr() != prefix.data_ptr()
+        v["out"] = out.data_ptr()
     v.update(zip(_DSA_SLOTS, fields))
     row = [v[name] for name in ROW_FIELDS] + [0] * (ROW_WORDS - len(ROW_FIELDS))
     if inline is not None:
@@ -3438,6 +3462,9 @@ def build(key: RunBuild):
         assert (TP_, WAVES, gemv.ROWS, gemv.KCH) == (8, 8, 16, 128)
         assert (HIDDEN, k2b.E, k2b.LAT, k2b.SI) == (7168, 896, 3584, 768)
         assert (k2b.R_PARTS, k2b.L_PARTS) == (4, 2)
+    if key.terminal:
+        assert can_terminal(key)
+        assert (BLOCKS, THREADS, TP_, HIDDEN) == (256, 512, 8, 7168)
     if key.final_join:
         assert use_exit_regs(key) and key.nblocks == 8 and not key.bw
         assert not (key.snapshot or key.dense_first or key.k2tile or key.ar_ahead)
@@ -3905,6 +3932,7 @@ def build(key: RunBuild):
         )
         + (f"_k2t{key.k2tile}" if key.k2tile else "")
         + ("_final1" if key.final_join else "")
+        + ("_term1" if key.terminal else "")
         + (fold_suffix if w2_fold else "_gn1" if key.gate_norm else "")
         + ("_dense0compact" if key.dense_first else "")
         + ("_ns" if key.stream_states else "")
@@ -4286,7 +4314,10 @@ def build(key: RunBuild):
                 c["skip_block"] = True
             return c
 
-        if const_expr(key.join):  # noqa: SIM102 - compile-time guard
+        if const_expr(key.terminal):
+            # dsa_entry produced CT for this single row.
+            pass
+        elif const_expr(key.join):
             if li > 0:
                 k1_body(c1, ch, cp, key, li)
         elif const_expr(key.dense_first):
@@ -4675,7 +4706,13 @@ def run_launch(
     ``layer.k2_launch``'s. ``tl``: a timeline build's
     [BLOCKS, MAX_LAYERS * TL_POINTS] int64 record."""
     assert 1 <= nlayers <= MAX_LAYERS
-    if key.final_join:
+    if key.terminal:
+        assert nlayers == 1 and can_terminal(key)
+        assert table.shape[0] >= 1 and table.shape[1] == ROW_WORDS
+        assert k1s.device == scratch.device == table.device
+        assert k1s.is_contiguous() and k1s.data_ptr() % 256 == 0
+        assert k1s.dtype == torch.uint8 and k1s.nbytes >= k1s_bytes(key)
+    elif key.final_join:
         assert nlayers == 1 and key.join == 2 and key.exit_pre and key.share_off
         assert table.shape[0] >= 3 and table.shape[1] == ROW_WORDS
     else:

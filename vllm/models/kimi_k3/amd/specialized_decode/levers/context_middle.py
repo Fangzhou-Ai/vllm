@@ -167,9 +167,10 @@ class Projection:
         return True
 
     @contextmanager
-    def publish(self, call):
+    def publish(self, call, *, terminal=False):
         # try_publish already validated the stream, top-k buffers, score
-        # shape and TP8 group. A deferred or split selector stays serial.
+        # shape and TP8 group. A terminal selector has transferred
+        # the live row to its own K2 on this stream before branching.
         if self.pending is None:
             yield
             return
@@ -178,7 +179,8 @@ class Projection:
             call.state is not state
             or call.destination != dest
             or call.stream != stream
-            or call.defer
+            or call.defer != terminal
+            or (terminal and (call.pending is not None or call.published))
             or not state.fused
             or not self._same_fc()
         ):

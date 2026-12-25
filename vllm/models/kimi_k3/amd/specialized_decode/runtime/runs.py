@@ -86,6 +86,7 @@ _NOT_OVERRIDABLE = frozenset(
         "write_up_at",
         "ar_ahead",
         "final_join",
+        "terminal",
         "dense_first",
         "share_off",
         "inline_top",
