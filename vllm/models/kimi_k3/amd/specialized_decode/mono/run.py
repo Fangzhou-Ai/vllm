@@ -512,6 +512,8 @@ class RunBuild:
     route_vote: int = field(default=0, kw_only=True)
     # Runtime-only. The entry computes all immutable AttnRes logits.
     ar_ahead: int = field(default=0, kw_only=True)
+    # Coalesce the eight-row AttnRes reads on pulled, scored joins.
+    ar_coalesce: int = field(default=0, kw_only=True)
     # C1: pair the K1 projections and prefetch the last BF16 chunks
     # during the preceding layer's K2 routing window.
     dma_in: int = 0
@@ -580,6 +582,8 @@ class RunBuild:
             object.__setattr__(self, "dbt", k2.LEAN_ON[2] if lean_on else 0)
         if self.route_vote not in (0, 1):
             raise ValueError("KDA route_vote must be 0 or 1")
+        if self.ar_coalesce not in (0, 1):
+            raise ValueError("KDA ar_coalesce must be 0 or 1")
         if self.ar_ahead not in (0, 1):
             raise ValueError("KDA ar_ahead must be 0 or 1")
         if self.ug_issue not in (0, 1, 2):
@@ -676,6 +680,17 @@ def use_lat_pair(key: RunBuild) -> bool:
         and key.lines
         and not key.tiled
         and can_ar_ahead(key, write=bool(key.bw))
+    )
+
+
+def use_ar_coalesce(key: RunBuild) -> bool:
+    """Keep the compact transpose local to the C1 K1 and K2 handoffs."""
+    return bool(
+        key.ar_coalesce
+        and key.ugp == 6
+        and key.lat_pair == 2
+        and use_lat_pair(key)
+        and use_route_vote(key)
     )
 
 
@@ -2524,6 +2539,7 @@ def build(key: RunBuild):
         assert (s, L, TP_, THREADS, WAVES) == (8, 8, 8, 512, 8)
         assert key.route_wave and (k2b.E, k2b.TOPK) == (896, 16)
         assert 4 * k2b.vote_payload(192) <= lds_bytes(RedLds)
+    ar_coalesce = use_ar_coalesce(key)
     if key.ar_ahead:
         assert can_ar_ahead(key, write=bool(key.bw))
         assert (kda.GSL, kda.COLS, kda.HIDDEN, NA) == (7, 128, 7168, 56)
@@ -2695,7 +2711,7 @@ def build(key: RunBuild):
         + (f"_wt{waits_of(key)}" if waits_of(key) else "")
         + ("_rv1" if route_vote else "_rw1" if key.route_wave else "")
         + ("_dx1" if use_exit_regs(key) else "")
-        + ("_ar2" if key.ar_ahead else "")
+        + ("_ac2" if ar_coalesce else "_ar2" if key.ar_ahead else "")
         + (f"_k2t{key.k2tile}" if key.k2tile else "")
         + ("_final1" if key.final_join else "")
         + ("_wf1" if w2_fold else "_gn1" if key.gate_norm else "")
@@ -2822,6 +2838,7 @@ def build(key: RunBuild):
         if key.ar_ahead:
             c1["rotate"] = use_lat_pair(key) and key.lat_pair == 2
             c1["ar_write"] = key.bw
+            c1["ar_coalesce"] = ar_coalesce
             c1["ahead"] = sreg(
                 k1s, AR_START + fx.max(2 * li - 1, 0) * AR_STRIDE, "part"
             )
@@ -2995,6 +3012,7 @@ def build(key: RunBuild):
                 c[region] = sreg(scratch, lay2[region][0], region)
             if key.ar_ahead:
                 c["ar_write"] = key.bw
+                c["ar_coalesce"] = ar_coalesce
                 c["ahead"] = sreg(k1s, AR_START + 2 * li * AR_STRIDE, "part")
             if key.xpad & 2:
                 c["xrdy"] = sreg(k1s, lay1["xr2"][0], "xr2")

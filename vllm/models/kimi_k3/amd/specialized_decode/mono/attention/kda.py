@@ -487,11 +487,26 @@ def native_odd(x):
     )
 
 
+def ahead_index(task, t):
+    """[slice in group, group, token] for 56 slices and eight tokens."""
+    return ahead_partial(task % GSL, task // GSL, t)
+
+
+def ahead_partial(k, g, t):
+    return (k * 8 + g) * 8 + t
+
+
+def ahead_read(k, lane):
+    """One contiguous Wave64 read per slice in the original fold order."""
+    return k * 64 + lane
+
+
 @traced
 def stage_mix(c, task, hold=None):
     """Columns 128 task ..: the softmax mix of the sources (4 columns a thread,
     16 tokens a round), its sum of squares (MSQ), every slice's -> rstd, then
     bf16 x = mixed rstd w -> the plain x rows, and the slice's XRDY flag."""
+    coalesce = c.get("ar_coalesce", False) if hold is not None else False
     s, ns, tid, lane, red = c["S"], c["NS"], c["tid"], c["lane"], c["red"]
     a = c["args"]
     c0 = task * COLS
@@ -559,13 +574,19 @@ def stage_mix(c, task, hold=None):
         )
         sq = ordered_sum(c, sq, (16, 8, 4, 2, 1))
         if mine & (lane % 32 == 0):
-            c["put"](c["msq"], task * s + t, sq)
+            at = ahead_index(task, t) if coalesce else task * s + t
+            c["put"](c["msq"], at, sq)
         rounds.append((mine, t, mixed))
     gpu.barrier()
     if tid < 8 * s:
         g = tid // s
         tt = tid % s
-        vals = c["poll"]([(c["msq"], (g * GSL + k) * s + tt, 1) for k in range(GSL)])
+        if const_expr(coalesce):
+            vals = c["poll"]([(c["msq"], ahead_read(k, tid), 1) for k in range(GSL)])
+        else:
+            vals = c["poll"](
+                [(c["msq"], (g * GSL + k) * s + tt, 1) for k in range(GSL)]
+            )
         fx.ptr_store(sum_polled(vals), red + (MSQ0 + g * s + tt))
     gpu.barrier()
     if const_expr(early_w):
@@ -1299,7 +1320,14 @@ def ahead_pair(ld, k):
 
 
 def ahead_part(c, g, t):
-    got = c["poll"]([(c["part"], ((g * 7 + k) * 8 + t) * 2, 2) for k in range(7)])
+    if c.get("ar_coalesce", False):
+        got = c["poll"](
+            [(c["part"], ahead_partial(k, g, t) * 2, 2) for k in range(GSL)]
+        )
+    else:
+        got = c["poll"](
+            [(c["part"], ((g * GSL + k) * 8 + t) * 2, 2) for k in range(GSL)]
+        )
     ss = sum_polled(got)
     dt = f32_of(got[0][1])
     for k in range(1, 7):
@@ -1348,6 +1376,7 @@ def ahead_local(c):
 def ahead_finish(c, task, ld):
     """The same thread loads and stores its prefix word at every seam."""
     tid, nb, a = c["tid"], c["NB"], c["args"]
+    coalesce = c.get("ar_coalesce", False)
     snap = c.get("snapshot")
     rs = c.get("reset_rt")
     block_store = bool(
@@ -1388,7 +1417,8 @@ def ahead_finish(c, task, ld):
         ss = ordered_sum(c, ss, (16, 8, 4, 2, 1))
         dt = ordered_sum(c, dt, (16, 8, 4, 2, 1))
         if cc == 0:
-            at = (task * 8 + t) * 2
+            # The first 896 pairs end before the immutable ahead logits.
+            at = (ahead_index(task, t) if coalesce else task * 8 + t) * 2
             c["put"](c["part"], at, ss)
             c["put"](c["part"], at + 1, dt)
     ahead_local(c)

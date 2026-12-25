@@ -973,6 +973,77 @@ def test_lat_pair_layout():
     assert live == set(range(8 * 8 * moe.LAT // 2))
 
 
+def test_ar_coalesce_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer, run
+
+    base = run.RunBuild(
+        tokens=8, qlen=8, nblocks=4, state_len=10, kfast=3, reorder=1, dma_in=1,
+        gate_norm=1, handoff=1, group_heads=1, route_wave=1, sd_pair=1,
+        opt=layer.K2_OPT | layer.K2_OPT_MORE | layer.K2_OPT_EXPERIMENTAL,
+        packed_input=True, join=2, inline_top="a" * 64, exit_regs=1, k2tile=2,
+        exit_pre=0.125, share_off=(layer.extra_peer_end()+255)//256*256+16384,
+        lat_pair=2, route_vote=1, ar_ahead=1, ugp=6,
+    )  # fmt: skip
+    assert not run.use_ar_coalesce(base)
+    with pytest.raises(ValueError, match="ar_coalesce"):
+        replace(base, ar_coalesce=2)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "ar_coalesce=-1")
+    with pytest.raises(ValueError, match="ar_coalesce"):
+        build_overrides(f.name for f in fields(base))
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "ar_coalesce=1")
+    key = replace(base, **build_overrides(f.name for f in fields(base)))
+    for nb in range(1, 9):
+        for write in range(int(nb > 1) + 1):
+            k = replace(key, nblocks=nb, bw=write, snapshot=int(nb >= 7))
+            assert run.use_ar_coalesce(k)
+            assert run.use_ar_coalesce(replace(k, pack_column=122))
+            plain = replace(k, ar_coalesce=0)
+            assert run.k1s_layout(k) == run.k1s_layout(plain)
+            assert run.entry_key(k) == run.entry_key(plain)
+            assert run.exit_build(k) == run.exit_build(plain)
+    for changes in (
+        {"ar_ahead": 0},
+        {"ugp": 4},
+        {"lat_pair": 1},
+        {"route_vote": 0},
+        {"route_wave": 0},
+        {"join": 0, "inline_top": ""},
+        {"k2tile": 0},
+        {"final_join": True},
+        {"nblocks": 9},
+        {"nblocks": 1, "bw": 1},
+        {"timeline": True},
+        {"tokens": 16},
+    ):
+        assert not run.use_ar_coalesce(replace(key, **changes)), changes
+
+
+def test_ar_coalesce_addresses():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import kda
+
+    # The producer handles all eight tokens of a slice. The seven
+    # reads per lane must see them in the original slice order.
+    src = {
+        kda.ahead_index(task, token): (task, token)
+        for task in range(56)
+        for token in range(8)
+    }
+    assert sorted(src) == list(range(448))
+    for lane in range(64):
+        g, t = divmod(lane, 8)
+        ids = [kda.ahead_read(k, lane) for k in range(7)]
+        assert ids == [kda.ahead_partial(k, g, t) for k in range(7)]
+        assert [src[i] for i in ids] == [(7 * g + k, t) for k in range(7)]
+    for k in range(7):
+        wave = [kda.ahead_read(k, lane) for lane in range(64)]
+        assert wave == list(range(64 * k, 64 * (k + 1)))
+    # Two tagged words per PART, one per MSQ. The static logits follow PART.
+    assert (max(src) + 1) * 2 * 8 == run.AR_START
+
+
 def test_ar_ahead_layout():
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
 

@@ -592,6 +592,16 @@ original side-stream order. Check for `K31_CONTEXT_MIDDLE captured`
 during graph capture. Unsupported layouts or missing publication keep
 the existing context path. Restart after changing weights or settings.
 
+### Coalesced AttnRes reads on MI355X
+
+For a TP8 C1 scored join with AttnRes lookahead, `ugp=6`, `lat_pair=2`
+and `route_vote=1`, append `,ar_coalesce=1` to `VLLM_KIMI_SD_RUN_BUILD`.
+This option is off by default. The KDA and MLP workers transpose
+their dynamic partials and mix sums so each wave reads contiguous
+tagged words. The reduction order, static logits, scratch size and
+DSA exit layout stay the same. Active kernels use `_ac2` in place
+of `_ar2`. Other builds retain their existing layout.
+
 ### Paired shared down projections on MI355X
 
 With the TP8 C1 packed inline join and `gate_norm=1`, append
