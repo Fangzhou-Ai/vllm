@@ -28,7 +28,7 @@ The hand-offs (what a launch boundary was):
 - K1(i) -> K2(i), the core rows (96 KDA tasks -> every o_proj CTA): tagged
   pairs (no store drain) behind a flag a task that is put without a drain; an
   o_proj CTA, its weights in flight, spins on the flags and then polls the
-  tagged rows. The eight-block owner path assembles them in registers.
+  tagged rows. The staggered path assembles them in registers.
 
 The descriptor table (and the peer bases) is copied into LDS at the launch's
 start (``tab`` 1) and a layer's body reads its row there (``RowArgs``): a
@@ -1181,10 +1181,16 @@ def can_owner_final(key: RunBuild) -> bool:
 
 
 def use_staggered_o(key: RunBuild) -> bool:
-    """Panel CT, eight live tokens and one-shot peer stores in DSA 87."""
+    """Eight live tokens and one-shot peer stores in DSA 27, 31 and 87."""
+    eligible = (key.owner_final and can_owner_final(key)) or (
+        key.nblocks == 3
+        and not key.owner_final
+        and use_late_w13_tail(key)
+        and key.group_heads
+        and not key.snapshot
+    )
     return bool(
-        key.owner_final
-        and can_owner_final(key)
+        eligible
         and key.omap
         and not key.xnap
         and key.opt & k2.OPT_SENT
@@ -1575,11 +1581,14 @@ def omap_of(ntask):
     return ob0, n_o, (k2.OTASKS + n_o - 1) // n_o
 
 
-def o_core_offsets(chunk, lane):
-    """Pairs of BF16 words for one 128-column panel, in CT mailbox order."""
+def o_core_offsets(chunk, lane, panel=True):
+    """Pairs of BF16 words for one 128-column chunk, in CT mailbox order."""
     group = lane // 16
     token = lane % 8
     half = (lane // 8) % 2
+    if not panel:
+        start = token * 768 + chunk * 64 + group * 4 + half * 2
+        return [start + 16 * q for q in range(4)]
     start = chunk * 512 + (group // 2) * 64 + token * 8 + (group % 2) * 4 + half * 2
     return [start + 128 * q for q in range(4)]
 
@@ -1590,14 +1599,28 @@ def o_core_registers(c):
     wave = c["wave"]
 
     def packet(chunk):
-        return [(c["ct"], off, 2) for off in o_core_offsets(chunk, c["lane"])]
+        offsets = o_core_offsets(chunk, c["lane"], c["ct_panel"])
+        return [(c["ct"], off, 2) for off in offsets]
 
     def words(pairs):
         return fx.Vector.from_elements([v for pair in pairs for v in pair], fx.Int32)
 
     first = fx.Vector.filled(8, 0, fx.Int32)
     second = fx.Vector.filled(8, 0, fx.Int32)
-    if wave < 4:
+    if const_expr(not c["ct_panel"]):
+        # Issue the second tagged packet before checking the first.
+        # Only waves 0..3 have a second chunk within the 12-head CT.
+        common = packet(wave)
+        raw = c["poll"](common, batch=4, issue=True)
+        rocdl.sched_barrier(0)
+        tail = fx.Vector.filled(16, 0, fx.Int32)
+        if wave < 4:
+            tail = c["poll"](packet(wave + WAVES), batch=4, issue=True)
+        rocdl.sched_barrier(0)
+        first = words(c["poll"](common, batch=4, initial=raw))
+        if wave < 4:
+            second = words(c["poll"](packet(wave + WAVES), batch=4, initial=tail))
+    elif wave < 4:
         data = c["poll"](packet(wave) + packet(wave + WAVES), batch=8)
         first = words(data[:4])
         second = words(data[4:])

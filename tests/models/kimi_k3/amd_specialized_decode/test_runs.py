@@ -2875,6 +2875,23 @@ def test_staggered_o_layout():
                 assert (local[q], other[q]) == (ref, ref + 2)
     assert sorted(words) == list(range(6144))
 
+    # The three-block join keeps token-major CT. Its DPP pair must
+    # still provide the same eight contiguous BF16 operands to each lane.
+    token_words: list[int] = []
+    for chunk in range(12):
+        for lane in range(64):
+            local = run.o_core_offsets(chunk, lane, panel=False)
+            for start in local:
+                token_words.extend((start, start + 1))
+            if lane & 8:
+                continue
+            other = run.o_core_offsets(chunk, lane + 8, panel=False)
+            for q in range(4):
+                k = chunk * 128 + q * 32 + (lane // 16) * 8
+                ref = ((lane % 16) * 1536 + k) // 2
+                assert (local[q], other[q]) == (ref, ref + 2)
+    assert sorted(token_words) == list(range(6144))
+
     # Track every FP32 partial to the sending lane, including the true
     # short tail of 128 tiles in the third round.
     first, step, rounds = run.omap_of(96)
@@ -2963,7 +2980,19 @@ def test_k2_mx_early_guards(monkeypatch):
             assert run.use_shared_w13_scales(up) == (compact and nb == 8)
             assert run.use_raw_moments(up) == (compact and nb == 8)
             assert run.use_w2_swap(up) == (compact and nb == 8)
-            assert not run.use_staggered_o(up)
+            assert run.use_staggered_o(up) == (compact and nb == 3)
+            for change in (
+                {"omap": 0},
+                {"group_heads": 0},
+                {"snapshot": 1},
+                {"bw": 1},
+                {"pack_column": 117},
+                {"cflag": 1},
+                {"xnap": 1},
+                {"ohold": 1},
+                {"final_sync": 1},
+            ):
+                assert not run.use_staggered_o(replace(up, **change))
             owner = replace(up, owner_final=1)
             assert run.use_staggered_o(owner) == (compact and nb == 8)
             assert not run.use_staggered_o(replace(owner, omap=0))
