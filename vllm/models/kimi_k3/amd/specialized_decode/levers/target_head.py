@@ -65,7 +65,12 @@ def _append(manager, model, linear, desc):
         hidden = output[0]
         assert hidden.shape == (8, 7168) and hidden.dtype == torch.bfloat16
         local = context_fc.project(fc, output) if fc is not None else None
-        logits = linear._project_target_logits(hidden)
+        mx = getattr(linear, "_k31_mx_head", None)
+        if mx is None:
+            logits = linear._project_target_logits(hidden)
+        else:
+            logits = linear._project_target_logits(hidden, mx_head=mx)
+            logger.info_once("K31_HEAD_MXFP8 attached the target vocabulary shard")
         if torch.cuda.is_current_stream_capturing():
             assert captured is None and logits.shape == (8, 163840)
             captured = logits

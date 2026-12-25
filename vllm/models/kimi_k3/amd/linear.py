@@ -431,7 +431,7 @@ class KimiMoE(nn.Module):
 
         if self.num_shared_experts is not None:
             shared_intermediate_size = moe_intermediate_size * self.num_shared_experts
-            self.shared_experts = KimiMLP(
+            self.shared_experts: KimiMLP | None = KimiMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=shared_intermediate_size,
                 hidden_act=config.hidden_act,
@@ -1772,10 +1772,14 @@ class KimiLinearForCausalLM(
         self.after_specialized_decode_step()
         return self._project_target_logits(hidden_states)
 
-    def _project_target_logits(self, hidden_states: torch.Tensor):
+    def _project_target_logits(self, hidden_states: torch.Tensor, *, mx_head=None):
         """The GPU work of compute_logits, without the per-step host hook."""
         if not akr_final.applied(self.model):
             hidden_states = self.model.norm(hidden_states, None)
+        if mx_head is not None:
+            # The graph hook checked identity logits processing and no padding.
+            local = mx_head.project(self.lm_head, hidden_states, 8)
+            return self.logits_processor._gather_logits(local)
         logits = akr_target.compute_logits(self, hidden_states)
         if logits is not None:
             return logits

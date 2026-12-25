@@ -163,7 +163,8 @@ def test_sample_sequential_confidence(monkeypatch, draft, fused):
     ref_tok, ref_conf = _stock(s, num_reqs, hidden)
     assert bool(ref_conf[:num_reqs].all())
 
-    def fake_run(spec, n, base_logits):
+    def fake_run(spec, n, base_logits, tp):
+        assert tp is None
         if not fused:
             return False
         spec.draft_tokens[:n] = ref_tok[:n]
@@ -178,10 +179,9 @@ def test_sample_sequential_confidence(monkeypatch, draft, fused):
 
 
 def test_draftmeta_tells_mla_from_gqa_drafts(monkeypatch):
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowSpec
-
     from vllm.models.kimi_k3.amd.specialized_decode import levers
     from vllm.models.kimi_k3.amd.specialized_decode.levers import dspark
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowSpec
 
     def group(backend, spec_cls, layers):
         return SimpleNamespace(
@@ -286,9 +286,8 @@ def test_rocm_gqa_draft_backend_fits_the_dsa_layout():
 
 
 def test_dspark_ordered_draft_view(monkeypatch):
-    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
-
     from vllm.models.kimi_k3.amd.specialized_decode.levers import dspark
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
     spec = object.__new__(DSparkSpeculator)
     spec.max_num_reqs = 1
@@ -297,7 +296,9 @@ def test_dspark_ordered_draft_view(monkeypatch):
     spec.dp_size = 1
     spec.pcp_manager = None
     spec.sample_indices = torch.arange(7)
-    spec._draft_mono = SimpleNamespace(sample=lambda *args: False)
+    monkeypatch.setattr(
+        spec, "_draft_mono", SimpleNamespace(sample=lambda *args: False), raising=False
+    )
     gather = object()
 
     class Hidden:

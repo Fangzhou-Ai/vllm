@@ -103,8 +103,13 @@ def _local_markov(spec, num_reqs: int, sample_hidden: torch.Tensor) -> bool:
     assert lm.shard_indices.org_vocab_start_index == tp[0] * nv
     assert lm.shard_indices.org_vocab_end_index == (tp[0] + 1) * nv
     # Qwen3DSparkForCausalLM.compute_draft_logits is exactly this call
-    # with skip_gather=False. Keep the same LM projection and arithmetic.
-    base = lp(lm, sample_hidden, skip_gather=True)
+    # with skip_gather=False. Only captured MXFP8 graphs change the projection.
+    mx = getattr(getattr(spec, "_draft_mono", None), "mx_head", None)
+    if mx is not None and torch.cuda.is_current_stream_capturing():
+        base = mx.project(lm, sample_hidden, 7)
+        logger.info_once("K31_HEAD_MXFP8 captured the draft vocabulary shard")
+    else:
+        base = lp(lm, sample_hidden, skip_gather=True)
     assert base.shape == (spec.num_speculative_steps, nv)
     # Eager execution can include per-rank JIT compilation delays.
     # Keep the ordinary gather there. Captured steps replay in stream order.
@@ -243,6 +248,12 @@ def _wrap_load_model(stock):
         stock(self, target_model)
         if on:
             runtime.setup(self)
+            mono = getattr(self, "_draft_mono", None)
+            if getattr(mono, "key_exchange", None) is not None:
+                # The compact exchange was admitted collectively on this TP.
+                from vllm.models.kimi_k3.amd.specialized_decode.levers import mx_head
+
+                mx_head.setup(self, target_model)
 
     return load_model
 
