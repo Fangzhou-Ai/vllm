@@ -82,6 +82,7 @@ def _candidate(runner, by, aux):
         w2_group=0,
         premix_at=0,
         mx_input=0,
+        mx_gate=0,
     )
     entry = _k2_key(first.layer, runner, 8, False, True, first.key, uv_bf16=True)
     if (

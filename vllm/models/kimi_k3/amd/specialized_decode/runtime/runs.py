@@ -79,6 +79,7 @@ _NOT_OVERRIDABLE = frozenset(
         "w2_group",
         "premix_at",
         "mx_input",
+        "mx_gate",
         "ar_ahead",
         "final_join",
         "dense_first",
@@ -500,7 +501,7 @@ class PendingExit(NamedTuple):
             if key.k2tile:
                 if self.head.k2_tiles is None:
                     raise RuntimeError("Missing K2 tiles for the joined exit")
-                rows = self.head.k2_tiles.rows(rows)
+                rows = self.head.k2_tiles.rows(rows, mx_gate=bool(key.mx_gate))
                 if key.ug_scale:
                     scales = self.head.w13_scales
                     if scales is None:
@@ -636,7 +637,7 @@ class KdaRun:
                     out=o,
                     slot=layer.layer_idx,
                     # a block-write layer (the run's first): ``RunBuild.bw``
-                    **({"bw": 1} if n == 0 and getattr(self.key, "bw", 0) else {}),
+                    **({"bw": 1} if n == 0 and getattr(self.key, "bw", False) else {}),
                 )
             )
         return rows
@@ -1279,6 +1280,7 @@ def configure_exits(runner, by, cpu, aux):
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import K2Tiles
 
     from .mx_input import EXTRA_BYTES, pack_inputs
+    from .tiled import MX_GROUP_BYTES
     from .w2_scale import W2Scales
     from .w13_scale import W13Scales, agreed_mode
 
@@ -1314,6 +1316,8 @@ def configure_exits(runner, by, cpu, aux):
         and runner.dcp == 1,
         cpu,
     )
+    gate = mx and premix and tp_agree(os.getenv("K31_K2_MXFP8") == "1", cpu)
+    gate_groups: list[int] = []
     mx_groups: list[int] = []
     mx_writes: list[int] = []
     premixed: list[int] = []
@@ -1458,6 +1462,10 @@ def configure_exits(runner, by, cpu, aux):
             )
         ):
             options.insert(0, replace(options[0], mx_input=1))
+            if gate and tp_agree(
+                tiles is not None and run.can_mx_gate(options[0]), cpu
+            ):
+                options.insert(0, replace(options[0], mx_gate=1))
         for option in options:
             if option not in compiled:
                 try:
@@ -1469,6 +1477,19 @@ def configure_exits(runner, by, cpu, aux):
                     )
                     compiled[option] = False
             if tp_agree(compiled[option], cpu):
+                candidate_tiles = tiles
+                if option.mx_gate:
+                    # Keep the original tiles intact until the K1 and K2
+                    # allocations both succeed on all ranks.
+                    candidate_tiles = None
+                    try:
+                        assert tiles is not None
+                        candidate_tiles = tiles.with_mx()
+                    except Exception as exc:
+                        logger.warning("K2 MX setup failed at layer %d (%s)", i, exc)
+                    if not tp_agree(candidate_tiles is not None, cpu):
+                        del candidate_tiles
+                        continue
                 if option.mx_input:
                     # Do not change a descriptor until all three allocations
                     # and the local decoder have succeeded on every rank.
@@ -1478,7 +1499,7 @@ def configure_exits(runner, by, cpu, aux):
                     except Exception as exc:
                         logger.warning("K1 MX setup failed at layer %d (%s)", i, exc)
                     if not tp_agree(prepared is not None, cpu):
-                        del prepared
+                        del prepared, candidate_tiles
                         continue
                     assert prepared is not None
                     head.packed_inputs = prepared
@@ -1505,7 +1526,15 @@ def configure_exits(runner, by, cpu, aux):
                     grouped.append(i - 1)
                 if option.route_grid:
                     gridded.append(i - 1)
-                head.k2_tiles = tiles if option.k2tile else None
+                head.k2_tiles = candidate_tiles if option.k2tile else None
+                if option.mx_gate:
+                    assert head.k2_tiles is not None
+                    head.owner.tables.keep.extend(
+                        dst.tensor
+                        for row in head.k2_tiles.layers
+                        for _, dst in row.values()
+                    )
+                    gate_groups.append(i - 1)
                 if head.k2_tiles is not None:
                     retained += head.k2_tiles.nbytes
                 if option.ar_ahead:
@@ -1522,6 +1551,12 @@ def configure_exits(runner, by, cpu, aux):
     from .final import configure_final
 
     configure_final(runner, by, cpu, aux)
+    if gate:
+        logger.info(
+            "K31_K2_MXFP8=1 added %.3f GiB per rank for DSA groups %s",
+            len(gate_groups) * MX_GROUP_BYTES / 2**30,
+            gate_groups,
+        )
     if mx:
         logger.info(
             "K31_K1_MXFP8=1 added %.3f GiB per rank for DSA groups %s",
@@ -1678,8 +1713,8 @@ def install(decode, kinds: dict[int, str]) -> Runs | None:
             from vllm.models.kimi_k3.amd.specialized_decode.mono import run
 
             over = build_overrides({f.name for f in fields(run.RunBuild)})
-        except Exception as err:  # no run kernel in this tree, a bad override
-            why = [f"{type(err).__name__}: {err}"]
+        except Exception as exc:  # no run kernel in this tree, a bad ovexcide
+            why = [f"{type(exc).__name__}: {exc}"]
     if not tp_agree(not why, cpu):
         logger.info(
             "%s: %s; separate launches",

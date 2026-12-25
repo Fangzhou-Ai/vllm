@@ -116,12 +116,66 @@ def _k2_weight(name, t, rank, device):
     return original, tile
 
 
+# Each retained rank-local slab starts with its original BF16 tiles. E4M3
+# lanes take one byte per element, with two 4-byte scale words per wave.
+_MX_SHAPES = {"w_ld": (448, 7168), "w_sgu": (1536, 7168)}
+_MX_EXTRA = 7168 + 256  # bytes per output row
+MX_GROUP_BYTES = 4 * (448 + 1536) * _MX_EXTRA
+
+
+def _mx_tile(name, tile, device, valid):
+    """Construct one complete slab without mutating the BF16 fallback."""
+    tile.check(device)
+    rows, cols = _MX_SHAPES[name]
+    if tile.shape != (rows, cols):
+        raise ValueError("Expected rank-local K2 tiles")
+    groups = rows // 16
+    parts = 2 if name == "w_ld" else 1
+    chunks = 56 // parts
+    width = cols + _MX_EXTRA // 2
+    padding = 127 if device.type == "cpu" else 0
+    buf = torch.empty(rows * width + padding, device=device, dtype=torch.bfloat16)
+    offset = (-buf.data_ptr() % 256) // 2
+    if not buf.data_ptr() or offset > padding:
+        raise ValueError("Expected 256-byte aligned K2 MX storage")
+    slab = buf.narrow(0, offset, rows * width)
+    slab[: rows * cols].copy_(tile.tensor.view(-1))
+    extra = slab[rows * cols :].view(torch.uint8)
+    dst = extra[: rows * cols].view(groups, 56, 2, 4, 16, 16)
+    codes = extra[rows * cols :].view(groups, 2, 8, 4, 16, 4)
+    # Invert the existing tile permutation. The replicated latent weight
+    # has already been narrowed to the correct TP eighth. Form one E8M0
+    # scale per 32 original K columns, padding each K split independently.
+    src = tile.tensor.view(groups, 224, 4, 16, 8)
+    for start in range(0, groups, 16):
+        ix = slice(start, start + 16)
+        n = len(src[ix])
+        raw = (
+            src[ix].permute(0, 3, 1, 2, 4).reshape(n, 16, parts, chunks, 4, 32).float()
+        )
+        peak = raw.abs().amax(-1)
+        valid &= torch.isfinite(peak).all()
+        ex = torch.ceil(torch.log2(peak / 448.0)).clamp_(-126, 126)
+        fp = (raw / ex.exp2().unsqueeze(-1)).clamp_(-448, 448).to(torch.float8_e4m3fn)
+        # Each 128-byte K chunk splits into two 64-byte halves, then
+        # four 16-byte lane fragments. The scale order stays unchanged.
+        pay = fp.view(torch.uint8).view(n, 16, 56, 2, 4, 16)
+        dst[ix].copy_(pay.permute(0, 2, 3, 4, 1, 5))
+        sc = torch.full(
+            (n, 16, parts, 64 // parts, 4), 127, dtype=torch.uint8, device=device
+        )
+        sc[:, :, :, :chunks, :] = (ex + 127).to(torch.uint8)
+        codes[ix].copy_(sc.view(n, 16, 2, 4, 8, 4).permute(0, 2, 4, 5, 1, 3))
+    return _K2Ref.retain(slab.view(rows, width), (rows, width), device)
+
+
 class K2Tiles(NamedTuple):
     """One joined exit's DSA and KDA rows, retained across graph replays."""
 
     first: int
     device: torch.device
     layers: list[dict[str, tuple[_K2Ref, _K2Ref]]]
+    mx_addresses: tuple[int, ...] = ()
 
     @classmethod
     def prepare(cls, layers, rank, device):
@@ -145,10 +199,32 @@ class K2Tiles(NamedTuple):
             )
         return cls(first, device, tiles)
 
-    def rows(self, rows):
+    def with_mx(self):
+        """Privately stage all eight slabs. Install after TP agreement."""
+        if self.mx_addresses or len(self.layers) != 4:
+            raise ValueError("Expected ordinary tiled K2 rows")
+        valid = torch.ones((), dtype=torch.bool, device=self.device)
+        packed = []
+        for row in self.layers:
+            updated = row.copy()
+            for name in _MX_SHAPES:
+                src, tile = row[name]
+                src.check(self.device)
+                updated[name] = src, _mx_tile(name, tile, self.device, valid)
+            packed.append(updated)
+        if not valid.item():
+            raise ValueError("Non-finite K2 projection")
+        addresses = tuple(
+            row[name][1].address for row in packed for name in ("w_ld", "w_sgu")
+        )
+        return self._replace(layers=packed, mx_addresses=addresses)
+
+    def rows(self, rows, *, mx_gate: bool = False):
         """Only the captured, scored exit receives these private descriptors."""
         from vllm.models.kimi_k3.amd.specialized_decode.mono import run
 
+        if bool(self.mx_addresses) != mx_gate:
+            raise RuntimeError("K2 MX layout changed")
         if len(rows) != 4 or len(rows) != len(self.layers):
             raise RuntimeError("K2 tile group changed")
         at = run.ROW_FIELDS.index
@@ -165,6 +241,20 @@ class K2Tiles(NamedTuple):
             for name, (src, dst) in tiles.items():
                 if row[at(name)] != src.check(self.device):
                     raise RuntimeError(f"K2 {name} source changed")
+                if mx_gate and name in _MX_SHAPES:
+                    n, k = _MX_SHAPES[name]
+                    buf = dst.tensor
+                    if (
+                        src.shape != _K2_SHAPES[name]
+                        or len(self.mx_addresses) != 8
+                        or dst.address
+                        != self.mx_addresses[2 * i + int(name == "w_sgu")]
+                        or dst.shape != (n, k + _MX_EXTRA // 2)
+                        or dst.address % 256
+                        or buf.storage_offset() * 2 + buf.nbytes
+                        > buf.untyped_storage().nbytes()
+                    ):
+                        raise RuntimeError(f"K2 {name} MX storage changed")
                 packed[at(name)] = dst.check(self.device)
             out.append(packed)
         return out

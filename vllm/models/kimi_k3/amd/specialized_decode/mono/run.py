@@ -561,6 +561,8 @@ class RunBuild:
     premix_at: int = field(default=0, kw_only=True)
     # Optional additional MXFP8 bank in the packed K1 descriptor.
     mx_input: int = field(default=0, kw_only=True)
+    # Private tiled K2 descriptors with an MXFP8 suffix.
+    mx_gate: int = field(default=0, kw_only=True)
     # Restrict the W13 epilogue to complete active 32-lane token groups.
     ug_epi: int = field(default=0, kw_only=True)
     # Keep up to five W2 experts in flight per wave on the same C1 join.
@@ -649,6 +651,8 @@ class RunBuild:
             raise ValueError("KDA w2_group requires 0 or 1 with WC1")
         if type(self.mx_input) is not int or self.mx_input not in (0, 1):
             raise ValueError("KDA mx_input must be 0 or 1")
+        if type(self.mx_gate) is not int or self.mx_gate not in (0, 1):
+            raise ValueError("KDA mx_gate must be 0 or 1")
         if self.ug_epi not in (0, 1):
             raise ValueError("KDA ug_epi must be 0 or 1")
         if self.w2_five not in (0, 1):
@@ -1005,6 +1009,18 @@ def can_mx_input(key: RunBuild) -> bool:
         and use_ar_coalesce(key)
         and can_ar_ahead(key, write=True)
         and can_route_grid(key)
+    )
+
+
+def can_mx_gate(key: RunBuild) -> bool:
+    """Only internal non-writing seams have both premix and tagged router X."""
+    return bool(
+        key.mx_input
+        and not key.bw
+        and can_mx_input(key)
+        and can_ar_ahead(key)
+        and key.xpad == 15
+        and key.gate_norm
     )
 
 
@@ -1574,7 +1590,8 @@ def mx_x(c):
     desc = rsrc(c["xbuf"])
     lane, wave = c["lane"], c["wave"]
     # Duplicate eight live tokens over both halves of the MFMA tile.
-    # A lane consumes one 32-element group per step and its E8M0 code.
+    # Lane group g contributes the E8M0 code for group g and payload
+    # fragments from groups g // 2 and 2 + g // 2.
     row = (lane // 16) * 8 + lane % 8
     out = []
     for i in range(7):
@@ -1592,7 +1609,7 @@ def mx_x(c):
             fx.Vector(
                 bo.buffer_load(
                     desc,
-                    chunk * 256 + row * 8 + 4 * q,
+                    chunk * 256 + row * 4 + 128 * q,
                     vec_width=4,
                     dtype=T.i32,
                     cache_modifier=CM_DEV,
@@ -2191,7 +2208,7 @@ def k1_body(c, c2, cp, key, li):
             if li == 0:
                 delta_to_lds(c, bid, hand)
             stamp(on, rtl, tid, 0)
-            if const_expr(key.late == 2):
+            if const_expr(key.late == 2):  # noqa: SIM102 - compile-time guard
                 if tid == 0:
                     c["put"](c["hrdy"], bid, fx.Int32(1))
             k2a.stage_slice_pre(c, bid, sld)
@@ -2208,7 +2225,7 @@ def k1_body(c, c2, cp, key, li):
         rg1 = 2 * gi + 1
         stamp(on, rtl, tid, 7)
         if const_expr(key.late == 1):
-            if li > 0:
+            if li > 0:  # noqa: SIM102 - uniform before per-thread guard
                 if tid < s:
                     cp["mb"].poll([(cp["lnrdy"], tid, 1)])
             gpu.barrier()
@@ -2224,7 +2241,7 @@ def k1_body(c, c2, cp, key, li):
             pre = key.inproj if s <= kda.XT else 0
             ops1 = kda.gemv_loads(c, rg1, range(pre))
             stamp(on, rtl, tid, 5)
-            if const_expr(key.xnap > 0):
+            if const_expr(key.xnap > 0):  # noqa: SIM102 - compile-time guard
                 # the XRDY wait throttled: a gemv CTA is here long before x
                 # (``late`` 0), and its spin's loads share the path its own and
                 # the other CTAs' in_proj streams come in on
@@ -2408,14 +2425,14 @@ def k2_body(c, key):
             else:
                 ops_n = k2b.ug_loads(c, nxt, cached)
                 k2b.stage_ug(c, task, ops, latent, cached)
-            if const_expr(on):
+            if const_expr(on):  # noqa: SIM102 - compile-time guard
                 if task < 3 * BLOCKS:
                     stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
             task = nxt
             ops = ops_n
         if task < total:
             k2b.stage_ug(c, task, ops, latent, cached)
-            if const_expr(on):
+            if const_expr(on):  # noqa: SIM102 - compile-time guard
                 if task < 3 * BLOCKS:
                     stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
     else:
@@ -2423,7 +2440,7 @@ def k2_body(c, key):
             nxt = task + BLOCKS
             ops_n = k2b.ug_loads(c, fx.min(nxt, last))
             k2b.stage_ug(c, task, ops, latent)
-            if const_expr(on):
+            if const_expr(on):  # noqa: SIM102 - compile-time guard
                 # (timeline builds) the CTA's first three ug tasks' ends: 14, 17, 20
                 if task < 3 * BLOCKS:
                     stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
@@ -2431,7 +2448,7 @@ def k2_body(c, key):
             ops = ops_n
     tid, bid = rekey(c, key)
     stamp(on, tls, tid, 3)
-    if const_expr(h_late):
+    if const_expr(h_late):  # noqa: SIM102 - compile-time guard
         if bid < NA:
             hb = (bid + NA - h0) % NA
             for rr in range_constexpr((s + NA - 1) // NA):
@@ -2962,7 +2979,7 @@ def build(key: RunBuild):
         return _BUILDS[key]
     s, L = key.tokens, key.qlen
     ns = key.nblocks + 1
-    kk1, kk2 = k1_key(key), k2_key(key)
+    _, kk2 = k1_key(key), k2_key(key)
     assert 1 <= s <= k2.SENT_ROWS and s % L == 0 and L <= 16 and key.nblocks >= 1
     # the hand-off's reduce is the one-shot sentinel all-reduce
     assert k2.k2_sent(kk2) and (key.opt & k2.OPT_SENT_FINAL)
@@ -3241,6 +3258,18 @@ def build(key: RunBuild):
         assert (k2b.UP_TASKS, k2b.UP_N, k2b.ROWS, NA, COLS) == (56, 896, 16, 56, 128)
         assert gemv.token_tiles(s, gemv.tile_rows(k2b.LAT)) == [(0, 8)]
         fold_suffix = "_bs1"
+    if key.mx_gate:
+        if not can_mx_gate(key):
+            raise ValueError("K2 MXFP8 requires tiled premix and tagged router X")
+        assert (s, L, TP_, WAVES, THREADS, BLOCKS) == (8, 8, 8, 8, 512, 256)
+        assert (k2b.ROWS, k2b.LAT, k2b.SI, k2b.L_PARTS, HIDDEN) == (
+            16,
+            3584,
+            768,
+            2,
+            7168,
+        )
+        assert lay2["xrow"][1] >= 7168 * 9 and lay1["xr2"][1] == 56 * 8 * 8
     if key.mx_input:
         if not can_mx_input(key):
             raise ValueError("KDA MXFP8 input requires a compatible packed K1 join")
@@ -3321,7 +3350,9 @@ def build(key: RunBuild):
         + ("_aux" if key.snapshot else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (
-            "_wx9"
+            f"_m{key.premix_at // 256:x}"
+            if key.mx_gate
+            else "_wx9"
             if key.mx_input and key.bw
             else f"_f{key.premix_at // 256:x}"
             if key.mx_input
@@ -3628,6 +3659,7 @@ def build(key: RunBuild):
             c["w2_window"] = 5 if w2_five else k2b.DOWN_WIN
             c["pack_down"] = k2.pack_down_enabled(s, key.opt)
             c["k2tile"] = key.k2tile
+            c["mx_gate"] = key.mx_gate
             c["route_wave"] = key.route_wave
             c["route_vote"] = route_vote
             c["route_radix"] = route_radix

@@ -35,9 +35,11 @@ def _pack_part(src, dst, codes):
     peak = raw.abs().amax(-1, keepdim=True)
     exp = torch.ceil(torch.log2(peak * (1.0 / 448.0))).clamp_(-126, 126)
     fp = (raw / torch.exp2(exp)).clamp_(-448, 448).to(torch.float8_e4m3fn)
-    # Two 16-byte loads per lane. The last byte of scale word 1 is unused.
-    lanes = fp.view(torch.uint8).view(n, 16, 7, 8, 4, 2, 16)
-    dst.copy_(lanes.permute(0, 2, 3, 5, 4, 1, 6))
+    # GFX950 MFMA uses the scale for K[32*g:32*g+32] from lane group g.
+    # The same lanes supply data at K=16*g and K=64+16*g. The scale
+    # supplier and operand supplier can differ. Leave the scale order intact.
+    lanes = fp.view(torch.uint8).view(n, 16, 7, 8, 2, 4, 16)
+    dst.copy_(lanes.permute(0, 2, 3, 4, 5, 1, 6))
     sc = torch.zeros((n, 16, 8, 8, 4), device=src.device, dtype=torch.uint8)
     sc[:, :, :7] = (exp.squeeze(-1) + 127).to(torch.uint8)
     codes.copy_(sc.view(n, 16, 2, 4, 8, 4).permute(0, 2, 4, 5, 1, 3))

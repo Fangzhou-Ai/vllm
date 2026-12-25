@@ -173,6 +173,7 @@ def finish(c, task, ld):
     col = task * 128 + cc
     snap = c.get("snapshot")
     mx_in = c.get("mx_in", False)
+    mx_gate = c.get("mx_gate", 0)
     tag_x, native, xp = (
         c.get("tag_x", False),
         c.get("native_x", False),
@@ -281,6 +282,12 @@ def finish(c, task, ld):
             at = native_ix(task, t, cc) // 2 if native else (t * HIDDEN + col) // 2
             if const_expr(tag_x):
                 c["put_words"](c["xt"], at, [xw[0], xw[1]])
-            bo.buffer_store(xw, rsrc(c["xbuf"]), at, cache_modifier=CM_DEV)
+            if const_expr(mx_gate):
+                # Router reads the tagged BF16 pairs above. XRDY covers
+                # both the E4M3 row and its 32-column exponent codes.
+                assert tag_x and xp == 8
+                store_mx_x(c["xbuf"], task, t, cc, y)
+            else:
+                bo.buffer_store(xw, rsrc(c["xbuf"]), at, cache_modifier=CM_DEV)
     publish(c["put"], c["xrdy"], task * xp, fx.Int32(1), tid == 0)
     gpu.barrier()

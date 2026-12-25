@@ -57,6 +57,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.kda import (
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.debug import stamp
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.mx import (
     FP4,
+    FP8,
     UNIT_SCALE,
     fp4_tile_load,
     mfma_scaled,
@@ -64,6 +65,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.mx import (
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     CM_DEV,
+    CM_NT,
     ballot,
     bf2_f32,
     bf16_pair,
@@ -480,6 +482,121 @@ def early_shape(kind):
     }[kind]
 
 
+def early_mx_loads(c, kind, i, q, w):
+    # A retained original tiled BF16 prefix is followed by a rank-local
+    # E4M3 matrix and power-of-two scale groups. No pointer goes beyond
+    # the matrix even on the last four idle waves of the latent split.
+    klen, parts = early_shape(kind)
+    per, n = gemv.chunks(klen)
+    lane, wave = c["lane"], c["wave"]
+    rows = 1536 if kind == 2 else 448
+    assert (per, n, parts) == ((7, 56, 1) if kind == 2 else (4, 28, 2))
+    desc = rsrc(w)
+    prefix = rows * 7168 // 2
+    codes = prefix + rows * 7168 // 4
+    scale = [
+        fx.Int32(
+            bo.buffer_load(
+                desc,
+                codes + ((i * 2 + q * (2 // parts) + j) * 8 + wave) * 64 + lane,
+                vec_width=1,
+                dtype=T.i32,
+                cache_modifier=CM_NT,
+            )
+        )
+        for j in range(2 // parts)
+    ]
+    data = []
+    for j in range(per):
+        tile = i * 56 + q * n + fx.min(wave + 8 * j, n - 1)
+        at = prefix + tile * 512 + lane * 4
+        data.append(
+            [
+                fx.Vector(
+                    bo.buffer_load(
+                        desc,
+                        at + h * 256,
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=CM_NT,
+                    )
+                )
+                for h in range(2)
+            ]
+        )
+    return scale, data
+
+
+def mx_operands(pair):
+    return fx.Vector.from_elements([p[j] for p in pair for j in range(4)], fx.Int32)
+
+
+@traced
+def mx_early_compute(c, kind, i, q, ops):
+    klen, parts = early_shape(kind)
+    per, n = gemv.chunks(klen)
+    assert c["S"] == 8 and c["xflags"] == 56 and tag_x_on(c) and c["k2tile"] == 2
+    lane, wave, tid, red = c["lane"], c["wave"], c["tid"], c["red"]
+    xp = c["xpad"]
+    # The producer drains its ordinary X stores before publishing one
+    # tag per 128-column tile. Latent workers consume just their K half.
+    if tid < n:
+        c["poll"]([(c["xrdy"], (q * n + tid) * xp, 1)])
+    gpu.barrier()
+    desc = rsrc(c["xbuf"])
+    row = (lane // 16) * 8 + lane % 8
+    scale, data = ops
+    xs = []
+    for j in range_constexpr(per):
+        # E8M0 codes come from lane group g. Its two 16-byte E4M3
+        # fragments begin at K=16*g and K=64+16*g, as in K1 mx_x.
+        chunk = q * n + fx.min(wave + 8 * j, n - 1)
+        ix = chunk * 32 + row
+        code = fx.Int32(
+            bo.buffer_load(
+                desc, 14336 + ix, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
+            )
+        )
+        x = [
+            fx.Vector(
+                bo.buffer_load(
+                    desc,
+                    chunk * 256 + row * 4 + 128 * h,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
+                )
+            )
+            for h in range(2)
+        ]
+        xs.append((code, x))
+    acc = fx.Vector.filled(4, 0.0, fx.Float32)
+    for j in range_constexpr(per):
+        code, x = xs[j]
+        nxt = mfma_scaled(
+            mx_operands(data[j]),
+            mx_operands(x),
+            acc,
+            scale[j // 4],
+            code,
+            FP8,
+            FP8,
+            j % 4,
+            0,
+        )
+        if const_expr((j + 1) * 8 > n):
+            # The clamped duplicate in latent waves 4..7 is never added.
+            live = wave + 8 * j < n
+            acc = fx.Vector.from_elements(
+                [live.select(nxt[k], acc[k]) for k in range(4)], fx.Float32
+            )
+        else:
+            acc = nxt
+    fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
+    gpu.barrier()
+    early_out(c, kind, i, q, red, 0, 8)
+
+
 def early_loads(c, kind, i, q):
     """Early task (i, q) of ``kind``'s weights for this wave: issued as early as
     the CTA can, then ``early_compute`` takes them."""
@@ -491,6 +608,8 @@ def early_loads(c, kind, i, q):
         w, row0 = a["w_ld"], c["rank"] * (LAT // TP) + i * ROWS
     else:
         w, row0 = a["w_sgu"], i * ROWS
+    if kind in (1, 2) and c.get("mx_gate", 0):
+        return early_mx_loads(c, kind, i, q, w)
     if c.get("k2tile", 0):
         # All three tiled operands already start at this rank's first row.
         return gemv.tiled_loads(
@@ -509,6 +628,9 @@ def early_compute(c, kind, i, q, ops):
     xp = c.get("xpad", 1)  # pairs an XRDY slot (read here, not in a traced branch)
     # (OPT_TAG_X) The router's and the latent's x rows polled as
     # tagged pairs (the shared gate/up keeps XRDY and the plain rows)
+    if const_expr(kind in (1, 2) and c.get("mx_gate", 0)):
+        mx_early_compute(c, kind, i, q, ops)
+        return
     tagged = tag_x_on(c) and kind < 2
     if const_expr(tagged):
         src, cm = None, 0

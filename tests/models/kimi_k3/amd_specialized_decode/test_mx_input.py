@@ -33,8 +33,19 @@ def test_mx_input_lanes():
         sc.permute(0, 4, 1, 5, 2, 3).reshape(n, 16, 8, 8, 4)[:, :, :7], exp + 127
     )
     fp = torch.ldexp(f, -exp.unsqueeze(-1)).to(torch.float8_e4m3fn)
-    decoded = dst.permute(0, 5, 1, 2, 4, 3, 6).reshape_as(f)
+    decoded = dst.permute(0, 5, 1, 2, 3, 4, 6).reshape_as(f)
     assert torch.equal(decoded, fp.view(torch.uint8))
+    # Index all eight 16-byte fragments as the hardware does. In particular
+    # lane group d supplies the scale for columns 32*d..32*d+31, while its
+    # payload halves use scales from groups d//2 and 2+d//2 respectively.
+    lane = torch.arange(64)
+    d, r = lane // 16, lane % 16
+    for half in range(2):
+        k = 16 * d + 64 * half
+        scales = sc[0, 0, 0, 2 * half + d // 2, r, 0].int() - 127
+        values = src[0, r[:, None], k[:, None] + torch.arange(16)].float()
+        expected = torch.ldexp(values, -scales[:, None]).to(torch.float8_e4m3fn)
+        assert torch.equal(dst[0, 0, 0, half].view(64, 16), expected.view(torch.uint8))
     for invalid in (torch.nan, torch.inf, -torch.inf):
         src[-1, -1, -1] = invalid
         assert not mx._pack_part(src, dst, sc)
@@ -67,9 +78,9 @@ def test_mx_input_descriptor(column):
         # The actual small value rounds to 0. Adding the BF16 column bias
         # to the original would silently corrupt the MX projection.
         assert weight[0, column] == 2.0**-32
-        group, lane = divmod(column, 32)
+        half, lane = divmod(column, 64)
         assert (
-            fp.view(393, 7, 8, 2, 4, 16, 16)[0, 0, 0, lane // 16, group, 0, lane % 16]
+            fp.view(393, 7, 8, 2, 4, 16, 16)[0, 0, 0, half, lane // 16, 0, lane % 16]
             == 0
         )
     with pytest.raises(RuntimeError, match="column"):

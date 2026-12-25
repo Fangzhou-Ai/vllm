@@ -337,7 +337,12 @@ def test_an_eager_run_rewrites_its_table_when_a_row_changed(monkeypatch, capturi
     head, _, owner = _run(monkeypatch, log)
     writes = []
     write = owner.tables.write
-    owner.tables.write = lambda t, rows: (writes.append(1), write(t, rows))
+
+    def count_write(t, rows):
+        writes.append(1)
+        return write(t, rows)
+
+    owner.tables.write = count_write
     prefix, blocks, delta = torch.zeros(8, 4), torch.zeros(8, 2, 4), torch.ones(8, 4)
     monkeypatch.setattr(torch, "empty_like", lambda t: prefix)
     for _ in range(3):
@@ -2560,6 +2565,161 @@ def test_k2_tile_guards(monkeypatch):
     monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "k2tile=2")
     with pytest.raises(ValueError, match="k2tile"):
         build_overrides(f.name for f in fields(key))
+
+
+def test_k2_mx_early_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    base = replace(
+        _w2_scale_base(),
+        stream_states=True,
+        k1_perm=1,
+        ug_scale=1,
+        w2_scale=1,
+        w2_group=1,
+        route_grid=1,
+        final_sync=1,
+        premix_at=848640,
+        mx_input=1,
+    )
+    assert base.mx_gate == 0
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "mx_gate=1")
+    with pytest.raises(ValueError, match="mx_gate"):
+        build_overrides(f.name for f in fields(base))
+    for bad in (-1, True, 2):
+        with pytest.raises(ValueError, match="mx_gate"):
+            replace(base, mx_gate=bad)
+    for nb, col in [(n, -1) for n in range(1, 9)] + [(1, 74), (4, 78), (5, 117)]:
+        k = replace(
+            base,
+            nblocks=nb,
+            pack_column=col,
+            snapshot=int(nb >= 7),
+            group_heads=int(nb <= 6),
+            final_sync=int(nb in (4, 7, 8)),
+        )
+        assert run.can_mx_gate(k)
+        packed = replace(k, mx_gate=1)
+        assert run.k1s_layout(k) == run.k1s_layout(packed)
+        assert run.k2_key(k) == run.k2_key(packed)
+        assert run.exit_build(k) == run.exit_build(packed)
+    for bad in (
+        replace(base, mx_input=0),
+        replace(base, premix_at=0),
+        replace(base, bw=1, premix_at=0),
+        replace(base, xpad=0),
+        replace(base, k2tile=0),
+        replace(base, route_grid=0),
+        replace(base, opt=base.opt & ~run.k2.OPT_TAG_X),
+        replace(base, gate_norm=0),
+        replace(base, join=1),
+    ):
+        assert not run.can_mx_gate(bad)
+
+
+def test_k2_mx_storage():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import (
+        MX_GROUP_BYTES,
+        K2Tiles,
+        _k2_weight,
+    )
+
+    device = torch.device("cpu")
+    w = torch.empty((3584, 7168), dtype=torch.bfloat16)
+    w.normal_(generator=torch.Generator().manual_seed(354))
+    w[0, :32] = 0
+    w[-1, -32:] = 448
+    tiles = {
+        name: _k2_weight(name, w[:n], 7, device)
+        for name, n in (("w_gate", 896), ("w_ld", 3584), ("w_sgu", 1536))
+    }
+    plain = K2Tiles(87, device, [tiles] * 4)
+    mx = plain.with_mx()
+    assert mx.nbytes - plain.nbytes == MX_GROUP_BYTES == 58916864
+    at = run.ROW_FIELDS.index
+    rows = [[0] * run.ROW_WORDS for _ in range(4)]
+    for i, row in enumerate(rows):
+        row[at("skip_k1")] = int(i == 0)
+        row[at("slot")] = 87 + i
+        for name, (src, _) in tiles.items():
+            row[at(name)] = src.address
+    before = plain.rows(rows)
+    desc = mx.rows(rows, mx_gate=True)
+    for name, source, parts in (("w_ld", w[-448:], 2), ("w_sgu", w[:1536], 1)):
+        # Decode every physical byte independently, including four padded
+        # scale bytes per latent K half and all high/low 16-byte lanes.
+        n = len(source)
+        m = n // 16
+        slab = mx.layers[0][name][1].tensor.flatten()
+        end = source.numel()
+        assert torch.equal(slab[:end].view_as(source), tiles[name][1].tensor)
+        b = slab[end:].view(torch.uint8)
+        x = (
+            b[:end]
+            .view(m, 56, 2, 4, 16, 16)
+            .permute(0, 4, 1, 2, 3, 5)
+            .reshape(n, 224, 32)
+        )
+        sc = (
+            b[end:]
+            .view(m, 2, 8, 4, 16, 4)
+            .permute(0, 4, 1, 5, 2, 3)
+            .reshape(n, parts, -1)
+        )
+        assert torch.all(sc[:, :, 224 // parts :] == 127)
+        a = source.float().view(n, 224, 32)
+        e = torch.log2(a.abs().amax(-1) / 448).ceil().clamp(-126, 126)
+        assert torch.equal(sc[:, :, : 224 // parts].reshape(n, 224), e + 127)
+        expected = (a / e.exp2().unsqueeze(-1)).to(torch.float8_e4m3fn)
+        assert torch.equal(x, expected.view(torch.uint8))
+        # Each physical 16-byte lane fragment uses scale group 2*h+d//2.
+        # Check all groups, including the last latent row of rank seven.
+        lane = torch.arange(64)
+        for half in range(2):
+            pos = (m * 56 - 1) * 2048 + 1024 * half + 16 * lane
+            col = 55 * 128 + 64 * half + 16 * (lane // 16)
+            q = n - 16 + lane % 16
+            code = e[q, col // 32]
+            assert torch.equal(
+                b[pos[:, None] + torch.arange(16)],
+                (
+                    source[q[:, None], col[:, None] + torch.arange(16)].float()
+                    / code.exp2()[:, None]
+                )
+                .to(torch.float8_e4m3fn)
+                .view(torch.uint8),
+            )
+        for i, d in enumerate(desc):
+            assert d[at(name)] == mx.layers[i][name][1].address
+            assert d[at(name)] % 256 == 0 and d[at(name)] != before[i][at(name)]
+            assert d[at("w_gate")] == before[i][at("w_gate")]
+    assert len({r[at(k)] for r in desc for k in ("w_ld", "w_sgu")}) == 8
+    with pytest.raises(RuntimeError, match="layout"):
+        plain.rows(rows, mx_gate=True)
+    with pytest.raises(RuntimeError, match="layout"):
+        mx.rows(rows)
+    assert plain.rows(rows) == before
+    src, dst = mx.layers[0]["w_ld"]
+    mx.layers[0]["w_ld"] = tiles["w_ld"]
+    with pytest.raises(RuntimeError, match="MX"):
+        mx.rows(rows, mx_gate=True)
+    mx.layers[0]["w_ld"] = mx.layers[1]["w_ld"]
+    with pytest.raises(RuntimeError, match="MX"):
+        mx.rows(rows, mx_gate=True)
+    mx.layers[0]["w_ld"] = (src, dst)
+    dst.tensor[-1, -1] = 0
+    with pytest.raises(RuntimeError, match="changed"):
+        mx.rows(rows, mx_gate=True)
+    # The ordinary bank is still usable after a failed conversion.
+    bad = w.clone()
+    bad[-1, -1] = torch.nan
+    last = {**tiles, "w_ld": _k2_weight("w_ld", bad, 7, device)}
+    with pytest.raises(ValueError, match="Non-finite"):
+        plain._replace(layers=[tiles, tiles, tiles, last]).with_mx()
+    assert plain.rows(rows) == before
 
 
 def test_k2_tile_layout():

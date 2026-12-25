@@ -517,7 +517,10 @@ def store_mx_x(xbuf, task, t, cc, y):
     inv = rcp_pow2(code)
     xbyte = fp8_pack4(*[clamp_fp8(el * inv) for el in y])
     row = task * 32 + (cc // 32) * 8 + t
-    bo.buffer_store(xbyte, rsrc(xbuf), row * 8 + (cc % 32) // 4, cache_modifier=CM_DEV)
+    # The two 16-byte MFMA operands for a lane are 64 columns apart.
+    # Keep each half contiguous across tokens. Scales stay in groups of 32.
+    at = task * 256 + (cc // 16) * 32 + t * 4 + (cc % 16) // 4
+    bo.buffer_store(xbyte, rsrc(xbuf), at, cache_modifier=CM_DEV)
     if cc % 32 == 0:
         bo.buffer_store(code, rsrc(xbuf), 14336 + row, cache_modifier=CM_DEV)
 
@@ -892,7 +895,7 @@ def stage_tslice(c, t, mi, ld=None):
         qd = (e % QC) * 4
         col = sl * COLS + qd
         is_pre = src == nb
-        if const_expr(given):
+        if const_expr(given):  # noqa: SIM108 - compile-time guard
             w4 = ld[i]
         else:
             w4 = tslice_round(c, t, mi, i)
@@ -921,11 +924,11 @@ def stage_tslice(c, t, mi, ld=None):
                     rsrc(a["blocks"]),
                     (t * a["blk_sm"] + write_idx * a["blk_sr"] + col) // 2,
                 )
-        if const_expr(local):
+        if const_expr(local):  # noqa: SIM102 - compile-time guard
             if live & is_pre:
                 for j in range_constexpr(4):
                     fx.ptr_store(pre[j], c["tk_prow"] + (col + j))
-        if const_expr(pfx):
+        if const_expr(pfx):  # noqa: SIM102 - compile-time guard
             if live & is_pre:
                 pw = bf4_words(pre)
                 c["put_words"](c["pfx"], (t * HIDDEN + col) // 2, [pw[0], pw[1]])
@@ -933,7 +936,7 @@ def stage_tslice(c, t, mi, ld=None):
             live.select(is_pre.select(pre[j], blk[j]), fx.Float32(0.0))
             for j in range(4)
         ]
-        if const_expr(keep):
+        if const_expr(keep):  # noqa: SIM102 - compile-time guard
             if live:
                 for j in range_constexpr(4):
                     fx.ptr_store(v[j], c["vals"] + (row * COLS + qd + j))
@@ -1102,7 +1105,7 @@ def stage_tmix(c, t, ld, pw):
             mixed = [fx.Float32(0.0) for _ in range(4)]
             for src in range_constexpr(ns):
                 wt = fx.ptr_load(red + (WG0 + src))
-                if const_expr(src < nb):
+                if const_expr(src < nb):  # noqa: SIM108 - compile-time guard
                     v = f4(ld["blk"][r][src])
                 else:
                     v = pv
@@ -1475,7 +1478,7 @@ def ahead_finish(c, task, ld):
 @traced
 def tok_stages(c, bid, before=None):
     """Attn CTA ``bid``'s token-major AttnRes (timeline points 1 slice, 2 gate,
-    3 mix, as the 56-slice stages'; K2: ``tok_pts``). ``before(t, mi)``: a slicing CTA's work
+    3 mix, as in K2 ``tok_pts``). ``before(t, mi)`` does the CTA's work
     ahead of its slices (K2: the all-reduce of its columns -> ``delta_lds``);
     ``ar_pre``: its slices' loads issued ahead of that."""
     s, tid = c["S"], c["tid"]
@@ -1716,7 +1719,7 @@ def stage_gemv(c, rg, ops, t0, n, nxt=None):
     t = fx.min(lane % ROWS, n - 1)
     row = HIDDEN + LDS_PAD
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
-    more = []
+    more = []  # type: list
     for i in range_constexpr(PER_WAVE):
         k = (wave + WAVES * i) * KCH + g * 8
         opi = line_ops(ops[i]) if const_expr(c.get("lines", False)) else ops[i]
