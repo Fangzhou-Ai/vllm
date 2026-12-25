@@ -43,10 +43,16 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.kda import (
     raw4,
     sum_polled,
 )
+from vllm.models.kimi_k3.amd.specialized_decode.mono.common.mx import (
+    clamp_fp8,
+    code_ceil,
+    rcp_pow2,
+)
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     CM_DEV,
     ballot,
     butterfly,
+    fp8_pack4,
     hw_exp2,
     hw_rsq,
     ordered_sum,
@@ -171,6 +177,7 @@ def finish(c, task, ld):
     t, cc = tid // 32, (tid % 32) * 4
     col = task * 128 + cc
     snap = c.get("snapshot")
+    mx_in = c.get("mx_in", False)
     tag_x, native, xp = (
         c.get("tag_x", False),
         c.get("native_x", False),
@@ -272,10 +279,27 @@ def finish(c, task, ld):
     if tid < 256:
         wn = f4(ahead_pair(ld, 5))
         y = [y[j] * r0 * wn[j] for j in range(4)]
-        xw = bf4_words(y)
-        at = native_ix(task, t, cc) // 2 if native else (t * HIDDEN + col) // 2
-        if const_expr(tag_x):
-            c["put_words"](c["xt"], at, [xw[0], xw[1]])
-        bo.buffer_store(xw, rsrc(c["xbuf"]), at, cache_modifier=CM_DEV)
+        if const_expr(mx_in):
+            # Each active lane owns four consecutive elements. An eight-lane
+            # partition shares a single power-of-two scale for its 32 columns.
+            high = fx.max(fx.max(abs(y[0]), abs(y[1])), fx.max(abs(y[2]), abs(y[3])))
+            high = butterfly(high, (4, 2, 1), fx.max)
+            code = fx.min(code_ceil(high * fx.Float32(1.0 / 448.0)), fx.Int32(253))
+            inv = rcp_pow2(code)
+            xbyte = fp8_pack4(*[clamp_fp8(el * inv) for el in y])
+            row = task * 32 + (cc // 32) * 8 + t
+            bo.buffer_store(
+                xbyte, rsrc(c["xbuf"]), row * 8 + (cc % 32) // 4, cache_modifier=CM_DEV
+            )
+            if cc % 32 == 0:
+                bo.buffer_store(
+                    code, rsrc(c["xbuf"]), 14336 + row, cache_modifier=CM_DEV
+                )
+        else:
+            xw = bf4_words(y)
+            at = native_ix(task, t, cc) // 2 if native else (t * HIDDEN + col) // 2
+            if const_expr(tag_x):
+                c["put_words"](c["xt"], at, [xw[0], xw[1]])
+            bo.buffer_store(xw, rsrc(c["xbuf"]), at, cache_modifier=CM_DEV)
     publish(c["put"], c["xrdy"], task * xp, fx.Int32(1), tid == 0)
     gpu.barrier()

@@ -77,6 +77,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.debug import (
     region_ids,
     stamp,
 )
+from vllm.models.kimi_k3.amd.specialized_decode.mono.common.mx import FP8, mfma_scaled
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     CM_DEV,
     CM_NT,
@@ -558,6 +559,8 @@ class RunBuild:
     w2_group: int = field(default=0, kw_only=True)
     # Byte offset into this rank's K1 scratch, chosen by the installer.
     premix_at: int = field(default=0, kw_only=True)
+    # Optional additional MXFP8 bank in the packed K1 descriptor.
+    mx_input: int = field(default=0, kw_only=True)
     # Restrict the W13 epilogue to complete active 32-lane token groups.
     ug_epi: int = field(default=0, kw_only=True)
     # Keep up to five W2 experts in flight per wave on the same C1 join.
@@ -644,6 +647,8 @@ class RunBuild:
             self.w2_group and (self.ug_scale, self.w2_scale) != (1, 1)
         ):
             raise ValueError("KDA w2_group requires 0 or 1 with WC1")
+        if type(self.mx_input) is not int or self.mx_input not in (0, 1):
+            raise ValueError("KDA mx_input must be 0 or 1")
         if self.ug_epi not in (0, 1):
             raise ValueError("KDA ug_epi must be 0 or 1")
         if self.w2_five not in (0, 1):
@@ -980,6 +985,17 @@ def can_premix(key: RunBuild) -> bool:
         and key.nblocks in (1, 2, 3, 4, 5, 6, 7, 8)
         and key.group_heads == int(key.nblocks <= 6)
         and key.final_sync == int(key.nblocks in (4, 7, 8))
+    )
+
+
+def can_mx_input(key: RunBuild) -> bool:
+    """Only K1 consumers of premixed, native, untagged X may use the MX layout."""
+    return bool(
+        key.premix_at
+        and key.packed_input
+        and key.dma_in
+        and key.reorder
+        and can_premix(key)
     )
 
 
@@ -1462,7 +1478,14 @@ def dma_prime(c, key, w_in, dst):
         for j in range_constexpr(2):
             rg = fx.min(g + j, kda.GEMV_TASKS - 1)
             for q in range_constexpr(4):
-                if const_expr(key.packed_input):
+                if const_expr(key.mx_input):
+                    tile = rg * 56 + 8 * (5 + q // 2) + wave
+                    offset = (
+                        kda.GEMV_TASKS * 56 * 848 * 4
+                        + (tile * 2 + q % 2) * 1024
+                        + lane * 16
+                    )
+                elif const_expr(key.packed_input):
                     chunk = wave + WAVES * (5 if q == 0 else 6)
                     plane = max(0, q - 1)
                     offset = ((rg * 56 + chunk) * 3 + plane) * 1024 + lane * 16
@@ -1496,6 +1519,115 @@ def dma_operands(c, j):
         )
         for q in range(4)
     ]
+
+
+def mx_input_weight(c, rg):
+    lane, wave = c["lane"], c["wave"]
+    desc = rsrc(c["args"]["w_in"])
+    rg = fx.min(rg, kda.GEMV_TASKS - 1)
+    # Preserve the original prefix for the exact fallback. The suffix is
+    # [row group, chunk, half, 64 lanes, 16 bytes] followed by two packed
+    # scale words per lane. Chunks 5 and 6 of each wave arrive via DMA.
+    at = kda.GEMV_TASKS * 56 * 848
+    scales = [
+        fx.Int32(
+            bo.buffer_load(
+                desc,
+                at + kda.GEMV_TASKS * 56 * 512 + ((rg * 2 + j) * 8 + wave) * 64 + lane,
+                vec_width=1,
+                dtype=T.i32,
+                cache_modifier=CM_NT,
+            )
+        )
+        for j in range(2)
+    ]
+    data = []
+    for i in range(5):
+        base = at + (rg * 56 + 8 * i + wave) * 512 + 4 * lane
+        data.append(
+            [
+                fx.Vector(
+                    bo.buffer_load(
+                        desc,
+                        base + q * 256,
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=CM_NT,
+                    )
+                )
+                for q in range(2)
+            ]
+        )
+    return scales, data
+
+
+def mx_x(c):
+    desc = rsrc(c["xbuf"])
+    lane, wave = c["lane"], c["wave"]
+    # Duplicate eight live tokens over both halves of the MFMA tile.
+    # A lane consumes one 32-element group per step and its E8M0 code.
+    row = (lane // 16) * 8 + lane % 8
+    out = []
+    for i in range(7):
+        chunk = wave + i * 8
+        code = fx.Int32(
+            bo.buffer_load(
+                desc,
+                14336 + chunk * 32 + row,
+                vec_width=1,
+                dtype=T.i32,
+                cache_modifier=CM_DEV,
+            )
+        )
+        payload = [
+            fx.Vector(
+                bo.buffer_load(
+                    desc,
+                    chunk * 256 + row * 8 + 4 * q,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
+                )
+            )
+            for q in range(2)
+        ]
+        out.append((code, payload))
+        # Compiler boundary only. Queue all seven X chunks before the
+        # first wait, then retire the reads as the MFMAs consume them.
+        if i in (0, 6):
+            rocdl.sched_barrier(0)
+    return out
+
+
+def mx_pair(payload):
+    return fx.Vector.from_elements([p[j] for p in payload for j in range(4)], fx.Int32)
+
+
+def mx_input_gemv(c, x, ops0, ops1):
+    acc = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
+    base = c["dma"] + c["wave"] * 2048 + c["lane"] * 4
+    dma = [
+        [
+            fx.Vector(
+                fx.ptr_load(
+                    base + group * 1024 + q * 256,
+                    result_type=fx.Vector.make_type(4, fx.Int32),
+                )
+            )
+            for q in range(4)
+        ]
+        for group in range(2)
+    ]
+    rocdl.sched_barrier(0)
+    for i in range(7):
+        code, payload = x[i]
+        xv = mx_pair(payload)
+        for group, (scales, data) in enumerate((ops0, ops1)):
+            w = data[i] if i < 5 else dma[group][2 * (i - 5) : 2 * (i - 4)]
+            acc[group] = mfma_scaled(
+                mx_pair(w), xv, acc[group], scales[i // 4], code, FP8, FP8, i % 4, 0
+            )
+    return acc[0], acc[1]
 
 
 def exact_weight(c, rg):
@@ -1854,7 +1986,11 @@ def native_input(c, gi):
     # Stream three more as the preceding MFMAs retire. Two arrived by DMA.
     if const_expr(c["reorder"]):
         meta = conv_meta(c)
-    if const_expr(c["packed_input"]):
+    mx_in = c.get("mx_in", False)
+    if const_expr(mx_in):
+        ops0 = mx_input_weight(c, 2 * gi)
+        ops1 = mx_input_weight(c, 2 * gi + 1)
+    elif const_expr(c["packed_input"]):
         ops0 = exact_weight(c, 2 * gi)
         ops1 = exact_weight(c, 2 * gi + 1)
     else:
@@ -1864,7 +2000,7 @@ def native_input(c, gi):
     if const_expr(c["reorder"]):  # noqa: SIM102 - compile-time guard
         if gi < 144:
             native_halo(c, gi, meta)
-    if const_expr(c["predecode"]):
+    if const_expr(c["predecode"] and not mx_in):
         ops0, ops1 = exact_predecode(c, ops0, ops1)
     # The single-source layer-zero RMS publishes one full row per token.
     # Every consumer wave reads columns from all eight rows. Other K1
@@ -1887,9 +2023,11 @@ def native_input(c, gi):
     # weight chunks have the same owner. Complete DMA before the LDS reads.
     llvm.inline_asm(None, [], "s_waitcnt vmcnt(0)", "~{memory}", has_side_effects=True)
     stream = c.get("k1_stream", False)
-    x = stream_front(c) if stream else native_x_reads(c)
+    x = mx_x(c) if mx_in else (stream_front(c) if stream else native_x_reads(c))
     stamp(on, tls, tid, 4)
-    if const_expr(c["packed_input"]):
+    if const_expr(mx_in):
+        a, b = mx_input_gemv(c, x, ops0, ops1)
+    elif const_expr(c["packed_input"]):
         a, b = exact_gemv(c, x, ops0, ops1)
     else:
         a, b = native_gemv(c, gi, x, ops0, ops1)
@@ -3094,6 +3232,10 @@ def build(key: RunBuild):
         assert (k2b.UP_TASKS, k2b.UP_N, k2b.ROWS, NA, COLS) == (56, 896, 16, 56, 128)
         assert gemv.token_tiles(s, gemv.tile_rows(k2b.LAT)) == [(0, 8)]
         fold_suffix = "_bs1"
+    if key.mx_input:
+        if not can_mx_input(key):
+            raise ValueError("KDA MXFP8 input requires the packed premix join")
+        assert (s, WAVES, kda.GEMV_TASKS, kda.PER_WAVE) == (8, 8, 393, 7)
     if key.premix_at:
         if not can_premix(key):
             raise ValueError("AttnRes premix requires an eligible non-writing exit")
@@ -3170,7 +3312,9 @@ def build(key: RunBuild):
         + ("_aux" if key.snapshot else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (
-            f"_p{key.premix_at // 256:x}"
+            f"_f{key.premix_at // 256:x}"
+            if key.mx_input
+            else f"_p{key.premix_at // 256:x}"
             if key.premix_at
             else "_pv2"
             if use_paired_pv(key)
@@ -3327,6 +3471,7 @@ def build(key: RunBuild):
             "reorder": key.reorder,
             "group_heads": key.group_heads,
             "packed_input": key.packed_input,
+            "mx_in": key.mx_input,
             "gate_norm": key.gate_norm,
             "pack_column": key.pack_column,
             "predecode": predecode,

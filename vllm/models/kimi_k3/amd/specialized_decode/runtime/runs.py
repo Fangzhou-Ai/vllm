@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.bf16_pack import PackedInput
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.decode import Step
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import WholeLayer
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.mx_input import MXInput
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import K2Tiles
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.w2_scale import W2Scales
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.w13_scale import W13Scales
@@ -77,6 +78,7 @@ _NOT_OVERRIDABLE = frozenset(
         "route_grid",
         "w2_group",
         "premix_at",
+        "mx_input",
         "ar_ahead",
         "final_join",
         "dense_first",
@@ -528,7 +530,7 @@ class KdaRun:
         self.first = layers[0].first
         # this step's launch covered the run's other layers
         self.issued = False
-        self.packed_inputs: list[PackedInput] | None = None
+        self.packed_inputs: list[PackedInput] | list[MXInput] | None = None
         self.join_key = None
         self.k2_tiles: K2Tiles | None = None
         self.w13_scales: W13Scales | None = None
@@ -1276,6 +1278,7 @@ def configure_exits(runner, by, cpu, aux):
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_agree, tp_min
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import K2Tiles
 
+    from .mx_input import EXTRA_BYTES, pack_inputs
     from .w2_scale import W2Scales
     from .w13_scale import W13Scales, agreed_mode
 
@@ -1303,6 +1306,15 @@ def configure_exits(runner, by, cpu, aux):
         os.getenv("K31_ROUTE_GRID") == "1" and cpu is not None and cpu.size() == 8, cpu
     )
     premix = tp_agree(os.getenv("K31_AR_PREMIX") == "1", cpu)
+    mx = premix and tp_agree(
+        os.getenv("K31_K1_MXFP8") == "1"
+        and cpu is not None
+        and cpu.size() == 8
+        and runner.world == 8
+        and runner.dcp == 1,
+        cpu,
+    )
+    mx_groups: list[int] = []
     premixed: list[int] = []
     gridded: list[int] = []
     down_packed: list[int] = []
@@ -1430,6 +1442,16 @@ def configure_exits(runner, by, cpu, aux):
             at = _premix_at(run, head, options[0], runner.scratch.device)
             if tp_agree(bool(at), cpu):
                 options.insert(0, replace(options[0], premix_at=at))
+                if mx and tp_agree(
+                    head.packed_inputs is not None
+                    and head.key.packed_input
+                    and head.key.pack_column == options[0].pack_column
+                    and head.table_rows is None
+                    and head.exit_key is None
+                    and run.can_mx_input(options[0]),
+                    cpu,
+                ):
+                    options.insert(0, replace(options[0], mx_input=1))
         for option in options:
             if option not in compiled:
                 try:
@@ -1441,6 +1463,21 @@ def configure_exits(runner, by, cpu, aux):
                     )
                     compiled[option] = False
             if tp_agree(compiled[option], cpu):
+                if option.mx_input:
+                    # Do not change a descriptor until all three allocations
+                    # and the local decoder have succeeded on every rank.
+                    prepared = None
+                    try:
+                        prepared = pack_inputs(head, runner.scratch.device)
+                    except Exception as exc:
+                        logger.warning("K1 MX setup failed at layer %d (%s)", i, exc)
+                    if not tp_agree(prepared is not None, cpu):
+                        del prepared
+                        continue
+                    assert prepared is not None
+                    head.packed_inputs = prepared
+                    head.owner.tables.keep.extend(p.row.data for p in prepared)
+                    mx_groups.append(i - 1)
                 head.w13_scales = scales if option.ug_scale else None
                 if head.w13_scales is not None:
                     # A graph can retain descriptor addresses after recapture.
@@ -1477,6 +1514,12 @@ def configure_exits(runner, by, cpu, aux):
     from .final import configure_final
 
     configure_final(runner, by, cpu, aux)
+    if mx:
+        logger.info(
+            "K31_K1_MXFP8=1 added %.3f GiB per rank for DSA groups %s",
+            3 * len(mx_groups) * EXTRA_BYTES / 2**30,
+            mx_groups,
+        )
     if premix:
         logger.info("K31_AR_PREMIX=1 enabled on DSA groups %s", premixed)
     if mode:

@@ -561,6 +561,113 @@ def test_premix_compile_fallback(monkeypatch, case):
     assert head.exit_key == replace(base, share_off=0, premix_at=attempts[-1])
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "off",
+        "no_premix",
+        "dcp",
+        "tp4",
+        "denied",
+        "stale",
+        "shift",
+        "compile",
+        "peer_compile",
+        "oom",
+        "peer_oom",
+        "ok",
+    ],
+)
+def test_mx_input_exit_votes(monkeypatch, case):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import dsa, mx_input, peer
+
+    # Isolate option ordering from real kernel geometry and storage checks.
+    head, _, owner = _run(monkeypatch, [], layers=(4, 5, 6))
+    runner = head.runner
+    runner.pull, runner.scratch = object(), torch.empty(1)
+    runner.world, runner.dcp = 8, 2 if case == "dcp" else 1
+    cpu = SimpleNamespace(size=lambda: 4 if case == "tp4" else 8)
+    base = replace(_w2_scale_base(), pack_column=78)
+    head.key = replace(base, pack_column=-1 if case == "shift" else 78)
+    head.join_key = replace(base, exit_pre=0, share_off=0)
+    origin = head.packed_inputs = [object(), object(), object()]
+    if case == "stale":
+        head.table_rows = [[123]]
+    before = list(owner.tables.keep)
+    owner.premix_at = 768
+    owner.k1s = _aligned_bytes(768 + run.PREMIX_BYTES)
+    nxt = object.__new__(dsa.DsaM1Layer)
+    nxt.layer = SimpleNamespace(layer_idx=7, is_block_write_layer=False)
+    nxt.pre, nxt.pair_iq, nxt.front = True, True, None
+    nxt.width = nxt.q = 8
+    nxt.chunks = [(0, 8, 7)]
+    monkeypatch.setattr(nxt, "_pre_key", lambda delta, score: run.exit_build(base))
+    monkeypatch.setenv("K31_JOIN_EXIT", "1")
+    monkeypatch.setenv("K31_AR_PREMIX", "0" if case == "no_premix" else "1")
+    monkeypatch.setenv("K31_K1_MXFP8", "0" if case == "off" else "1")
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "mx_input=1")
+    with pytest.raises(ValueError, match="mx_input"):
+        build_overrides(f.name for f in fields(run.RunBuild))
+    for name in ("K31_FIRST_EXIT", "K31_FINAL_JOIN", "K31_K2_TILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(run, "k1s_bytes", lambda k: 512)
+    monkeypatch.setattr(run, "can_premix", lambda k: True)
+    monkeypatch.setattr(run, "can_mx_input", lambda k: case != "denied")
+    calls = []
+    staged = [
+        SimpleNamespace(row=SimpleNamespace(data=torch.empty(1))) for _ in range(3)
+    ]
+
+    def compile_run(_, key):
+        calls.append(key.mx_input)
+        if case == "compile" and key.mx_input:
+            raise RuntimeError("MX compile unavailable")
+
+    def pack(h, device):
+        assert h is head and head.packed_inputs is origin
+        calls.append("pack")
+        if case == "oom":
+            raise torch.OutOfMemoryError("projection")
+        return staged
+
+    def agree(ok, group):
+        assert head.packed_inputs is origin or case == "ok"
+        return (
+            ok
+            and not (case == "peer_compile" and calls == [1])
+            and not (case == "peer_oom" and calls == [1, "pack"])
+        )
+
+    monkeypatch.setattr(peer, "tp_agree", agree)
+    monkeypatch.setattr(peer, "tp_min", lambda level, group: level)
+    monkeypatch.setattr(runs_mod, "compile_run", compile_run)
+    monkeypatch.setattr(mx_input, "pack_inputs", pack)
+    runs_mod.configure_exits(runner, {4: head, 7: nxt}, cpu, ())
+    if case == "ok":
+        assert calls == [1, "pack"]
+        assert head.packed_inputs is staged
+        assert owner.tables.keep == before + [row.row.data for row in staged]
+    else:
+        if case in ("compile", "peer_compile"):
+            assert calls == [1, 0]
+        elif case in ("oom", "peer_oom"):
+            assert calls == [1, "pack", 0]
+        else:
+            assert calls == [0]
+        assert head.packed_inputs is origin
+        assert owner.tables.keep == before
+    assert head.key.mx_input == head.join_key.mx_input == 0
+    assert head.exit_key == replace(
+        base,
+        share_off=0,
+        premix_at=0 if case == "no_premix" else 768,
+        mx_input=int(case == "ok"),
+    )
+
+
 def test_a_block_write_layer_starts_its_run(monkeypatch):
     runs, by, lines, compiled = _install(monkeypatch, 3)
     assert runs is not None and not lines
@@ -2112,6 +2219,16 @@ def test_premix_reservation_and_schedule():
                 run.k1s_bytes(replace(k, premix_at=bad))
         active = replace(k, premix_at=at)
         assert run.can_premix(active)
+        assert not run.can_mx_input(k)
+        assert run.can_mx_input(active)
+        mx = replace(active, mx_input=1)
+        assert run.can_mx_input(mx)
+        assert not run.can_mx_input(replace(mx, ar_ahead=0))
+        assert not run.can_mx_input(replace(mx, bw=1))
+        assert not run.can_mx_input(replace(mx, final_join=True))
+        assert run.k1s_layout(mx) == run.k1s_layout(active)
+        assert run.entry_key(mx) == run.entry_key(active)
+        assert run.exit_build(mx) == run.exit_build(active)
         layout = run.k1s_layout(active)
         assert layout.pop("premix") == (at, run.PREMIX_BYTES)
         assert layout == run.k1s_layout(k)
