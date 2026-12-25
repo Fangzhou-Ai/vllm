@@ -658,6 +658,18 @@ This option defaults to 0 and can be combined with `ug_issue` and
 `w2_fold`. Active kernels use `_fr0`, `_fr1` or `_fr2` according
 to the selected `ug_issue` mode. Other builds keep the original order.
 
+### Poll routes and latent inputs before W13 on MI355X
+
+Append `,early_union=1` to `VLLM_KIMI_SD_RUN_BUILD` for the packed TP8
+C1 joins with `k1_stream=1` and `ug_first_row=1` active. Wave 7 fetches
+the routes and the other waves fetch the latent inputs before issuing
+the first token's W13 weight reads. Each wave retains its tagged payload
+until the usual union and activation stores. The other 64 workgroups
+still wait for the sorted union before issuing their first W13 reads.
+The W13 task order, W2 fold, deadlines and common barrier are unchanged.
+The option defaults to 0. Eligible kernels replace `_fr2` with `_eh2`,
+independently of `tag_tree`. Other builds keep their existing schedule.
+
 ### Packed W2 contributions on MI355X
 
 For the TP8 C1 inline join with packed W2 streaming, AttnRes lookahead,

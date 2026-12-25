@@ -1144,6 +1144,68 @@ def test_c1_k1_stream_guards(monkeypatch):
         assert not run.use_k1_stream(replace(key, **changes)), changes
 
 
+def test_c1_early_union_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    base = replace(
+        _ar_coalesce_base(),
+        ug_issue=2,
+        ug_first_row=1,
+        w2_fold=1,
+        ar_coalesce=1,
+        k1_stream=1,
+    )
+    assert not run.use_early_union(base)
+    with pytest.raises(ValueError, match="early_union"):
+        replace(base, early_union=2)
+    names = [f.name for f in fields(base)]
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "early_union=-1")
+    with pytest.raises(ValueError, match="early_union"):
+        build_overrides(names)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "early_union=1")
+    key = replace(base, **build_overrides(names))
+    assert run.use_early_union(key)
+    assert run.use_early_union(
+        replace(key, tag_tree=1, nblocks=8, bw=1, snapshot=1, pack_column=122)
+    )
+    for changes in (
+        {"ug_first_row": 0},
+        {"k1_stream": 0},
+        {"ug_issue": 1},
+        {"route_wave": 0},
+        {"join": 0, "inline_top": ""},
+        {"dense_first": True},
+        {"final_join": True},
+        {"timeline": True},
+    ):
+        assert not run.use_early_union(replace(key, **changes)), changes
+
+
+def test_c1_early_union_payloads():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
+
+    def poll(specs, batch=12):
+        assert len(specs) <= batch
+        return [list(range(start, start + n)) for _, start, n in specs]
+
+    c = {"poll": poll, "route": "r", "peer": {"latq4_own": "lq"}}
+    for lane in range(64):
+        a = lane // 8 * 32 + lane % 8 * 2
+        ids, weights = moe._union_route(c, a)
+        assert ids == [a, a + 1] and weights == [a + 16, a + 17]
+        assert moe._union_route({}, a, ids + weights + [0] * 6) == [ids, weights]
+    seen = []
+    for tid in range(448):
+        bs = [tid, tid + 448]
+        lat = moe._union_latq4(c, bs)
+        pending = [v for pair in lat for v in pair]
+        assert moe._union_latq4({}, bs, pending) == lat
+        seen.extend(pending)
+    assert sorted(seen) == list(range(moe.LAT + 896))
+
+
 def test_c1_tag_tree_guards(monkeypatch):
     from dataclasses import fields, replace
 

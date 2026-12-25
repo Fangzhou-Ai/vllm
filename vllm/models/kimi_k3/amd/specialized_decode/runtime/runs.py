@@ -104,6 +104,8 @@ def build_overrides(names) -> dict[str, int]:
         raise ValueError("KDA ug_issue must be 0, 1 or 2")
     if out.get("ug_first_row", 0) not in (0, 1):
         raise ValueError("KDA ug_first_row must be 0 or 1")
+    if out.get("early_union", 0) not in (0, 1):
+        raise ValueError("KDA early_union must be 0 or 1")
     if out.get("w2_fold", 0) not in (0, 1):
         raise ValueError("KDA w2_fold must be 0 or 1")
     if out.get("exit_regs", 0) not in (0, 1):

@@ -1131,8 +1131,30 @@ def append_ug_slots(rt, lane):
         base = base + popcount(flags)
 
 
+def _union_route(c, a, pending=None):
+    if pending is not None:
+        return [[pending[0], pending[1]], [pending[2], pending[3]]]
+    r = c["route"]
+    return c["poll"]([(r, a, 2), (r, a + 16, 2)])
+
+
+def _union_latq4(c, bs, pending=None):
+    if pending is not None:
+        groups = ((0, 1), (2, 3), (4,), (5, 6), (7, 8), (9,))
+        return [[pending[j] for j in group] for group in groups]
+    lq = c["peer"]["latq4_own"]
+    return c["poll"](
+        [
+            sp
+            for b in bs
+            for sp in ((lq, 4 * b, 2), (lq, 4 * b + 2, 2), (lq, LAT + b, 1))
+        ],
+        batch=6,
+    )
+
+
 @traced
-def gather_latq4_and_routes(c):
+def gather_latq4_and_routes(c, pending=None):
     """Seven waves fetch LATQ4. The eighth builds the entire sorted union.
 
     Each pair is read through the existing tagged mailbox with its own
@@ -1147,7 +1169,6 @@ def gather_latq4_and_routes(c):
     first_row = c.get("ug_first_row", False)
     if wave == 7:
         # Eight lanes own a token, two consecutive picks per lane.
-        r = c["route"]
         t = lane // 8
         k0 = lane % 8 * 2
         a = t * 32 + k0
@@ -1155,7 +1176,7 @@ def gather_latq4_and_routes(c):
         for i in range_constexpr(4):
             empty = fx.Vector.filled(4, -1, fx.Int32)
             fx.ptr_store(empty, rt["kof"] + (lane * 4 + i * 256))
-        got = c["poll"]([(r, a, 2), (r, a + 16, 2)])
+        got = _union_route(c, a, pending)
         for i in range_constexpr(2):
             pair = fx.Vector.from_elements(got[i], fx.Int32)
             fx.ptr_store(pair, rt["route"] + (a + i * 16))
@@ -1192,15 +1213,7 @@ def gather_latq4_and_routes(c):
             append_ug_slots(rt, lane)
     if wave < 7:
         bs = [tid + i * 448 for i in range(2)]
-        lq = c["peer"]["latq4_own"]
-        vals = c["poll"](
-            [
-                sp
-                for b in bs
-                for sp in ((lq, 4 * b, 2), (lq, 4 * b + 2, 2), (lq, LAT + b, 1))
-            ],
-            batch=6,
-        )
+        vals = _union_latq4(c, bs, pending)
         for i in range_constexpr(2):
             v = fx.Vector.from_elements(vals[3 * i] + vals[3 * i + 1], fx.Int32)
             t, k = bs[i] // (LAT // 32), bs[i] % (LAT // 32)
@@ -1333,16 +1346,46 @@ def ug_first_expert(raw):
 
 
 @traced
-def ug_first_issue(c, task):
+def ug_first_issue(c, task, polled=None):
     """The 16 distinct picks of token zero cover 192 full W13 tasks."""
     early = [fx.Vector.filled(4, 0, fx.Int32) for _ in range(W13_STEPS // 2)] + [
         fx.Int32(0) for _ in range(W13_STEPS // 4)
     ]
     if task < TOPK * UG_GROUPS:
-        raw = c["poll"]([(c["route"], task // UG_GROUPS, 1)])[0][0]
+        if const_expr(polled is None):
+            raw = c["poll"]([(c["route"], task // UG_GROUPS, 1)])[0][0]
+        else:
+            raw = polled
         expert = uniform(ug_first_expert(raw))
         early = ug_loads(c, task, direct=expert)
     return early
+
+
+@traced
+def early_union_issue(c, task):
+    """Keep the tagged polls ahead of the first W13 weight transactions."""
+    wave, lane, tid = c["wave"], c["lane"], c["tid"]
+    expert = fx.Int32(0)
+    pending = fx.Vector.filled(10, 0, fx.Int32)
+    # The last 64 tasks have no token-zero panel. Their dummy slot must
+    # stay in row zero. Only ug_first_finish issues their first reads.
+    slot = fx.min(ug_slot(task), TOPK - 1)
+    if wave == 7:
+        # Eight lanes per token, two picks per lane. The first eight
+        # lanes already own all token-zero IDs needed by this wave.
+        a = lane // 8 * 32 + lane % 8 * 2
+        ids, weights = _union_route(c, a)
+        e0, e1 = [readlane(x, uniform(slot // 2)) for x in ids]
+        expert = (slot % 2 == 0).select(e0, e1)
+        pending = fx.Vector.from_elements(
+            ids + weights + [fx.Int32(0) for _ in range(6)], fx.Int32
+        )
+    else:
+        bs = [tid + i * 448 for i in range(2)]
+        expert = c["poll"]([(c["route"], slot, 1)])[0][0]
+        lat = _union_latq4(c, bs)
+        pending = fx.Vector.from_elements([v for pair in lat for v in pair], fx.Int32)
+    return pending, ug_first_issue(c, task, expert)
 
 
 @traced

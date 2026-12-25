@@ -536,6 +536,8 @@ class RunBuild:
     ug_issue: int = field(default=0, kw_only=True)
     # Start W13 with the first token's exact picks on eligible C1 joins.
     ug_first_row: int = field(default=0, kw_only=True)
+    # Poll the union and latent input before issuing first-token W13 reads.
+    early_union: int = field(default=0, kw_only=True)
     # A rank-local column within each 128-wide tile. -1 keeps plain packing.
     pack_column: int = -1
     # With reordered eight-row KDA, fetch the output gate with Q/K/V and
@@ -600,6 +602,8 @@ class RunBuild:
             raise ValueError("KDA ug_issue must be 0, 1 or 2")
         if self.ug_first_row not in (0, 1):
             raise ValueError("KDA ug_first_row must be 0 or 1")
+        if self.early_union not in (0, 1):
+            raise ValueError("KDA early_union must be 0 or 1")
         if self.lat_pair not in (0, 1, 2):
             raise ValueError("KDA lat_pair must be 0, 1 or 2")
         if self.k2tile not in (0, 2):
@@ -781,6 +785,11 @@ def use_k1_stream(key: RunBuild) -> bool:
         and use_ug_issue(key)
         and use_w2_fold(key)
     )
+
+
+def use_early_union(key: RunBuild) -> bool:
+    """Poll ahead only on the streamed, first-token W13 join."""
+    return bool(key.early_union and use_k1_stream(key) and use_ug_first_row(key))
 
 
 def use_tag_tree(key: RunBuild) -> bool:
@@ -1936,9 +1945,13 @@ def k2_body(c, key):
         # Read the descriptor inside the guard, including at MAX_LAYERS.
         if c["more_layers"]:
             dma_prime(c, key, c["next_w_in"](), c["xl"] + DMA_BASE // 4)
-    if const_expr(use_ug_first_row(key)):
+    if const_expr(use_early_union(key)):
+        pending, first = k2b.early_union_issue(c, BLOCKS - 1 - bid)
+    elif const_expr(use_ug_first_row(key)):
         first = k2b.ug_first_issue(c, BLOCKS - 1 - bid)
-    if const_expr(key.route_wave):
+    if const_expr(use_early_union(key)):
+        nt = k2b.gather_latq4_and_routes(c, pending)
+    elif const_expr(key.route_wave):
         nt = k2b.gather_latq4_and_routes(c)
     elif const_expr(k2b.few_rows(s)):
         k2b.load_latq4(c)
@@ -2790,7 +2803,9 @@ def build(key: RunBuild):
         f"_ip{key.inproj}_k{key.kda0}_cf{key.cflag}_tail{key.tail}_tab{key.tab}_nap{key.nap}"
         f"_xb{key.xb}n{key.xbn}_pre{key.pre}_oh{key.ohold}_xn{key.xnap}_om{key.omap}_wv{key.wv}_kd{key.kdr}"
         + (
-            f"_fr{ug_issue}"
+            "_eh2"
+            if use_early_union(key)
+            else f"_fr{ug_issue}"
             if ug_first_row
             else f"_ui{ug_issue}"
             if ug_issue
