@@ -1797,6 +1797,13 @@ def _kda_run_opt_worker(
         producer = replace(producer, dsa_pull=True)
         x = torch.randn((1, 1049600), generator=g, dtype=torch.float32).to(device)
         n = 12000 + rank
+        if rank >= 2:
+            # All valid scores fall in one pilot bin. Force known candidate
+            # counts on both sides of each capacity. Distinct low bits
+            # scramble the winning indices and exercise keys-only gather.
+            n = (8192, 8193, 8306, 12287, 12288, 12289)[rank - 2]
+            ix = torch.arange(n, device=device, dtype=torch.int32)
+            x[0, :n] = 1.0 + ((ix * 1031) & 16383).float() * (2.0**-23)
         x[:, n:] = float("inf")
         end = torch.tensor([n], device=device, dtype=torch.int32)
         inline = dict(feed, inline_pair4=(x, end, state.workspace, state.local))

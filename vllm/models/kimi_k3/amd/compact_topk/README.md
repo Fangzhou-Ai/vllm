@@ -173,9 +173,13 @@ Only the fresh D1a score row can be deferred and only during graph capture.
 The 128 attention workgroups and any additional producers needed for long
 rows snapshot the previous generation before voting. Each producer builds
 the same pilot locally. Each ready word contains the original FP32 score,
-its 20-bit position and a 12-bit bin. Incomplete or oversized lists trigger
-exact selection. The workspace, alternating banks, 1–2,046 tags and
-serialization rules are shared with the single-launch path.
+its 20-bit position and a 12-bit bin. The quick path handles up to 8,192
+candidates. The exact selector can reuse up to 12,288 complete records.
+Its keys and histograms occupy 83,968 bytes of LDS. It reads the winning
+positions from the original records in global scratch. Incomplete lists
+and counts outside 2,048–12,288 still require a full scan for long rows.
+The workspace, alternating banks, 1–2,046 tags and serialization rules
+are shared with the single-launch path.
 
 With those settings, the TP8 test
 `test_numerics.py::test_kda_run_tp8_fast_options_are_bit_exact` also exercises

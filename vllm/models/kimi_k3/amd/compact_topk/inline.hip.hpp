@@ -239,7 +239,7 @@ __device__ __forceinline__ void publish_pair(unsigned* rows, unsigned tag,
 // range leave count zero and force a full, independent scan of x.
 __device__ __forceinline__ void restore_candidates(const uint64_t* inbox,
                                                    unsigned n, Workspace* ws) {
-  if (n < kTop || n > 8192) return;
+  if (n < kTop || n > kCapacity) return;
   __shared__ unsigned missing;
   if (!threadIdx.x) missing = 0;
   __syncthreads();
@@ -280,9 +280,12 @@ extern "C" __device__ __attribute__((always_inline)) unsigned k31_inline_pair4(
   __shared__ unsigned epoch, base, arrival, used;
   __shared__ Bounds bounds;
   // All workgroups can borrow this DSA arena until the caller's barrier.
-  // AITER uses space for at most 8192 restored records. Oversized lists
-  // take the full rescan path, never a partial selection.
+  // The quick selector retains its original 8192-candidate layout.
+  // AITER's keys-only mode reads each winning index back from its
+  // complete record in global scratch. Its two wide histograms follow
+  // the keys in LDS. The original output region stays disjoint.
   constexpr unsigned pos = 2 * 8192 + 2 * WIDE_WORDS;
+  static_assert(kCapacity + 2 * WIDE_WORDS <= pos);
   static_assert(4 * (pos + kTop) <= 108544);
   int* indices = reinterpret_cast<int*>(s_dyn + pos);
   auto* records = reinterpret_cast<uint64_t*>(s_dyn);
@@ -372,8 +375,8 @@ extern "C" __device__ __attribute__((always_inline)) unsigned k31_inline_pair4(
     __syncthreads();
     const RowExtents<true> ext{nullptr, ends};
     k31_select_lds<true, false, false, false>(
-        x, kWidth, ext, ws->records, &ws->count, &ws->overflow, 8192, kTop,
-        TopkOut<false>{indices}, RADIX_PASSES, false, 2, &ws->threshold, s_dyn);
+        x, kWidth, ext, ws->records, &ws->count, &ws->overflow, kCapacity, kTop,
+        TopkOut<false>{indices}, RADIX_PASSES, true, 2, &ws->threshold, s_dyn);
   }
   __syncthreads();
 
