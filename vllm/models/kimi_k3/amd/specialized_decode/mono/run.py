@@ -896,14 +896,9 @@ def can_overlap_final(key: RunBuild) -> bool:
     )
 
 
-def grouped_route_grid(key: RunBuild) -> bool:
-    """These joins use eight router waves only with grouped W2."""
-    return key.nblocks in (1, 2) or (key.nblocks == 3 and key.bw == 1)
-
-
 def can_route_grid(key: RunBuild) -> bool:
     """The overflow path needs all four router partials from every rank."""
-    if grouped_route_grid(key):
+    if key.nblocks in (1, 2) or key.bw or (key.nblocks == 5 and key.pack_column != -1):
         # The short joins have space in StageLds for a larger typed view.
         # A shifted K1 input column has no effect on the router layout.
         return bool(
@@ -911,7 +906,8 @@ def can_route_grid(key: RunBuild) -> bool:
             and can_pack_w2(key)
             and key.stream_states
             and key.kdr == key.tab == key.handoff == key.dma_in == 1
-            and not (key.snapshot or key.final_sync or key.ent or key.cflag or key.xnap)
+            and key.snapshot == int(key.nblocks >= 7)
+            and not (key.final_sync or key.ent or key.cflag or key.xnap)
             and key.opt & k2.OPT_RLOG_PARTS
             and key.tokens == key.qlen == 8
             and key.tokens <= k2.SENT_ROWS

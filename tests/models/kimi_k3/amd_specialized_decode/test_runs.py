@@ -1545,9 +1545,22 @@ def test_c1_route_grid_options(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "nb,write,column", [(1, 0, -1), (1, 0, 74), (2, 0, -1), (2, 1, -1), (3, 1, -1)]
+    "nb,write,column",
+    [
+        (1, 0, -1),
+        (1, 0, 74),
+        (2, 0, -1),
+        (2, 1, -1),
+        (3, 1, -1),
+        (4, 1, 106),
+        (5, 1, -1),
+        (5, 0, 117),
+        (6, 1, -1),
+        (7, 1, 96),
+        (8, 1, 122),
+    ],
 )
-def test_early_route_grid_options(nb, write, column, monkeypatch):
+def test_grouped_route_grid_options(nb, write, column, monkeypatch):
     from dataclasses import replace
 
     from vllm.models.kimi_k3.amd.specialized_decode.mono import layer, run
@@ -1558,6 +1571,7 @@ def test_early_route_grid_options(nb, write, column, monkeypatch):
         nblocks=nb,
         stream_states=True,
         bw=write,
+        snapshot=int(nb >= 7),
         k1_perm=1,
         ug_scale=1,
         pack_column=column,
@@ -1588,6 +1602,35 @@ def test_early_route_grid_options(nb, write, column, monkeypatch):
     assert not run.can_route_grid(replace(grouped, final_sync=1))
     monkeypatch.setattr(peer, "tp_agree", lambda value, cpu: False)
     assert runs_mod._w2_options(up, True, None, grid=True, group=True) == [grouped, wc]
+
+
+@pytest.mark.parametrize("column", [-1, 117])
+def test_route_grid_shifted_agreement(column, monkeypatch):
+    """At DSA 55 only rank seven has a shifted K1 column."""
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import peer
+
+    up = replace(
+        _w2_scale_base(),
+        stream_states=True,
+        k1_perm=1,
+        ug_scale=1,
+        nblocks=5,
+        pack_column=column,
+    )
+    plain = replace(up, w2_scale=1)
+    grouped = replace(plain, w2_group=1)
+    votes = []
+
+    def agree(value, cpu):
+        votes.append(value)
+        return len(votes) == 2
+
+    monkeypatch.setattr(peer, "tp_agree", agree)
+    choices = runs_mod._w2_options(up, True, None, grid=True, group=True)
+    assert votes == [column == -1, True]
+    assert choices == [replace(grouped, route_grid=1), grouped, plain]
 
 
 def test_route_grid_pairs():
@@ -1684,7 +1727,7 @@ def test_c1_w2_group_guards(monkeypatch):
         grouped = replace(plain, w2_group=1)
         assert run.can_pack_w2(grouped)
         opts = runs_mod._w2_options(key, True, None, group=True, grid=True)
-        assert opts == [grouped, plain]
+        assert opts == [replace(grouped, route_grid=1), grouped, plain]
         assert run.entry_key(grouped) == run.entry_key(plain)
         assert run.exit_build(grouped) == run.exit_build(plain)
         assert run.k1s_layout(grouped) == run.k1s_layout(plain)
