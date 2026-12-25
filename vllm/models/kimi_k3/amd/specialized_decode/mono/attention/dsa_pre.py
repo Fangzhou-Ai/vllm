@@ -48,9 +48,7 @@ import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.mqa_logits.pa_mqa_logits_fp4_rowgroup import (
     _add,
-    _fma,
     _permlane_swap,
-    _vop,
 )
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
@@ -1037,16 +1035,18 @@ def score_tile(c, p, keys, q, qs, wt, out):
             for e in range(4):
                 v = fx.max(fx.Float32(cur[mi][e]), fx.Float32(0.0))
                 w = wt[mi][e]
+                # gfx950 needs two wait states before permlane. Keep
+                # the producing VALU ops visible to LLVM's hazard pass.
                 total = (
-                    _vop("v_mul_f32 $0, $1, $2", v, w)
+                    fx.Float32(v) * fx.Float32(w)
                     if total is None
-                    else _fma(v, w, total)
+                    else fx.Float32(fmath.fma(v, fx.Float32(w), total))
                 )
         tile.append(total)
     x, y = _permlane_swap(rocdl.permlane32_swap, tile[0], tile[2])
-    lo = _add(x, y)
+    lo = x + y
     x, y = _permlane_swap(rocdl.permlane32_swap, tile[1], tile[3])
-    hi = _add(x, y)
+    hi = x + y
     x, y = _permlane_swap(rocdl.permlane16_swap, lo, hi)
     bo.buffer_store(fx.Float32(_add(x, y)), out, p * IK_PAGE + c["lane"])
 
