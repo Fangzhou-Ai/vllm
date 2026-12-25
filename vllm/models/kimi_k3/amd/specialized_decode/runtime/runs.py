@@ -1298,7 +1298,7 @@ def _mx_up_key(run, head, key, first, device):
             ):
                 return None
         return candidate
-    if key.bw != 1 or key.premix_at or (first, key.nblocks) not in ((35, 4), (83, 8)):
+    if key.bw != 1 or key.premix_at or not run.can_mx_gate(key, first=first):
         return None
     at = _reserved_at(run, head, key, device)
     if not at or at + run.PREMIX_BYTES >= 1 << 31:
@@ -1505,7 +1505,7 @@ def configure_exits(runner, by, cpu, aux):
         ):
             options.insert(0, replace(options[0], mx_input=1))
             if gate and tp_agree(
-                tiles is not None and run.can_mx_gate(options[0]), cpu
+                tiles is not None and run.can_mx_gate(options[0], first=i - 1), cpu
             ):
                 options.insert(0, replace(options[0], mx_gate=1))
                 if up:

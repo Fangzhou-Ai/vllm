@@ -2868,7 +2868,7 @@ def test_shared_w13_scales():
 
 @pytest.mark.parametrize("nb", range(2, 9))
 def test_k2_mx_write_groups(nb):
-    """Keep K1-only MX for writes outside the two verified launch shapes."""
+    """Cover ordinary descriptors, shifted K1 columns and the write snapshot."""
     from dataclasses import replace
 
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
@@ -2892,7 +2892,7 @@ def test_k2_mx_write_groups(nb):
         assert run.can_mx_input(k)
         assert not run.can_premix(k)
         assert not run.use_prestate(k)
-        admit = (nb == 4 and col in (-1, 106)) or (nb == 8 and col in (-1, 122))
+        admit = col == -1 or (nb, col) in ((4, 106), (7, 96), (8, 122))
         assert run.can_mx_gate(k) == admit
         packed = replace(k, mx_gate=1)
         assert run.use_prestate(packed) == admit
@@ -3591,8 +3591,19 @@ def test_dense_join_rows_and_materialization(monkeypatch):
         entry.prepend(rows, exit_row)
 
 
-@pytest.mark.parametrize("first,nb,shift", [(35, 4, 106), (83, 8, 122)])
-def test_mx_up_writing_reservation(first, nb, shift, monkeypatch):
+@pytest.mark.parametrize(
+    "first,nb,shift_rank,shift",
+    [
+        (11, 2, None, -1),
+        (23, 3, None, -1),
+        (35, 4, 2, 106),
+        (47, 5, None, -1),
+        (59, 6, None, -1),
+        (71, 7, 3, 96),
+        (83, 8, 2, 122),
+    ],
+)
+def test_mx_up_writing_reservation(first, nb, shift_rank, shift, monkeypatch):
     from dataclasses import fields, replace
 
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
@@ -3623,8 +3634,10 @@ def test_mx_up_writing_reservation(first, nb, shift, monkeypatch):
     def choose(k, layer=first):
         return runs_mod._mx_up_key(run, head, k, layer, buf.device)
 
-    for col in (-1, shift):
-        k = replace(key, pack_column=col)
+    for rank in range(8):
+        k = replace(key, pack_column=shift if rank == shift_rank else -1)
+        assert run.can_mx_gate(k, first=first)
+        assert not run.can_mx_gate(k, first=first + 12)
         assert not runs_mod._premix_at(run, head, k, buf.device)
         up = choose(k)
         assert up is not None and up.up_front == 2 and not up.premix_at
@@ -3643,11 +3656,11 @@ def test_mx_up_writing_reservation(first, nb, shift, monkeypatch):
             with pytest.raises(ValueError, match="write_up_at"):
                 replace(up, **args)
     assert replace(key, group_heads=1) == key
-    assert choose(key, 71) is None
+    assert choose(key, first + 12) is None
     for args in (
         dict(mx_input=0),
         dict(mx_gate=0),
-        dict(pack_column=96),
+        dict(pack_column=106 if nb == 7 else 96),
         dict(snapshot=1 - key.snapshot),
         dict(final_sync=1),
         dict(ohold=1),

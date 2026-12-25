@@ -1022,16 +1022,30 @@ def can_mx_input(key: RunBuild) -> bool:
     )
 
 
-def can_mx_gate(key: RunBuild) -> bool:
-    """Require a tagged BF16 router and a separate MXFP8 input buffer."""
+# Block count -> (first DSA, allowed shifted K1 column). The ordinary
+# descriptor is valid on all ranks. Only the eight-block write has a snapshot.
+_MX_WRITE_GROUPS = {
+    2: (11, -1),
+    3: (23, -1),
+    4: (35, 106),
+    5: (47, -1),
+    6: (59, -1),
+    7: (71, 96),
+    8: (83, 122),
+}
+
+
+def can_mx_gate(key: RunBuild, *, first: int | None = None) -> bool:
+    """Check the layer at installation and the descriptor again at build time."""
     if key.bw:
-        # The four-block write has no snapshot. The eight-block write
-        # keeps its auxiliary output. One TP rank has a shifted K1 tile.
+        group = _MX_WRITE_GROUPS.get(key.nblocks)
         return bool(
             key.mx_input
             and can_mx_input(key)
-            and key.nblocks in (4, 8)
-            and key.pack_column in (-1, 106 if key.nblocks == 4 else 122)
+            and group is not None
+            and (first is None or first == group[0])
+            and key.pack_column in (-1, group[1])
+            and key.snapshot == int(key.nblocks == 8)
             and key.xpad == 15
             and key.gate_norm
             and key.pre == 1
@@ -1097,8 +1111,6 @@ def can_mx_write_up(key: RunBuild) -> bool:
         and key.up_front == 2
         and key.write_up_at
         and not (key.premix_at or key.ohold or key.group_heads or key.final_sync)
-        and key.nblocks in (4, 8)
-        and key.snapshot == int(key.nblocks == 8)
         and use_prestate(key)
         and _mx_up_tail(key)
     )
