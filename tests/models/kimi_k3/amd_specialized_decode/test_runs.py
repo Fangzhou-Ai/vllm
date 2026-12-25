@@ -3057,6 +3057,16 @@ def test_first_exit_dense_delta(monkeypatch, capturing):
     assert len(owner.tables.pending) == 2
 
 
+def test_dense_pair_dma_uses_bf16_prefix(monkeypatch):
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.dense_pair import (
+        DensePairBuild,
+    )
+
+    monkeypatch.setenv("K31_K1_MXFP8", "1")
+    key = DensePairBuild(1e-5, 1e-5, 1e-5, 1e-5)
+    assert key.reorder and key.packed_input and not key.mx_input
+
+
 def test_dense_join_rows_and_materialization(monkeypatch):
     """Redirect all block readers, retain the real bank writer and fallback."""
     from vllm.models.kimi_k3.amd.specialized_decode.mono import dense_pair, run

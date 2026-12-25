@@ -103,6 +103,7 @@ class DensePairBuild:
     # The flags consumed by run.dma_prime are fixed for this kernel.
     reorder = True
     packed_input = True
+    mx_input = False
 
     out_eps: float
     onorm_eps: float
