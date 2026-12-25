@@ -1092,6 +1092,18 @@ def can_mx_up(key: RunBuild) -> bool:
     )
 
 
+def use_inter_prefetch(key: RunBuild) -> bool:
+    """Overlap the first INTER check with the last three W2 slots."""
+    return bool(
+        key.up_front == 2
+        and not key.bw
+        and key.nblocks in (4, 6)
+        and key.pack_column == -1
+        and use_ug_stream(key)
+        and can_mx_up(key)
+    )
+
+
 def use_paired_pv(key: RunBuild) -> bool:
     """Use 16-byte stores for the BF16 DSA value partials on C1 joins."""
     return bool(
@@ -3490,7 +3502,9 @@ def build(key: RunBuild):
         + ("_aux" if key.snapshot else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (
-            f"_u{key.up_front}j{key.premix_at // 256:x}"
+            f"_i2j{key.premix_at // 256:x}"
+            if use_inter_prefetch(key)
+            else f"_u{key.up_front}j{key.premix_at // 256:x}"
             if key.up_front
             else "_zw2"
             if key.bw and key.mx_gate
@@ -3805,6 +3819,7 @@ def build(key: RunBuild):
             c["ug_scale"] = key.ug_scale
             c["w2_scale"] = key.w2_scale
             c["w2_group"] = key.w2_group
+            c["inter_prefetch"] = use_inter_prefetch(key)
             c["ug_interleave"] = mx_schedule(key) == 4
             c["ct_panel"] = mx_schedule(key) == 8
             c["moment_poll"] = use_moment_poll(key)

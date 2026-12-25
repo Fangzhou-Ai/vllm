@@ -48,6 +48,21 @@ CHECK_POLLS = 64
 
 
 @traced
+def _check_first(load_all, pending, health, alarm, region_id, index, tag, initial):
+    """Keep the initial tag check outside the retry loop.
+
+    The compiler can use a partial vmcnt here. Joining the loop before
+    checking the tags makes it drain younger, independent weight reads.
+    A stale batch uses the normal bounded wait and failure reporting.
+    """
+    v = initial
+    if pending(initial):
+        rocdl.s_sleep(1)
+        v = _spin(load_all, pending, health, alarm, region_id, index, tag)
+    return v
+
+
+@traced
 def _spin(load_all, pending, health, alarm, region_id, index, tag):
     """Re-issue ``load_all`` until ``pending`` clears, for at most WAIT_TICKS, and
     not at all once this rank has failed (``health`` word FAILED), so a failed
@@ -260,12 +275,20 @@ class Mailbox:
             cache_modifier=_SCOPE_CM[a.space],
         )
 
-    def poll(self, specs, batch=POLL_MAX):
+    def poll(self, specs, batch=POLL_MAX, *, issue=False, initial=None):
         """Batched poll of pairs ``specs`` = [(Addr, pair index, npairs in {1, 2})],
         all of one space.
 
         All pairs are re-loaded together while any tag is stale, so a batch costs
-        one round trip after its last producer lands. Returns the value words."""
+        one round trip after its last producer lands. Returns the value words.
+
+        For a single batch, issue=True returns the raw words, tags included.
+        Pass them back as initial to the identical poll in the same generation.
+        Only the completed poll may expose payloads to consumers.
+        """
+        if issue or initial is not None:
+            assert 0 < len(specs) <= batch
+            assert not (issue and initial is not None)
         if const_expr(len(specs) == 0):
             return []
         if const_expr(len(specs) > batch):
@@ -302,7 +325,21 @@ class Mailbox:
             return bad
 
         rid = self.region_ids.get(specs[0][0].region, -1)
-        v = _spin(load_all, pending, self.health, self.alarm, rid, specs[0][1], tag)
+        if issue:
+            return load_all()
+        if initial is not None:
+            v = _check_first(
+                load_all,
+                pending,
+                self.health,
+                self.alarm,
+                rid,
+                specs[0][1],
+                tag,
+                initial,
+            )
+        else:
+            v = _spin(load_all, pending, self.health, self.alarm, rid, specs[0][1], tag)
         outs, e = [], 0
         for _, _, n in specs:
             outs.append([v[e + 2 * q] for q in range(n)])

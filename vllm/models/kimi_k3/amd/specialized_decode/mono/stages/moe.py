@@ -2044,19 +2044,22 @@ def stage_ug(c, task, ops, latent=(), cached=None, next_task=None):
 
 
 # ---------------------------------------------------------------- queues
+def _inter_specs(c):
+    tid = c["tid"]
+    return [(c["inter"], 2 * (tid + THREADS * i), 2) for i in range(6)] + [
+        (c["isc"], tid + THREADS * st, 1) for st in range(W2_STEPS)
+    ]
+
+
 @traced
-def _packed_inter(c):
+def _packed_inter(c, initial=None):
     """Load all tagged activations, packing three scales into the row padding."""
     tid = c["tid"]
     assert c["S"] == 8 and ip_row(c) == 52 and THREADS == 8 * TOPK * 4
     assert W2_STEPS == 3 and UG_GROUPS == 12
     # One lane reads the three codes for (pick, K block). Keep a tag on
     # every payload word and every scale until after the full batch poll.
-    got = c["poll"](
-        [(c["inter"], 2 * (tid + THREADS * i), 2) for i in range(6)]
-        + [(c["isc"], tid + THREADS * st, 1) for st in range(W2_STEPS)],
-        batch=9,
-    )
+    got = c["poll"](_inter_specs(c), batch=9, initial=initial)
     for i in range_constexpr(6):
         ix = 2 * (tid + THREADS * i)
         at = (ix // 48) * ip_row(c) + ix % 48
@@ -2350,10 +2353,20 @@ def _down_full_group(c, rgd):
     ]
     rocdl.sched_barrier(0)
     out = []
-    for row in rows:
+    # Each of the five slots issues three weight vectors and a scale.
+    # The first poll can check all 15 tags while the later slots are
+    # still in flight. Scheduler barriers constrain issue order only.
+    initial = None
+    for j, row in enumerate(rows):
+        if j == 2 and c.get("inter_prefetch", False):
+            rocdl.sched_barrier(0)
+            initial = c["poll"](_inter_specs(c), batch=9, issue=True)
+            rocdl.sched_barrier(0)
         base, scale = w2_group_offsets(row, lane)
         out += [fp4_tile_load(rw, base, 0, RI, st, 0) for st in range(W2_STEPS)]
         out.append(fx.Int32(bo.buffer_load(rs, scale, vec_width=1, dtype=T.i32)))
+    rocdl.sched_barrier(0)
+    _packed_inter(c, initial)
     return out
 
 
@@ -2366,15 +2379,13 @@ def _down_guarded(c, rgd, nu, zero, window):
 
 @traced
 def _down_initial_group(c, rgd, nu, zero):
-    """Issue before polling INTER. Both paths reach the same LDS barrier."""
+    """Both paths populate INTER and reach the same LDS barrier."""
     out = zero * 5
     if unlikely(w2_group_miss(nu, rgd)):
         out = _down_guarded(c, rgd, nu, zero, 5)
         _packed_inter(c)
     else:
         out = _down_full_group(c, rgd)
-        rocdl.sched_barrier(0)
-        _packed_inter(c)
     gpu.barrier()
     return out
 

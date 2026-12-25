@@ -2289,6 +2289,22 @@ def test_premix_reservation_and_schedule():
     assert premix.ROW_BYTES + run.NA * 8 * 2 * 8 <= premix.STRIDE
 
 
+def test_c1_inter_poll_layout():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
+
+    activation, scale = object(), object()
+    seen: dict[object, list[int]] = {activation: [], scale: []}
+    for tid in range(512):
+        specs = moe._inter_specs({"tid": tid, "inter": activation, "isc": scale})
+        assert len(specs) == 9
+        assert sum(n for _, _, n in specs) == 15
+        for region, start, count in specs:
+            assert start % count == 0
+            seen[region].extend(range(start, start + count))
+    assert sorted(seen[activation]) == list(range(128 * 48))
+    assert sorted(seen[scale]) == list(range(128 * 12))
+
+
 def test_c1_w2_group_ownership_and_offsets():
     from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
 
@@ -2617,6 +2633,10 @@ def test_k2_mx_early_guards(monkeypatch):
         assert not run.can_mx_up(packed)
         for mode in (1, 2):
             up = replace(packed, up_front=mode)
+            expected = mode == 2 and nb in (4, 6) and col == -1
+            assert run.use_inter_prefetch(up) == expected
+            assert not run.use_inter_prefetch(packed)
+            assert not run.use_inter_prefetch(replace(up, mx_gate=0))
             assert run.can_mx_up(up) == (mode == 2 or (nb in (4, 8) and col == -1))
             assert not run.can_mx_up(replace(up, pack_column=96))
             assert not run.can_mx_up(replace(up, ohold=1))
