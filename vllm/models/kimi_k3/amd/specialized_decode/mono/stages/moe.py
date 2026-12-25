@@ -1933,6 +1933,7 @@ def stage_ug(c, task, ops, latent=(), cached=None, next_task=None):
     group -> INTER / ISC of each pick. At ``few_rows`` the slot's tile is
     every token (a lane's column a token), its picks those with a ``kof``."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
+    late_tail = c.get("late_w13_tail", False)
     # A burst of 14 successor reads can hold up the current wave's
     # first MFMA. Issue eight now, four after eight MFMAs and the
     # final two after the partial result reaches LDS. The last task
@@ -2040,7 +2041,8 @@ def stage_ug(c, task, ops, latent=(), cached=None, next_task=None):
         at = (wave >> 1) * 512 + (lane & 15) * 32 + row * 4
         fx.ptr_store(acc, red + at)
         if const_expr(next_task is not None):
-            pending = pending + ug_stream_loads(c, next_at, 12, 14)
+            if const_expr(not late_tail):
+                pending = pending + ug_stream_loads(c, next_at, 12, 14)
             if const_expr(c.get("shared_w13_scales", False)):
                 stage_w13_scales(c, next_scale)
         # The partial-result barrier also publishes the successor scales.
@@ -2048,6 +2050,10 @@ def stage_ug(c, task, ops, latent=(), cached=None, next_task=None):
         gpu.barrier()
         if const_expr(next_task is not None and c.get("shared_w13_scales", False)):
             next_scale = [read_w13_scale(c)]
+        # Let all waves arrive before issuing the last two reads. On the
+        # four-block path these overlap the current tile's SiTU and packing.
+        if const_expr(next_task is not None and late_tail):
+            pending = pending + ug_stream_loads(c, next_at, 12, 14)
         # EXEC only masks complete half-waves. Every selected token
         # has all 32 lanes for permlane16_swap and the in-row DPPs.
         if live:

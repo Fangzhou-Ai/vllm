@@ -1142,6 +1142,16 @@ def use_shared_w13_scales(key: RunBuild) -> bool:
     )
 
 
+def use_late_w13_tail(key: RunBuild) -> bool:
+    """Issue the last two successor reads after the partial-sum barrier."""
+    return bool(
+        key.nblocks == 4
+        and use_compact_inter(key)
+        and use_ug_stream(key)
+        and key.ugp == 6
+    )
+
+
 def use_inter_prefetch(key: RunBuild) -> bool:
     """Overlap the first INTER check with the last three W2 slots."""
     return bool(
@@ -3580,7 +3590,9 @@ def build(key: RunBuild):
         + ("_aux" if key.snapshot else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (
-            f"_ws2j{key.premix_at // 256:x}"
+            f"_wt2j{key.premix_at // 256:x}"
+            if use_late_w13_tail(key)
+            else f"_ws2j{key.premix_at // 256:x}"
             if use_shared_w13_scales(key)
             else f"_r2j{key.premix_at // 256:x}"
             if use_compact_inter(key)
@@ -3932,6 +3944,7 @@ def build(key: RunBuild):
             c["ug_issue"] = ug_issue
             c["ug_first_row"] = ug_first_row
             c["shared_w13_scales"] = use_shared_w13_scales(key)
+            c["late_w13_tail"] = use_late_w13_tail(key)
             c["route_bound"] = bool(key.opt & k2.OPT_ROUTE_BOUND) and s <= 8
             c["tag_x"] = bool(key.opt & k2.OPT_TAG_X)
             c["batch"] = bool(key.opt & k2.OPT_BATCH)
