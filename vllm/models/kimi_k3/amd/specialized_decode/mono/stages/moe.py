@@ -1901,7 +1901,6 @@ def _packed_inter(c):
         fx.ptr_store(pair, c["interq"] + at)
     codes = got[6][0] | (got[7][0] << 8) | (got[8][0] << 16)
     fx.ptr_store(codes, c["interq"] + ((tid >> 2) * ip_row(c) + 48 + (tid & 3)))
-    gpu.barrier()
 
 
 @traced
@@ -1909,6 +1908,7 @@ def load_inter(c):
     """Every pick's INTER words and ISC codes -> LDS."""
     if const_expr(c.get("pack_down", False)):
         _packed_inter(c)
+        gpu.barrier()
         return
     s, tid = c["S"], c["tid"]
     nw = s * TOPK * 48
@@ -2164,6 +2164,58 @@ def _down_slot_loads(c, rgd, nu, sl, prev):
     return out
 
 
+def w2_group_miss(nu, rgd):
+    """Only group a full window on CTAs in the final round of W13."""
+    # Each W2 owner rgd issued W13 tasks 255 - rgd + 256 * round.
+    # The last round ends at task 12 * nu - 1. All eight waves have
+    # five valid slots exactly when the union contains at least 40.
+    last = (UG_GROUPS * nu - 1) & (BLOCKS - 1)
+    return (nu < 5 * WAVES) | ((BLOCKS - 1 - rgd) > last)
+
+
+def w2_group_offsets(row, lane):
+    """Initial W2 dword and paired-lane scale for one 16-row tile."""
+    return row * (RI * 2) + lane * 4, row * 32 + (lane >> 1)
+
+
+def _down_full_group(c, rgd):
+    lane, wave = c["lane"], c["wave"]
+    rw, rs = rsrc(c["args"]["w2"]), rsrc(c["args"]["w2s"])
+    rows = [
+        uniform(fx.ptr_load(c["rt"]["expert"] + (wave + WAVES * j))) * DOWN_TASKS + rgd
+        for j in range(5)
+    ]
+    rocdl.sched_barrier(0)
+    out = []
+    for row in rows:
+        base, scale = w2_group_offsets(row, lane)
+        out += [fp4_tile_load(rw, base, 0, RI, st, 0) for st in range(W2_STEPS)]
+        out.append(fx.Int32(bo.buffer_load(rs, scale, vec_width=1, dtype=T.i32)))
+    return out
+
+
+def _down_guarded(c, rgd, nu, zero, window):
+    out = []
+    for j in range(window):
+        out += _down_slot_loads(c, rgd, nu, c["wave"] + WAVES * j, zero)
+    return out
+
+
+@traced
+def _down_initial_group(c, rgd, nu, zero):
+    """Issue before polling INTER. Both paths reach the same LDS barrier."""
+    out = zero * 5
+    if unlikely(w2_group_miss(nu, rgd)):
+        out = _down_guarded(c, rgd, nu, zero, 5)
+        _packed_inter(c)
+    else:
+        out = _down_full_group(c, rgd)
+        rocdl.sched_barrier(0)
+        _packed_inter(c)
+    gpu.barrier()
+    return out
+
+
 def down_win_loads(c, rgd, nu):
     """``down_win``: the operands of a wave's initial window of slots (wave, wave +
     8, ...), flat (``stage_down_win`` takes them); nothing issued past |U|."""
@@ -2174,10 +2226,10 @@ def down_win_loads(c, rgd, nu):
     if c.get("w2_scale", 0):
         zero = zero[:-1]
     window = c.get("w2_window", DOWN_WIN)
-    out = []
-    for j in range(window):
-        out += _down_slot_loads(c, rgd, nu, c["wave"] + WAVES * j, zero)
-    return out
+    if c.get("w2_group", 0):
+        assert c["pack_down"] and c["w2_scale"] == 1 and window == 5
+        return _down_initial_group(c, rgd, nu, zero)
+    return _down_guarded(c, rgd, nu, zero, window)
 
 
 @traced

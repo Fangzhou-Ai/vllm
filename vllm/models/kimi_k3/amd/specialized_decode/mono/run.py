@@ -550,6 +550,8 @@ class RunBuild:
     final_sync: int = field(default=0, kw_only=True)
     # TP-agreed paired router loads and compaction, only for C1 WC1.
     route_grid: int = field(default=0, kw_only=True)
+    # Only the runtime can enable a five-slot W2 issue group.
+    w2_group: int = field(default=0, kw_only=True)
     # Restrict the W13 epilogue to complete active 32-lane token groups.
     ug_epi: int = field(default=0, kw_only=True)
     # Keep up to five W2 experts in flight per wave on the same C1 join.
@@ -632,6 +634,10 @@ class RunBuild:
             raise ValueError("KDA final_sync requires 0 or 1 with packed W2")
         if self.route_grid not in (0, 1) or (self.route_grid and not self.w2_scale):
             raise ValueError("KDA route_grid requires 0 or 1 with packed W2")
+        if self.w2_group not in (0, 1) or (
+            self.w2_group and (self.ug_scale, self.w2_scale) != (1, 1)
+        ):
+            raise ValueError("KDA w2_group requires 0 or 1 with WC1")
         if self.ug_epi not in (0, 1):
             raise ValueError("KDA ug_epi must be 0 or 1")
         if self.w2_five not in (0, 1):
@@ -2157,7 +2163,7 @@ def k2_body(c, key):
             dops = k2b.down_win_loads(c, bid, nt)
         else:
             dops = k2b.down_loads(c, bid, nt, fx.min(c["wave"], nt - 1))
-        if const_expr(k2b.inter_lds(s)):
+        if const_expr(k2b.inter_lds(s) and not key.w2_group):
             k2b.load_inter(c)
         stamp(on, tls, tid, 15)
         if const_expr(key.opt & k2.OPT_DOWN_STREAM and s <= 8):
@@ -2942,6 +2948,11 @@ def build(key: RunBuild):
         assert (k2b.UP_TASKS, k2b.UP_N, k2b.ROWS, NA, COLS) == (56, 896, 16, 56, 128)
         assert gemv.token_tiles(s, gemv.tile_rows(k2b.LAT)) == [(0, 8)]
         fold_suffix = "_bs1"
+    if key.w2_group:
+        # WC1 already requires the streamed packed down path, five slots,
+        # 224 W2 tasks and twelve W13 tasks per expert.
+        assert w2_five and use_early_union(key) and key.handoff == 1
+        assert (BLOCKS, WAVES, TP_) == (256, 8, 8) and k2b.inter_lds(s)
     if key.route_grid:
         if not can_route_grid(key):
             raise ValueError(
@@ -3007,7 +3018,7 @@ def build(key: RunBuild):
         + ("_sdp1" if use_sd_pair(key) else "")
         + ("_aux" if key.snapshot else "")
         + (f"_en{key.ent}" if key.ent else "")
-        + (f"_hf{key.handoff}" if key.handoff else "")
+        + ("_wg1" if key.w2_group else f"_hf{key.handoff}" if key.handoff else "")
         + (f"_ln{lean_of(key)}" if lean_of(key) else "")
         + (f"_db{dbt_of(key)}" if dbt_of(key) else "")
         + (f"_xp{key.xpad}" if key.xpad else "")
@@ -3279,6 +3290,7 @@ def build(key: RunBuild):
             c["w2_fold"] = w2_fold
             c["ug_scale"] = key.ug_scale
             c["w2_scale"] = key.w2_scale
+            c["w2_group"] = key.w2_group
             c["final_sync"] = key.final_sync
             c["ug_epi"] = ug_epi
             c["w2_window"] = 5 if w2_five else k2b.DOWN_WIN

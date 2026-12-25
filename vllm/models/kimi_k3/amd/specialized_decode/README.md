@@ -777,6 +777,24 @@ Startup lists admitted DSA groups. Their kernel names use `_qv1` in
 place of `_rx1` while retaining `_bs1` or `_wc1`. If any rank fails
 admission or compilation, all ranks retain the existing fallback order.
 
+### Optional grouped W2 issue on MI355X
+
+Set `K31_W2_GROUP=1` on all ranks before loading to try grouped W2 loads.
+This option defaults to off and requires `K31_W13_SCALE=1` and
+`K31_W2_SCALE=1`. In an eligible TP8 C1 join, the workgroups that finished
+the last round of W13 can issue five W2 slots per wave together when the
+union contains at least 40 experts. Smaller unions and earlier workers
+check each slot separately. Both paths use the same activation and scale
+tags and reduce the products in the same order.
+
+The startup log lists the enabled DSA groups. Their symbols use `_wg1`
+in place of `_hf1` and retain the route and FINAL schedule tags. Grouping
+on a four-block non-writing join requires both the eight-wave router
+and FINAL overlap. Other layouts can use grouping independently.
+Startup tries one grouped build with the highest schedule agreed by
+all ranks. If any rank cannot compile it, all ranks retry the same
+schedule with ordinary W2 issue and retain the existing fallback order.
+
 ### Packed W2 contributions on MI355X
 
 For the TP8 C1 inline join with packed W2 streaming, AttnRes lookahead,

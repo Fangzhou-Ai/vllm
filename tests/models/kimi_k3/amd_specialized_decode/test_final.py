@@ -127,19 +127,23 @@ def test_final_join_guards(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "ug_scale,w2_scale,final_sync,route_grid",
+    "ug_scale,w2_scale,final_sync,route_grid,w2_group",
     [
-        (1, 0, 0, 0),
-        (2, 0, 0, 0),
-        (1, 1, 0, 0),
-        (2, 1, 0, 0),
-        (1, 1, 1, 0),
-        (1, 1, 0, 1),
-        (1, 1, 1, 1),
+        (1, 0, 0, 0, 0),
+        (2, 0, 0, 0, 0),
+        (1, 1, 0, 0, 0),
+        (2, 1, 0, 0, 0),
+        (1, 1, 1, 0, 0),
+        (1, 1, 0, 1, 0),
+        (1, 1, 1, 1, 0),
+        (1, 1, 0, 0, 1),
+        (1, 1, 1, 0, 1),
+        (1, 1, 0, 1, 1),
+        (1, 1, 1, 1, 1),
     ],
 )
 def test_final_join_uses_original_scales(
-    monkeypatch, ug_scale, w2_scale, final_sync, route_grid
+    monkeypatch, ug_scale, w2_scale, final_sync, route_grid, w2_group
 ):
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
 
@@ -169,6 +173,7 @@ def test_final_join_uses_original_scales(
         w2_scale=w2_scale,
         final_sync=final_sync,
         route_grid=route_grid,
+        w2_group=w2_group,
     )
     if final_sync:
         assert run.can_overlap_final(head.exit_key)
@@ -182,6 +187,8 @@ def test_final_join_uses_original_scales(
     assert head.exit_key.final_sync == final_sync
     assert not packed.key.route_grid
     assert head.exit_key.route_grid == route_grid
+    assert packed.key.w2_group == 0
+    assert head.exit_key.w2_group == w2_group
     assert (head.exit_key.ug_scale, head.exit_key.w2_scale) == (ug_scale, w2_scale)
 
 

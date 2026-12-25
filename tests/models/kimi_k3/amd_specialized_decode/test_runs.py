@@ -1578,6 +1578,91 @@ def test_c1_final_sync_drain_ownership():
             assert run.drain_before_final(bid, rank) == (read == sent)
 
 
+def test_c1_w2_group_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    up = replace(_w2_scale_base(), stream_states=True, k1_perm=1, ug_scale=1)
+    wc = replace(up, w2_scale=1)
+    assert wc.w2_group == 0
+    for bad in ({"w2_group": 6}, {"w2_group": 1, "ug_scale": 2}):
+        with pytest.raises(ValueError, match="w2_group"):
+            replace(wc, **bad)
+    with pytest.raises(ValueError, match="w2_group"):
+        replace(up, w2_group=1)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "w2_group=1")
+    with pytest.raises(ValueError, match="w2_group"):
+        build_overrides(f.name for f in fields(wc))
+
+    monkeypatch.delenv("K31_FINAL_SYNC", raising=False)
+    monkeypatch.delenv("K31_W2_GROUP", raising=False)
+    monkeypatch.setenv("K31_W2_SCALE", "1")
+    assert runs_mod._w2_mode(1, None) == 1
+    assert runs_mod._w2_options(up, True, None) == [wc]
+    monkeypatch.setenv("K31_W2_GROUP", "1")
+    assert runs_mod._w2_mode(1, None) == 2
+    assert runs_mod._w2_mode(2, None) == 1
+    assert runs_mod._w2_options(up, False, None, group=True) == []
+    assert runs_mod._w2_options(up, True, None, group=True) == [wc]
+    grid = replace(wc, route_grid=1)
+    assert runs_mod._w2_options(up, True, None, group=True, grid=True) == [
+        grid,
+        wc,
+    ]
+    monkeypatch.setenv("K31_FINAL_SYNC", "1")
+    bs = replace(wc, final_sync=1)
+    assert runs_mod._w2_options(up, True, None, group=True) == [
+        bs,
+        wc,
+    ]
+    full = replace(bs, route_grid=1)
+    assert runs_mod._w2_options(up, True, None, group=True, grid=True) == [
+        replace(full, w2_group=1),
+        full,
+        bs,
+        wc,
+    ]
+    assert runs_mod._w2_options(up, True, None, grid=True) == [full, bs, wc]
+    assert runs_mod._w2_options(up, False, None, grid=True, group=True) == []
+    shifted = replace(up, pack_column=78)
+    assert runs_mod._w2_options(shifted, True, None, group=True, grid=True) == [
+        replace(shifted, w2_scale=1)
+    ]
+    for key in (
+        replace(shifted, nblocks=5),
+        replace(up, bw=1),
+        replace(up, nblocks=8, bw=1, snapshot=1),
+    ):
+        plain = replace(key, w2_scale=1)
+        grouped = replace(plain, w2_group=1)
+        assert run.can_pack_w2(grouped)
+        opts = runs_mod._w2_options(key, True, None, group=True, grid=True)
+        assert opts == [grouped, plain]
+        assert run.entry_key(grouped) == run.entry_key(plain)
+        assert run.exit_build(grouped) == run.exit_build(plain)
+        assert run.k1s_layout(grouped) == run.k1s_layout(plain)
+    monkeypatch.setenv("K31_W2_SCALE", "0")
+    assert runs_mod._w2_mode(1, None) == 0
+
+
+def test_c1_w2_group_ownership_and_offsets():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
+
+    for nu in range(1, 129):
+        rounds = (12 * nu + 255) // 256
+        for bid in range(224):
+            owns_last = len(range(255 - bid, 12 * nu, 256)) == rounds
+            expected = nu >= 40 and owns_last
+            assert (not moe.w2_group_miss(nu, bid)) == expected
+    for e in (0, 1, 448, 895):
+        for bid in range(224):
+            for lane in range(64):
+                base, scale = moe.w2_group_offsets(e * 224 + bid, lane)
+                assert base == e * (3584 * 384 // 8) + bid * 768 + lane * 4
+                assert scale == (e * 224 + bid) * 32 + lane // 2
+
+
 def test_c1_w2_scale_bytes():
     from vllm.models.kimi_k3.amd.specialized_decode.mono.common.mx import scale_index
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.w2_scale import pack_part
