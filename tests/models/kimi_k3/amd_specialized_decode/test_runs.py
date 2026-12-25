@@ -2919,7 +2919,13 @@ def test_k2_mx_early_guards(monkeypatch):
             assert run.use_w2_swap(up) == (compact and nb == 8)
             assert not run.use_w2_swap(replace(up, bw=1))
             assert not run.use_w2_swap(replace(up, k1_perm=0))
-            assert run.use_late_w13_tail(up) == (compact and nb == 4)
+            if nb in (3, 5):
+                assert run.use_ug_stream(up) == compact
+                assert not run.use_ug_stream(replace(up, bw=1))
+                assert not run.use_ug_stream(replace(up, final_sync=1))
+                assert not run.use_ug_stream(replace(up, mx_gate=0))
+                assert not run.use_ug_stream(replace(up, pack_column=117))
+            assert run.use_late_w13_tail(up) == (compact and nb in (3, 4, 5))
             assert run.use_batched_mx_x(up) == (compact and nb == 4)
             assert not run.use_batched_mx_x(replace(up, bw=1))
             assert not run.use_batched_mx_x(replace(up, k1_perm=0))

@@ -902,9 +902,10 @@ def use_ug_stream(key: RunBuild) -> bool:
         key.route_grid == key.w2_group == key.ug_scale == key.w2_scale == 1
         and use_ug_epi(key)
         and use_k1_perm(key)
-        # Keep the original order where replay results varied by run order.
         and (
             (key.nblocks in (1, 2, 6) and key.final_sync == 0)
+            # Only the unshifted MX path uses the late tail at NB3 and NB5.
+            or (key.nblocks in (3, 5) and use_compact_inter(key))
             or (key.nblocks in (4, 7, 8) and key.final_sync == 1)
         )
     )
@@ -1142,8 +1143,6 @@ def use_compact_inter(key: RunBuild) -> bool:
         and not key.bw
         and key.nblocks in (2, 3, 4, 5, 8)
         and key.pack_column == -1
-        # can_mx_up requires the packed epilogue. The handoff also
-        # works on the 3- and 5-block joins without W13 streaming.
         and use_w2_five(key)
         and can_mx_up(key)
     )
@@ -1183,7 +1182,7 @@ def can_owner_final(key: RunBuild) -> bool:
 def use_late_w13_tail(key: RunBuild) -> bool:
     """Issue the last two successor reads after the partial-sum barrier."""
     return bool(
-        key.nblocks == 4
+        key.nblocks in (3, 4, 5)
         and use_compact_inter(key)
         and use_ug_stream(key)
         and key.ugp == 6
