@@ -601,6 +601,84 @@ def test_c1_route_wave_guards(monkeypatch):
         replace(base, route_wave=2)
 
 
+def test_c1_ug_first_row_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer, run
+
+    base = run.RunBuild(
+        tokens=8, qlen=8, nblocks=4, state_len=10, kfast=3, reorder=1, dma_in=1,
+        gate_norm=1, handoff=1, group_heads=1, route_wave=1, sd_pair=1,
+        opt=layer.K2_OPT | layer.K2_OPT_MORE | layer.K2_OPT_EXPERIMENTAL,
+        packed_input=True, join=2, inline_top="a" * 64, exit_regs=1, k2tile=2,
+        exit_pre=0.125, share_off=(layer.extra_peer_end()+255)//256*256+16384,
+        lat_pair=2, route_vote=1, ar_ahead=1, ugp=6,
+    )  # fmt: skip
+    assert not run.use_ug_first_row(base)
+    names = [f.name for f in fields(base)]
+    with pytest.raises(ValueError, match="ug_first_row"):
+        replace(base, ug_first_row=2)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "ug_first_row=-1")
+    with pytest.raises(ValueError, match="ug_first_row"):
+        build_overrides(names)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "ug_first_row=1,ug_issue=2,w2_fold=1")
+    key = replace(base, **build_overrides(names))
+    assert run.use_ug_first_row(key)
+    assert run.use_ug_issue(key) and run.use_w2_fold(key)
+    assert run.k1s_layout(key) == run.k1s_layout(base)
+    assert run.entry_key(key) == run.entry_key(base)
+    assert run.exit_build(key) == run.exit_build(base)
+    for nb in range(1, 9):
+        for write in range(int(nb > 1) + 1):
+            k = replace(key, nblocks=nb, bw=write, snapshot=int(nb >= 7))
+            for issue in (0, 1, 2):
+                assert run.use_ug_first_row(replace(k, ug_issue=issue, w2_fold=0))
+            assert run.use_ug_first_row(replace(k, pack_column=122))
+    for changes in (
+        {"ugp": 4},
+        {"lean": 7},
+        {"lat_pair": 1},
+        {"route_vote": 0},
+        {"route_wave": 0},
+        {"ar_ahead": 0},
+        {"inline_top": ""},
+        {"k2tile": 0},
+        {"dense_first": True},
+        {"final_join": True},
+        {"nblocks": 9},
+        {"timeline": True},
+        {"tokens": 16},
+        {"opt": key.opt & ~layer.OPT_DOWN_PACK},
+    ):
+        assert not run.use_ug_first_row(replace(key, **changes)), changes
+
+
+def test_c1_ug_first_row_mapping():
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
+
+    assert 128 <= moe.UG_PLAN <= moe.E - 128
+    # Test every union size, including the smallest (identical top-k
+    # sets) and largest (disjoint rows). Put the high IDs in row zero
+    # and reverse their order, so cached W13 slots differ from W2.
+    first = list(range(moe.E - 1, moe.E - 17, -1))
+    for n in range(16, 129):
+        order = first + list(range(n - 16))
+        sorted_ids = sorted(order)
+        slots = {e: i for i, e in enumerate(sorted_ids)}
+        table = [moe.ug_plan_word(e, slots[e]) for e in order]
+        assert sorted(map(moe.ug_plan_slot, table)) == list(range(n))
+        for task in range(256):
+            cache = [
+                table[min(moe.ug_slot(task + 256 * lane), n - 1)] for lane in range(8)
+            ]
+            for j in range(task, n * 12, 256):
+                word = cache[j >> 8]
+                e = moe.ug_plan_expert(word)
+                assert e == order[j // 12] == sorted_ids[moe.ug_plan_slot(word)]
+                if j < 192:
+                    assert first[j // 12] == e
+
+
 def test_c1_ug_issue_guards(monkeypatch):
     from dataclasses import fields, replace
 

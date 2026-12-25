@@ -623,6 +623,18 @@ one per iteration with a lane read. The kernel uses `_ui1` or `_ui2`
 in place of `_ug6` when active. The default is 0. Other shapes and
 the final layer keep the existing schedule.
 
+### First-token W13 reads on MI355X
+
+For the eight-row TP8 C1 inline join with packed W2 streaming,
+`ugp=6`, `lat_pair=2`, `route_vote=1` and the lean loop, append
+`,ug_first_row=1` to `VLLM_KIMI_SD_RUN_BUILD`. The first token's
+16 picks let 192 workgroups fetch their W13 panels while the other
+routes and the latent input arrive. The remaining experts follow in
+ascending order. W2 retains the original sorted union and top-k fold.
+This option defaults to 0 and can be combined with `ug_issue` and
+`w2_fold`. Active kernels use `_fr0`, `_fr1` or `_fr2` according
+to the selected `ug_issue` mode. Other builds keep the original order.
+
 ### Packed W2 contributions on MI355X
 
 For the TP8 C1 inline join with packed W2 streaming, AttnRes lookahead,

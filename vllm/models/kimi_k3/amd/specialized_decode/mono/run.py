@@ -530,6 +530,8 @@ class RunBuild:
     lat_pair: int = field(default=0, kw_only=True)
     # On eight-row joins issue W13 scales first. Mode 2 also caches expert IDs.
     ug_issue: int = field(default=0, kw_only=True)
+    # Start W13 with the first token's exact picks on eligible C1 joins.
+    ug_first_row: int = field(default=0, kw_only=True)
     # A rank-local column within each 128-wide tile. -1 keeps plain packing.
     pack_column: int = -1
     # With reordered eight-row KDA, fetch the output gate with Q/K/V and
@@ -588,6 +590,8 @@ class RunBuild:
             raise ValueError("KDA ar_ahead must be 0 or 1")
         if self.ug_issue not in (0, 1, 2):
             raise ValueError("KDA ug_issue must be 0, 1 or 2")
+        if self.ug_first_row not in (0, 1):
+            raise ValueError("KDA ug_first_row must be 0 or 1")
         if self.lat_pair not in (0, 1, 2):
             raise ValueError("KDA lat_pair must be 0, 1 or 2")
         if self.k2tile not in (0, 2):
@@ -741,6 +745,19 @@ def use_ug_issue(key: RunBuild) -> bool:
         and key.ugp == 6
         and lean_of(key) & 8
         and key.lat_pair == 2
+        and use_lat_pair(key)
+        and use_route_vote(key)
+    )
+
+
+def use_ug_first_row(key: RunBuild) -> bool:
+    """Only the packed, non-clamping eight-row W13 loop has this schedule."""
+    return bool(
+        key.ug_first_row
+        and key.ugp == 6
+        and lean_of(key) & 8
+        and key.lat_pair == 2
+        and k2.pack_down_enabled(key.tokens, key.opt)
         and use_lat_pair(key)
         and use_route_vote(key)
     )
@@ -1851,6 +1868,8 @@ def k2_body(c, key):
         # Read the descriptor inside the guard, including at MAX_LAYERS.
         if c["more_layers"]:
             dma_prime(c, key, c["next_w_in"](), c["xl"] + DMA_BASE // 4)
+    if const_expr(use_ug_first_row(key)):
+        first = k2b.ug_first_issue(c, BLOCKS - 1 - bid)
     if const_expr(key.route_wave):
         nt = k2b.gather_latq4_and_routes(c)
     elif const_expr(k2b.few_rows(s)):
@@ -1869,24 +1888,28 @@ def k2_body(c, key):
     # the next one by lane, outside the transaction for the weight tiles.
     if const_expr(use_ug_issue(key) and key.ug_issue == 2):
         index = k2b.ug_slot(task + (c["lane"] % 8) * BLOCKS)
-        cached = fx.ptr_load(c["rt"]["expert"] + fx.min(index, nt - 1))
+        cached = k2b.ug_lookup(c, fx.min(index, nt - 1))
     else:
         cached = None
-    ops = k2b.ug_loads(c, fx.min(task, last), cached)
+    if const_expr(use_ug_first_row(key)):
+        initial = k2b.ug_first_finish(c, task, last, first, cached)
+    else:
+        initial = k2b.ug_loads(c, fx.min(task, last), cached)
+    ops = initial
     if const_expr(bool(lean_of(key) & 8)):
         # the CTA's last task issues no task after it (a full clamped set of
         # loads the wave would retire in front of the next stage's first load)
         while task + BLOCKS < total:
             nxt = task + BLOCKS
             ops_n = k2b.ug_loads(c, nxt, cached)
-            k2b.stage_ug(c, task, ops, latent)
+            k2b.stage_ug(c, task, ops, latent, cached)
             if const_expr(on):
                 if task < 3 * BLOCKS:
                     stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
             task = nxt
             ops = ops_n
         if task < total:
-            k2b.stage_ug(c, task, ops, latent)
+            k2b.stage_ug(c, task, ops, latent, cached)
             if const_expr(on):
                 if task < 3 * BLOCKS:
                     stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
@@ -2532,7 +2555,11 @@ def build(key: RunBuild):
 
     route_vote = use_route_vote(key)
     ug_issue = key.ug_issue if use_ug_issue(key) else 0
-    if ug_issue:
+    ug_first_row = use_ug_first_row(key)
+    if ug_first_row:
+        assert (s, k2b.TOPK, k2b.E) == (8, 16, 896)
+        assert k2b.few_rows(s) and k2b.UG_PLAN + k2b.max_u(s) <= k2b.E
+    if ug_issue or ug_first_row:
         assert (BLOCKS, WAVES, k2b.max_u(s), k2b.UG_GROUPS) == (256, 8, 128, 12)
         assert (k2b.ROWS, k2b.RI, k2b.W13_K, k2b.W13_STEPS) == (16, 384, 3584, 28)
     if route_vote:
@@ -2688,7 +2715,13 @@ def build(key: RunBuild):
         f"k3_mono_kda_run_s{s}_l{L}_nb{key.nblocks}_o{key.opt}_late{key.late}"
         f"_ip{key.inproj}_k{key.kda0}_cf{key.cflag}_tail{key.tail}_tab{key.tab}_nap{key.nap}"
         f"_xb{key.xb}n{key.xbn}_pre{key.pre}_oh{key.ohold}_xn{key.xnap}_om{key.omap}_wv{key.wv}_kd{key.kdr}"
-        + (f"_ui{ug_issue}" if ug_issue else f"_ug{key.ugp}")
+        + (
+            f"_fr{ug_issue}"
+            if ug_first_row
+            else f"_ui{ug_issue}"
+            if ug_issue
+            else f"_ug{key.ugp}"
+        )
         + f"_fw{key.fw}_nw{key.nwp}_sd{key.std}_gx{key.gx}"
         + (f"_kf{key.kfast}" if key.kfast else "")
         + ("_dma" if key.dma_in else "")
@@ -2956,6 +2989,7 @@ def build(key: RunBuild):
             c["route_wave"] = key.route_wave
             c["route_vote"] = route_vote
             c["ug_issue"] = ug_issue
+            c["ug_first_row"] = ug_first_row
             c["route_bound"] = bool(key.opt & k2.OPT_ROUTE_BOUND) and s <= 8
             c["tag_x"] = bool(key.opt & k2.OPT_TAG_X)
             c["batch"] = bool(key.opt & k2.OPT_BATCH)

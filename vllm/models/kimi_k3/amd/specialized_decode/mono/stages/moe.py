@@ -577,16 +577,23 @@ def _okey(v):
 def _route_out(c, t, red, sel, rank, me, ms):
     """The picks' sigmoids in rank order (red[192 ..]), summed serially (aiter's
     renorm, IEEE 1 / sum) -> ROUTE (expert, weight) at the pick's rank."""
+    first_row = c.get("ug_first_row", False)
     if sel:
         fx.ptr_store(ms, red + (192 + rank))
+        if const_expr(first_row):
+            # The ID is final before the ordered sum and reciprocal.
+            c["put"](
+                c["route"], t * 2 * TOPK + rank, fx.min(fx.max(me, 0), fx.Int32(E - 1))
+            )
     total = fx.Float32(0.0)
     for j in range_constexpr(TOPK):
         total = total + fx.ptr_load(red + (192 + j))
     inv = fx.Float32(1.0) / total
     if sel:
-        c["put"](
-            c["route"], t * 2 * TOPK + rank, fx.min(fx.max(me, 0), fx.Int32(E - 1))
-        )
+        if const_expr(not first_row):
+            c["put"](
+                c["route"], t * 2 * TOPK + rank, fx.min(fx.max(me, 0), fx.Int32(E - 1))
+            )
         c["put"](c["route"], t * 2 * TOPK + TOPK + rank, ms * inv)
 
 
@@ -1086,6 +1093,44 @@ def pick_tile(c, tile):
     return slot, uniform(p0), uniform(n)
 
 
+# Wave 7 builds the ascending union in eslot[0:128]. Its W13-only
+# permutation uses the next 128 words. W2 keeps the original union.
+UG_PLAN = 128
+
+
+def ug_plan_word(expert, slot):
+    """An already bounded expert ID and its original ascending union slot."""
+    return (slot << 10) | expert
+
+
+def ug_plan_expert(word):
+    return word & 1023
+
+
+def ug_plan_slot(word):
+    return word >> 10
+
+
+@traced
+def append_ug_slots(rt, lane):
+    """Append the slots without token zero, in ascending expert order."""
+    table = rt["eslot"]
+    # Wave 7 alone owns the union until the outer CTA barrier. Drain
+    # its writes before looking up picks and experts from other lanes.
+    rocdl.s_waitcnt(lgkmcnt=0)
+    nu = uniform(fx.ptr_load(table + (64 + E // 32)))
+    base = fx.Int32(TOPK)
+    for i in range_constexpr(2):
+        src = lane + 64 * i
+        free = (src < nu) & (fx.ptr_load(rt["kof"] + src * 8) < 0)
+        flags = ballot(free)
+        dst = base + lanes_below(flags, lane)
+        if free:
+            e = fx.ptr_load(rt["expert"] + src)
+            fx.ptr_store(ug_plan_word(e, src), table + (UG_PLAN + dst))
+        base = base + popcount(flags)
+
+
 @traced
 def gather_latq4_and_routes(c):
     """Seven waves fetch LATQ4. The eighth builds the entire sorted union.
@@ -1099,6 +1144,7 @@ def gather_latq4_and_routes(c):
     assert WAVES == 8 and THREADS == 512 and max_u(s) == 128
     rt = c["rt"]
     mask = rt["eslot"]  # transient for few_rows
+    first_row = c.get("ug_first_row", False)
     if wave == 7:
         # Eight lanes own a token, two consecutive picks per lane.
         r = c["route"]
@@ -1138,6 +1184,12 @@ def gather_latq4_and_routes(c):
             fx.ptr_store(k0 + j, rt["kof"] + (slot * 8 + t))
             if (olds[j] & bits[j]) == 0:
                 fx.ptr_store(vals[j], rt["expert"] + slot)
+            if const_expr(first_row):  # noqa: SIM102 - compile-time guard
+                if t == 0:
+                    word = ug_plan_word(vals[j], slot)
+                    fx.ptr_store(word, mask + (UG_PLAN + k0 + j))
+        if const_expr(first_row):
+            append_ug_slots(rt, lane)
     if wave < 7:
         bs = [tid + i * 448 for i in range(2)]
         lq = c["peer"]["latq4_own"]
@@ -1262,12 +1314,53 @@ def ug_offsets(e, group, wave, lane):
     return weights, scales
 
 
-def ug_issue_loads(c, task, cached):
-    slot = ug_slot(task)
+def ug_lookup(c, slot):
+    rt = c["rt"]
+    if c.get("ug_first_row", False):
+        return fx.ptr_load(rt["eslot"] + (UG_PLAN + slot))
+    return fx.ptr_load(rt["expert"] + slot)
+
+
+def ug_word(c, slot, task, cached):
     if cached is None:
-        e = uniform(fx.ptr_load(c["rt"]["expert"] + slot))
+        return uniform(ug_lookup(c, slot))
+    return readlane(cached, uniform(task >> 8))
+
+
+def ug_first_expert(raw):
+    # A failed poll returns the last observed payload, even on timeout.
+    return fx.min(fx.max(raw, 0), E - 1)
+
+
+@traced
+def ug_first_issue(c, task):
+    """The 16 distinct picks of token zero cover 192 full W13 tasks."""
+    early = [fx.Vector.filled(4, 0, fx.Int32) for _ in range(W13_STEPS // 2)] + [
+        fx.Int32(0) for _ in range(W13_STEPS // 4)
+    ]
+    if task < TOPK * UG_GROUPS:
+        raw = c["poll"]([(c["route"], task // UG_GROUPS, 1)])[0][0]
+        expert = uniform(ug_first_expert(raw))
+        early = ug_loads(c, task, direct=expert)
+    return early
+
+
+@traced
+def ug_first_finish(c, task, last, first, cached):
+    """Other CTAs need the complete union before issuing their first tile."""
+    out = first
+    if task >= TOPK * UG_GROUPS:
+        out = ug_loads(c, fx.min(task, last), cached)
+    return out
+
+
+def ug_issue_loads(c, task, cached, direct):
+    slot = ug_slot(task)
+    if direct is None:
+        word = ug_word(c, slot, task, cached)
+        e = ug_plan_expert(word) if c.get("ug_first_row", False) else word
     else:
-        e = readlane(cached, uniform(task >> 8))
+        e = direct
     at, sw = ug_offsets(e, task - slot * UG_GROUPS, c["wave"], c["lane"])
     r = rsrc(c["args"]["w13"])
     rs = rsrc(c["args"]["w13s"])
@@ -1284,11 +1377,11 @@ def ug_issue_loads(c, task, cached):
     return data + scale
 
 
-def ug_loads(c, task, cached=None):
+def ug_loads(c, task, cached=None, direct=None):
     """Task ``task``'s w13 operands for this wave (its row group, its K half)
     and their scale words: issued a task ahead (``stage_ug`` takes them)."""
     if c.get("ug_issue", 0):
-        return ug_issue_loads(c, task, cached)
+        return ug_issue_loads(c, task, cached, direct)
     lane, wave = c["lane"], c["wave"]
     a, rt = c["args"], c["rt"]
     if const_expr(few_rows(c["S"])):
@@ -1296,7 +1389,12 @@ def ug_loads(c, task, cached=None):
     else:
         slot = uniform(fx.ptr_load(rt["tslot"] + task // UG_GROUPS))
     g = task % UG_GROUPS
-    e = uniform(fx.ptr_load(rt["expert"] + slot))
+    if direct is not None:
+        e = direct
+    elif c.get("ug_first_row", False):
+        e = ug_plan_expert(uniform(ug_lookup(c, slot)))
+    else:
+        e = uniform(fx.ptr_load(rt["expert"] + slot))
     rgl = wave % 4  # 0, 1 gate; 2, 3 up
     half = wave // 4
     rg = (rgl // 2) * (RI // ROWS) + 2 * g + rgl % 2
@@ -1345,7 +1443,7 @@ def _isc_index(c, pick, g):
 
 
 @traced
-def stage_ug(c, task, ops, latent=()):
+def stage_ug(c, task, ops, latent=(), cached=None):
     """Pick tile task / 12, 32-column group task % 12: gate rows 32 g .. and up
     rows 384 + 32 g .. of the tile's expert (``ops``: ``ug_loads``) against its
     picks' MXFP4 latent rows (a lane's column a pick); SiTUv2; MXFP4 a 32-column
@@ -1363,6 +1461,10 @@ def stage_ug(c, task, ops, latent=()):
         else:
             _, p0, n = pick_tile(c, task // UG_GROUPS)
         g = task % UG_GROUPS
+    if const_expr(c.get("ug_first_row", False)):
+        # W13 changes task order only. Keep the original token columns,
+        # pick addresses and sorted W2 slots.
+        slot = ug_plan_slot(ug_word(c, slot, task, cached))
     rgl = wave % 4
     half = wave // 4
     rg = (rgl // 2) * (RI // ROWS) + 2 * g + rgl % 2
