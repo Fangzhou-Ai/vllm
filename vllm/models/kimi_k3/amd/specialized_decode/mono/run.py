@@ -1123,9 +1123,11 @@ def use_compact_inter(key: RunBuild) -> bool:
     return bool(
         key.up_front == 2
         and not key.bw
-        and key.nblocks in (4, 8)
+        and key.nblocks in (2, 3, 4, 5, 8)
         and key.pack_column == -1
-        and use_ug_stream(key)
+        # can_mx_up requires the packed epilogue. The handoff also
+        # works on the 3- and 5-block joins without W13 streaming.
+        and use_w2_five(key)
         and can_mx_up(key)
     )
 

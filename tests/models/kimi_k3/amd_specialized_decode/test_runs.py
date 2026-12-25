@@ -2678,8 +2678,13 @@ def test_k2_mx_early_guards(monkeypatch):
             up = replace(packed, up_front=mode)
             expected = mode == 2 and nb == 6 and col == -1
             assert run.use_inter_prefetch(up) == expected
-            compact = mode == 2 and nb in (4, 8) and col == -1
+            compact = mode == 2 and nb in (2, 3, 4, 5, 8) and col == -1
             assert run.use_compact_inter(up) == compact
+            assert not run.use_compact_inter(replace(up, w2_five=0))
+            assert not run.use_compact_inter(replace(up, k1_perm=0))
+            assert not run.use_compact_inter(replace(up, ug_epi=0))
+            assert not run.use_compact_inter(replace(up, route_grid=0))
+            assert not (compact and run.use_inter_prefetch(up))
             assert run.use_shared_w13_scales(up) == (compact and nb == 8)
             assert not run.use_shared_w13_scales(replace(up, k1_perm=0))
             assert not run.use_shared_w13_scales(replace(up, bw=1))
