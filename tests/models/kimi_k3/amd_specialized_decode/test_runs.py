@@ -1144,6 +1144,50 @@ def test_c1_k1_stream_guards(monkeypatch):
         assert not run.use_k1_stream(replace(key, **changes)), changes
 
 
+def test_c1_k1_perm_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    base = replace(
+        _ar_coalesce_base(), ug_issue=2, w2_fold=1, ar_coalesce=1, k1_stream=1
+    )
+    assert not run.use_k1_perm(base)
+    with pytest.raises(ValueError, match="k1_perm"):
+        replace(base, k1_perm=2)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "k1_perm=-1")
+    with pytest.raises(ValueError, match="k1_perm"):
+        build_overrides(f.name for f in fields(base))
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "k1_perm=1")
+    key = replace(base, **build_overrides(f.name for f in fields(base)))
+    for nb, write in ((1, 0), (4, 0), (4, 1), (7, 0), (8, 1)):
+        k = replace(key, nblocks=nb, bw=write, snapshot=int(nb >= 7))
+        assert run.use_k1_perm(k) is (not write)
+        shifted = replace(k, pack_column=122, ug_first_row=1)
+        assert run.use_k1_perm(shifted) is (not write)
+        plain = replace(k, k1_perm=0)
+        assert run.k1s_layout(k) == run.k1s_layout(plain)
+        assert run.entry_key(k) == run.entry_key(plain)
+        assert run.exit_build(k) == run.exit_build(plain)
+    for changes in (
+        {"k1_stream": 0},
+        {"packed_input": False},
+        {"dma_in": 0},
+        {"kda0": 1},
+        {"reorder": 0},
+        {"group_heads": 0},
+        {"ar_coalesce": 0},
+        {"ug_issue": 1},
+        {"w2_fold": 0},
+        {"tokens": 16},
+        {"qlen": 4},
+        {"state_len": 6},
+        {"final_join": True},
+        {"dense_first": True},
+    ):
+        assert not run.use_k1_perm(replace(key, **changes)), changes
+
+
 def test_c1_early_union_guards(monkeypatch):
     from dataclasses import fields, replace
 

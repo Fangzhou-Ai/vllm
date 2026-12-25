@@ -516,6 +516,8 @@ class RunBuild:
     ar_coalesce: int = field(default=0, kw_only=True)
     # Overlap the packed K1 tail with reads of the activation tile.
     k1_stream: int = field(default=0, kw_only=True)
+    # Expand each packed K1 lane with two 16-bit shifts and byte selects.
+    k1_perm: int = field(default=0, kw_only=True)
     # Per-lane unsigned extrema for long K1/K2 tagged mailbox polls.
     tag_tree: int = field(default=0, kw_only=True)
     # C1: pair the K1 projections and prefetch the last BF16 chunks
@@ -594,6 +596,8 @@ class RunBuild:
             raise ValueError("KDA ar_coalesce must be 0 or 1")
         if self.k1_stream not in (0, 1):
             raise ValueError("KDA k1_stream must be 0 or 1")
+        if self.k1_perm not in (0, 1):
+            raise ValueError("KDA k1_perm must be 0 or 1")
         if self.tag_tree not in (0, 1):
             raise ValueError("KDA tag_tree must be 0 or 1")
         if self.ar_ahead not in (0, 1):
@@ -785,6 +789,13 @@ def use_k1_stream(key: RunBuild) -> bool:
         and use_ug_issue(key)
         and use_w2_fold(key)
     )
+
+
+def use_k1_perm(key: RunBuild) -> bool:
+    """Limit the permutation to non-writing streamed K1 joins."""
+    # On block writes, keeping the selectors live adds 202 scalar
+    # spills on gfx950 and slows down the entire joined kernel.
+    return bool(key.k1_perm and not key.bw and use_k1_stream(key))
 
 
 def use_early_union(key: RunBuild) -> bool:
@@ -1334,15 +1345,48 @@ def exact_frag(c, group, ops, i):
     return packed, sign, base, c["pack_column"], c["lane"]
 
 
-def exact_bf(ops, q):
+def _k1_permute(high, low, odd):
+    """Combine two 4-bit offsets with even or odd low bytes."""
+    # Shift the two halfwords separately so each upper byte holds
+    # only its nibble. A 32-bit shift would leak bits across lanes.
+    shifted = llvm.inline_asm(
+        T.i32,
+        [fx.Int32(high).ir_value()],
+        "v_pk_lshrrev_b16 $0, 4, $1 op_sel_hi:[0,1]",
+        "=v,v",
+        has_side_effects=False,
+    )
+    # Bytes 0..3 come from low and 4..7 from shifted. Select upper
+    # bytes 5 and 7 and interleave the matching pair of low bytes.
+    select = fx.Int32(0x07030501 if odd else 0x07020500)
+    return fx.Int32(
+        llvm.inline_asm(
+            T.i32,
+            [fx.Int32(shifted).ir_value(), fx.Int32(low).ir_value(), select.ir_value()],
+            "v_perm_b32 $0, $1, $2, $3",
+            "=v,v,v,s",
+            has_side_effects=False,
+        )
+    )
+
+
+def exact_bf(ops, q, perm=False):
     packed, sign, base, column, lane = ops
     a, b, d = [p[q] for p in packed]
-    vals = [
-        a & 0x0FFF0FFF,
-        b & 0x0FFF0FFF,
-        ((a >> 4) & 0x0F000F00) | (d & 0x00FF00FF),
-        ((b >> 4) & 0x0F000F00) | ((d >> 8) & 0x00FF00FF),
-    ]
+    if perm:
+        vals = [
+            a & 0x0FFF0FFF,
+            b & 0x0FFF0FFF,
+            _k1_permute(a, d, False),
+            _k1_permute(b, d, True),
+        ]
+    else:
+        vals = [
+            a & 0x0FFF0FFF,
+            b & 0x0FFF0FFF,
+            ((a >> 4) & 0x0F000F00) | (d & 0x00FF00FF),
+            ((b >> 4) & 0x0F000F00) | ((d >> 8) & 0x00FF00FF),
+        ]
     # Adding the base cannot carry across halves. The packer admits
     # only 12-bit differences and the original magnitudes fit 15 bits.
     si = fx.Int32(-2147450880)  # 0x80008000
@@ -1375,7 +1419,7 @@ def exact_decode(c, ops0, ops1, start, stop):
             raw = exact_frag(c, group, ops, i)
             ready = []
             for q in range(4):
-                v = exact_bf(raw, q).bitcast(fx.Int32)
+                v = exact_bf(raw, q, c.get("k1_perm", False)).bitcast(fx.Int32)
                 if i == 4:
                     fx.ptr_store(v, exact_staging(c, group, q))
                 else:
@@ -2834,7 +2878,9 @@ def build(key: RunBuild):
         + ("_rv1" if route_vote else "_rw1" if key.route_wave else "")
         + ("_dx1" if use_exit_regs(key) else "")
         + (
-            "_ks2"
+            "_ks3"
+            if use_k1_perm(key)
+            else "_ks2"
             if k1_stream
             else "_ac2"
             if ar_coalesce
@@ -2960,6 +3006,7 @@ def build(key: RunBuild):
             "pack_column": key.pack_column,
             "predecode": predecode,
             "k1_stream": k1_stream,
+            "k1_perm": use_k1_perm(key),
             "dma": env["xl"] + DMA_BASE // 4 if key.dma_in else None,
             "st_defer": bool(key.std),
             "kfast": key.kfast if L == 8 and key.state_len == 10 else 0,
