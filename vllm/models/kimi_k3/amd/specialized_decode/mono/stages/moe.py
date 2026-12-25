@@ -1594,7 +1594,7 @@ def ug_first_finish(c, task, last, first, cached):
     return out
 
 
-def ug_issue_loads(c, task, cached, direct):
+def ug_issue_loads(c, task, cached, direct, defer=False):
     slot = ug_slot(task)
     if direct is None:
         word = ug_word(c, slot, task, cached)
@@ -1621,6 +1621,8 @@ def ug_issue_loads(c, task, cached, direct):
             for i in range(7)
         ]
     rocdl.sched_barrier(0)
+    if defer:
+        return at, scale
     data = [fp4_tile_load(r, at, 0, W13_K, i, 0) for i in range(14)]
     rocdl.sched_barrier(0)
     return data + scale
@@ -1721,14 +1723,32 @@ def _ug_scale_byte(sw, pack, i, st, rg):
     return (sw[i // 2] >> ((st % 2) * 16 + (rg % 2) * 8)) & 0xFF, 0
 
 
+def ug_stream_loads(c, at, start, stop):
+    """Fence instruction placement only, without waiting for memory."""
+    r = rsrc(c["args"]["w13"])
+    rocdl.sched_barrier(0)
+    data = [fp4_tile_load(r, at, 0, W13_K, i, 0) for i in range(start, stop)]
+    rocdl.sched_barrier(0)
+    return data
+
+
 @traced
-def stage_ug(c, task, ops, latent=(), cached=None):
+def stage_ug(c, task, ops, latent=(), cached=None, next_task=None):
     """Pick tile task / 12, 32-column group task % 12: gate rows 32 g .. and up
     rows 384 + 32 g .. of the tile's expert (``ops``: ``ug_loads``) against its
     picks' MXFP4 latent rows (a lane's column a pick); SiTUv2; MXFP4 a 32-column
     group -> INTER / ISC of each pick. At ``few_rows`` the slot's tile is
     every token (a lane's column a token), its picks those with a ``kof``."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
+    # A burst of 14 successor reads can hold up the current wave's
+    # first MFMA. Issue eight now, four after eight MFMAs and the
+    # final two after the partial result reaches LDS. The last task
+    # has no successor and never issues a clamped load.
+    if const_expr(next_task is not None):
+        assert c["ug_epi"] and c["ug_issue"] == 2 and c["ug_scale"] == 1
+        assert cached is not None and W13_STEPS == 28
+        next_at, next_scale = ug_issue_loads(c, next_task, cached, None, defer=True)
+        pending = ug_stream_loads(c, next_at, 0, 8)
     rt = c["rt"]
     few = few_rows(s)
     if const_expr(c.get("ug_issue", 0)):
@@ -1783,6 +1803,8 @@ def stage_ug(c, task, ops, latent=(), cached=None):
         else:
             sq = c["latsc"] + (t * (LAT // 128) + h0)
     for i in range_constexpr(len(steps)):
+        if const_expr(next_task is not None and i == 8):
+            pending = pending + ug_stream_loads(c, next_at, 8, 12)
         st = steps[i]
         if const_expr(i < len(latent)):
             bw, sb = latent[i]
@@ -1823,6 +1845,8 @@ def stage_ug(c, task, ops, latent=(), cached=None):
         row = ((wave & 1) * 4 + (lane >> 4)) ^ (lane & 7)
         at = (wave >> 1) * 512 + (lane & 15) * 32 + row * 4
         fx.ptr_store(acc, red + at)
+        if const_expr(next_task is not None):
+            pending = pending + ug_stream_loads(c, next_at, 12, 14)
         gpu.barrier()
         # EXEC only masks complete half-waves. Every selected token
         # has all 32 lanes for permlane16_swap and the in-row DPPs.
@@ -1832,6 +1856,8 @@ def stage_ug(c, task, ops, latent=(), cached=None):
             uv = fx.Float32(0.0) + fx.ptr_load(base + 512) + fx.ptr_load(base + 1536)
             _ug_wave(c, gv, uv, tt, k, g, col, live)
         gpu.barrier()
+        if const_expr(next_task is not None):
+            return pending + next_scale
         return
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()

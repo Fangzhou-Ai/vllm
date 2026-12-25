@@ -1805,6 +1805,54 @@ def test_c1_w2_group_guards(monkeypatch):
     assert runs_mod._w2_mode(1, None) == 0
 
 
+def test_ug_stream_schedule(monkeypatch):
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
+
+    k = replace(
+        _w2_scale_base(),
+        stream_states=True,
+        k1_perm=1,
+        ug_scale=1,
+        w2_scale=1,
+        w2_group=1,
+        route_grid=1,
+        final_sync=1,
+    )
+    for nb in range(1, 9):
+        for sync in range(2):
+            case = replace(
+                k,
+                nblocks=nb,
+                final_sync=sync,
+                group_heads=int(nb <= 6),
+                snapshot=int(nb > 6),
+            )
+            expected = nb in ((4, 7, 8) if sync else (1, 2, 6))
+            assert run.use_ug_stream(case) == expected
+    assert not run.use_ug_stream(replace(k, k1_perm=0))
+    assert not run.use_ug_stream(replace(k, w2_group=0))
+    assert not run.use_ug_stream(replace(k, route_grid=0))
+    assert not run.use_ug_stream(replace(k, bw=1, final_sync=0))
+    assert not run.use_ug_stream(replace(k, ug_epi=0))
+    calls = []
+    monkeypatch.setattr(moe, "rsrc", lambda ptr: ptr)
+    monkeypatch.setattr(moe.rocdl, "sched_barrier", lambda mask: calls.append(mask))
+    monkeypatch.setattr(
+        moe,
+        "fp4_tile_load",
+        lambda *args: args,
+    )
+    ctx = {"args": {"w13": 1234}}
+    words = []
+    for lo, hi in ((0, 8), (8, 12), (12, 14)):
+        words.extend(moe.ug_stream_loads(ctx, 4096, lo, hi))
+    assert words == [(1234, 4096, 0, moe.W13_K, i, 0) for i in range(14)]
+    assert calls == [0] * 6
+
+
 def test_c1_w2_group_ownership_and_offsets():
     from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
 

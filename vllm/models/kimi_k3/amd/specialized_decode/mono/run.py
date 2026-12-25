@@ -866,6 +866,20 @@ def use_ug_epi(key: RunBuild) -> bool:
     )
 
 
+def use_ug_stream(key: RunBuild) -> bool:
+    """Interleave successor loads on the packed eight-row expert path."""
+    return bool(
+        key.route_grid == key.w2_group == key.ug_scale == key.w2_scale == 1
+        and use_ug_epi(key)
+        and use_k1_perm(key)
+        # Keep the original order where replay results varied by run order.
+        and (
+            (key.nblocks in (1, 2, 6) and key.final_sync == 0)
+            or (key.nblocks in (4, 7, 8) and key.final_sync == 1)
+        )
+    )
+
+
 def use_w2_five(key: RunBuild) -> bool:
     """Keep the original three slots for all other W2 streams."""
     return bool(key.w2_five and use_tag_tree(key) and use_early_union(key))
@@ -2164,8 +2178,11 @@ def k2_body(c, key):
         # loads the wave would retire in front of the next stage's first load)
         while task + BLOCKS < total:
             nxt = task + BLOCKS
-            ops_n = k2b.ug_loads(c, nxt, cached)
-            k2b.stage_ug(c, task, ops, latent, cached)
+            if const_expr(use_ug_stream(key)):
+                ops_n = k2b.stage_ug(c, task, ops, latent, cached, nxt)
+            else:
+                ops_n = k2b.ug_loads(c, nxt, cached)
+                k2b.stage_ug(c, task, ops, latent, cached)
             if const_expr(on):
                 if task < 3 * BLOCKS:
                     stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
@@ -3057,7 +3074,15 @@ def build(key: RunBuild):
         + ("_sdp1" if use_sd_pair(key) else "")
         + ("_aux" if key.snapshot else "")
         + (f"_en{key.ent}" if key.ent else "")
-        + ("_wg1" if key.w2_group else f"_hf{key.handoff}" if key.handoff else "")
+        + (
+            "_us2"
+            if use_ug_stream(key)
+            else "_wg1"
+            if key.w2_group
+            else f"_hf{key.handoff}"
+            if key.handoff
+            else ""
+        )
         + (f"_ln{lean_of(key)}" if lean_of(key) else "")
         + (f"_db{dbt_of(key)}" if dbt_of(key) else "")
         + (f"_xp{key.xpad}" if key.xpad else "")
