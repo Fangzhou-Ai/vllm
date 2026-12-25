@@ -896,9 +896,37 @@ def can_overlap_final(key: RunBuild) -> bool:
     )
 
 
+def grouped_route_grid(key: RunBuild) -> bool:
+    """These joins use eight router waves only with grouped W2."""
+    return key.nblocks in (1, 2) or (key.nblocks == 3 and key.bw == 1)
+
+
 def can_route_grid(key: RunBuild) -> bool:
-    """Match the non-writing WC1 joins. Overflow rereads all four RLOGP parts."""
+    """The overflow path needs all four router partials from every rank."""
+    if grouped_route_grid(key):
+        # The short joins have space in StageLds for a larger typed view.
+        # A shifted K1 input column has no effect on the router layout.
+        return bool(
+            key.w2_group
+            and can_pack_w2(key)
+            and key.stream_states
+            and key.kdr == key.tab == key.handoff == key.dma_in == 1
+            and not (key.snapshot or key.final_sync or key.ent or key.cflag or key.xnap)
+            and key.opt & k2.OPT_RLOG_PARTS
+            and key.tokens == key.qlen == 8
+            and key.tokens <= k2.SENT_ROWS
+            and (key.bw == 1 or use_k1_perm(key))
+        )
     return can_overlap_final(key) and k2.k2_rlogp(k2_key(key))
+
+
+def attn_vals_words(key: RunBuild) -> int:
+    """Space for AttnRes sources and the mutually exclusive router fallback."""
+    s = key.tokens
+    words = kda.vals_words(s, key.nblocks + 1, s * COLS * 4)
+    if key.route_grid:
+        words = max(words, k2b.R_PARTS * k2b.E)
+    return words
 
 
 def drain_before_final(bid, rank):
@@ -2833,7 +2861,7 @@ def build(key: RunBuild):
 
     @fx.struct
     class AttnLds:
-        vals: fx.Array[fx.Float32, kda.vals_words(s, ns, vextra), 16]
+        vals: fx.Array[fx.Float32, attn_vals_words(key), 16]
         dl: fx.Array[fx.Float32, s * COLS, 16]
 
     @fx.struct
@@ -2955,10 +2983,11 @@ def build(key: RunBuild):
         assert (BLOCKS, WAVES, TP_) == (256, 8, 8) and k2b.inter_lds(s)
     if key.route_grid:
         if not can_route_grid(key):
-            raise ValueError(
-                "KDA route_grid requires a non-writing WC1 join with RLOGP"
-            )
+            raise ValueError("KDA route_grid requires a compatible WC1 join with RLOGP")
         assert (s, L, TP_, THREADS, WAVES) == (8, 8, 8, 512, 8)
+        # Both the larger fallback and the delta fit below the K1 DMA
+        # region. EarlyLds already determines the size of this union.
+        assert lds_bytes(AttnLds) <= DMA_BASE <= lds_bytes(EarlyLds)
         assert (k2b.E, k2b.TOPK, k2b.R_PARTS) == (896, 16, 4)
         assert lds_bytes(RedF) >= (THREADS + WAVES) * 4
     if k1_stream:
@@ -3316,7 +3345,9 @@ def build(key: RunBuild):
             c["sd_nodrain"] = bool(key.opt & OPT_SD_NODRAIN)
             c["fin_one"] = bool(key.opt & k2.OPT_FIN_ONE) and s <= k2.SENT_ROWS
             c["front_only"] = False
-            rlogp = k2.k2_rlogp(kk2)
+            # On a short grid join the standalone K2 key sees only the
+            # original AttnRes allocation. The joined view holds every part.
+            rlogp = bool(key.route_grid) or k2.k2_rlogp(kk2)
             c["rlog_parts"] = rlogp
             if rlogp:
                 roff = k2.rlogp_offset()

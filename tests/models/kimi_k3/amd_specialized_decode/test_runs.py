@@ -1528,7 +1528,7 @@ def test_c1_route_grid_options(monkeypatch):
         k = replace(up, nblocks=nb, snapshot=int(nb >= 7))
         base = runs_mod._w2_options(k, True, None)
         assert bool(base[0].final_sync) == (nb in (4, 7, 8))
-        # NB1 and NB2 have fewer than 4 * 896 words for route_parts.
+        # Short joins require grouped W2 in addition to packed W2.
         assert run.can_route_grid(base[0]) == (nb >= 3)
         extra = [replace(base[0], route_grid=1)] if nb >= 3 else []
         assert runs_mod._w2_options(k, True, None, grid=True) == extra + base
@@ -1542,6 +1542,52 @@ def test_c1_route_grid_options(monkeypatch):
         assert runs_mod._w2_options(k, True, None, grid=True) == runs_mod._w2_options(
             k, True, None
         )
+
+
+@pytest.mark.parametrize(
+    "nb,write,column", [(1, 0, -1), (1, 0, 74), (2, 0, -1), (2, 1, -1), (3, 1, -1)]
+)
+def test_early_route_grid_options(nb, write, column, monkeypatch):
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer, run
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import peer
+
+    up = replace(
+        _w2_scale_base(),
+        nblocks=nb,
+        stream_states=True,
+        bw=write,
+        k1_perm=1,
+        ug_scale=1,
+        pack_column=column,
+    )
+    wc = replace(up, w2_scale=1)
+    grouped = replace(wc, w2_group=1)
+    grid = replace(grouped, route_grid=1)
+    assert layer.k2_rlogp(run.k2_key(wc)) == (nb >= 3)
+    assert not run.can_route_grid(wc) and run.can_route_grid(grouped)
+    assert run.attn_vals_words(wc) == 8 * (nb + 1) * 128
+    assert run.attn_vals_words(grid) == max(4 * 896, run.attn_vals_words(wc))
+    assert 4 * (run.attn_vals_words(grid) + 8 * 128) <= run.DMA_BASE
+    assert run.k1s_layout(grid) == run.k1s_layout(grouped)
+    assert run.entry_key(grid) == run.entry_key(grouped)
+    assert run.exit_build(grid) == run.exit_build(grouped)
+    assert runs_mod._w2_options(up, True, None, grid=True) == [wc]
+    assert runs_mod._w2_options(up, True, None, group=True) == [grouped, wc]
+    assert runs_mod._w2_options(up, True, None, grid=True, group=True) == [
+        grid,
+        grouped,
+        wc,
+    ]
+    assert runs_mod._w2_options(up, False, None, grid=True, group=True) == []
+    assert not run.can_route_grid(
+        replace(grouped, opt=grouped.opt & ~layer.OPT_RLOG_PARTS)
+    )
+    assert not run.can_route_grid(replace(grouped, stream_states=False))
+    assert not run.can_route_grid(replace(grouped, final_sync=1))
+    monkeypatch.setattr(peer, "tp_agree", lambda value, cpu: False)
+    assert runs_mod._w2_options(up, True, None, grid=True, group=True) == [grouped, wc]
 
 
 def test_route_grid_pairs():

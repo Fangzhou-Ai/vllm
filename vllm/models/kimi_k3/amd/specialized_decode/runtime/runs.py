@@ -1199,7 +1199,11 @@ def _w2_options(key, ready, cpu, *, grid=False, group=False):
         options.insert(0, replace(wc, final_sync=1))
     # This branch depends on the common startup decision. Check per-group
     # eligibility separately, including rank-local shifted input columns.
-    if grid and tp_agree(run.can_route_grid(wc), cpu):
+    if (
+        grid
+        and not run.grouped_route_grid(wc)
+        and tp_agree(run.can_route_grid(wc), cpu)
+    ):
         options.insert(0, replace(options[0], route_grid=1))
     # Add only the best agreed schedule with grouped issue. A failure
     # on any rank resumes the original grid, FINAL and WC1 fallback list.
@@ -1211,6 +1215,15 @@ def _w2_options(key, ready, cpu, *, grid=False, group=False):
     )
     if group and wc.ug_scale == 1 and use_group:
         options.insert(0, replace(options[0], w2_group=1))
+    # The short joins were qualified with grouped W2. Keep that choice
+    # on a grid compile failure, then fall back to ordinary packed W2.
+    if (
+        grid
+        and group
+        and run.grouped_route_grid(wc)
+        and tp_agree(run.can_route_grid(options[0]), cpu)
+    ):
+        options.insert(0, replace(options[0], route_grid=1))
     return options
 
 
