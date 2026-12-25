@@ -989,13 +989,22 @@ def can_premix(key: RunBuild) -> bool:
 
 
 def can_mx_input(key: RunBuild) -> bool:
-    """Only K1 consumers of premixed, native, untagged X may use the MX layout."""
+    """K1 reads native, untagged X from premix or a writing AttnRes join."""
+    if not (key.packed_input and key.dma_in and key.reorder):
+        return False
+    if not key.bw:
+        return bool(key.premix_at and can_premix(key))
+    # Block writes keep the regular prefix, snapshot and block update.
+    # Only the final normalized row uses the MX layout.
     return bool(
-        key.premix_at
-        and key.packed_input
-        and key.dma_in
-        and key.reorder
-        and can_premix(key)
+        key.join == 2
+        and key.ar_ahead
+        and not (key.premix_at or key.timeline or key.dbg)
+        and key.route_grid == key.w2_group == key.w2_scale == key.ug_scale == 1
+        and key.opt & k2.OPT_BATCH
+        and use_ar_coalesce(key)
+        and can_ar_ahead(key, write=True)
+        and can_route_grid(key)
     )
 
 
@@ -3234,7 +3243,7 @@ def build(key: RunBuild):
         fold_suffix = "_bs1"
     if key.mx_input:
         if not can_mx_input(key):
-            raise ValueError("KDA MXFP8 input requires the packed premix join")
+            raise ValueError("KDA MXFP8 input requires a compatible packed K1 join")
         assert (s, WAVES, kda.GEMV_TASKS, kda.PER_WAVE) == (8, 8, 393, 7)
     if key.premix_at:
         if not can_premix(key):
@@ -3312,7 +3321,9 @@ def build(key: RunBuild):
         + ("_aux" if key.snapshot else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (
-            f"_f{key.premix_at // 256:x}"
+            "_wx9"
+            if key.mx_input and key.bw
+            else f"_f{key.premix_at // 256:x}"
             if key.mx_input
             else f"_p{key.premix_at // 256:x}"
             if key.premix_at

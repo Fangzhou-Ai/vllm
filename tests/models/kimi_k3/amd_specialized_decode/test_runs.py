@@ -578,7 +578,8 @@ def test_premix_compile_fallback(monkeypatch, case):
         "ok",
     ],
 )
-def test_mx_input_exit_votes(monkeypatch, case):
+@pytest.mark.parametrize("write", [False, True])
+def test_mx_input_exit_votes(monkeypatch, case, write):
     from dataclasses import fields, replace
 
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
@@ -590,7 +591,8 @@ def test_mx_input_exit_votes(monkeypatch, case):
     runner.pull, runner.scratch = object(), torch.empty(1)
     runner.world, runner.dcp = 8, 2 if case == "dcp" else 1
     cpu = SimpleNamespace(size=lambda: 4 if case == "tp4" else 8)
-    base = replace(_w2_scale_base(), pack_column=78)
+    admit = case == "ok" or (write and case == "no_premix")
+    base = replace(_w2_scale_base(), pack_column=78, bw=int(write))
     head.key = replace(base, pack_column=-1 if case == "shift" else 78)
     head.join_key = replace(base, exit_pre=0, share_off=0)
     origin = head.packed_inputs = [object(), object(), object()]
@@ -613,8 +615,13 @@ def test_mx_input_exit_votes(monkeypatch, case):
         build_overrides(f.name for f in fields(run.RunBuild))
     for name in ("K31_FIRST_EXIT", "K31_FINAL_JOIN", "K31_K2_TILE"):
         monkeypatch.delenv(name, raising=False)
+    if write:
+        monkeypatch.setenv("K31_K2_TILE", "2")
+        monkeypatch.setenv("K31_AR_AHEAD", "1")
+        monkeypatch.setenv("K31_AR_WRITE", "1")
+        monkeypatch.setenv("K31_W13_SCALE", "0")
     monkeypatch.setattr(run, "k1s_bytes", lambda k: 512)
-    monkeypatch.setattr(run, "can_premix", lambda k: True)
+    monkeypatch.setattr(run, "can_premix", lambda k: not k.bw)
     monkeypatch.setattr(run, "can_mx_input", lambda k: case != "denied")
     calls = []
     staged = [
@@ -634,7 +641,7 @@ def test_mx_input_exit_votes(monkeypatch, case):
         return staged
 
     def agree(ok, group):
-        assert head.packed_inputs is origin or case == "ok"
+        assert head.packed_inputs is origin or admit
         return (
             ok
             and not (case == "peer_compile" and calls == [1])
@@ -646,7 +653,7 @@ def test_mx_input_exit_votes(monkeypatch, case):
     monkeypatch.setattr(runs_mod, "compile_run", compile_run)
     monkeypatch.setattr(mx_input, "pack_inputs", pack)
     runs_mod.configure_exits(runner, {4: head, 7: nxt}, cpu, ())
-    if case == "ok":
+    if admit:
         assert calls == [1, "pack"]
         assert head.packed_inputs is staged
         assert owner.tables.keep == before + [row.row.data for row in staged]
@@ -663,8 +670,8 @@ def test_mx_input_exit_votes(monkeypatch, case):
     assert head.exit_key == replace(
         base,
         share_off=0,
-        premix_at=0 if case == "no_premix" else 768,
-        mx_input=int(case == "ok"),
+        premix_at=0 if write or case == "no_premix" else 768,
+        mx_input=int(admit),
     )
 
 
@@ -2174,6 +2181,44 @@ def test_paired_pv_lane_order():
                     assert col + i not in got
                     got[col + i] = x
         assert got == {i: i for i in range(wave * 128, (wave + 1) * 128)}
+
+
+def test_mx_input_writes_keep_regular_attnres():
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    base = replace(
+        _w2_scale_base(),
+        stream_states=True,
+        k1_perm=1,
+        ug_scale=1,
+        w2_scale=1,
+        w2_group=1,
+        route_grid=1,
+        bw=1,
+    )
+    for nb in range(2, 9):
+        key = replace(base, nblocks=nb, snapshot=int(nb >= 7))
+        for column in (-1, 106 if nb == 4 else 122):
+            k = replace(key, pack_column=column)
+            assert not run.can_premix(k)
+            assert run.can_mx_input(k)
+            mx = replace(k, mx_input=1)
+            assert not mx.premix_at
+            assert run.k1s_layout(mx) == run.k1s_layout(k)
+            assert run.entry_key(mx) == run.entry_key(k)
+            assert run.exit_build(mx) == run.exit_build(k)
+    assert run.can_mx_input(replace(base, nblocks=7, snapshot=0))
+    for bad in (
+        replace(base, premix_at=256),
+        replace(base, ar_ahead=0),
+        replace(base, route_grid=0),
+        replace(base, bw=0),
+        replace(base, packed_input=False),
+        replace(base, join=1),
+    ):
+        assert not run.can_mx_input(bad)
 
 
 def test_premix_reservation_and_schedule():

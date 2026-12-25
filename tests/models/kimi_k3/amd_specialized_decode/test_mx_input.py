@@ -40,7 +40,7 @@ def test_mx_input_lanes():
         assert not mx._pack_part(src, dst, sc)
 
 
-@pytest.mark.parametrize("column", [-1, 78])
+@pytest.mark.parametrize("column", [-1, 78, 106, 122])
 def test_mx_input_descriptor(column):
     assert mx.PREFIX_BYTES == 74_651_136
     assert mx.PAYLOAD_BYTES == 45_072_384
@@ -67,7 +67,11 @@ def test_mx_input_descriptor(column):
         # The actual small value rounds to 0. Adding the BF16 column bias
         # to the original would silently corrupt the MX projection.
         assert weight[0, column] == 2.0**-32
-        assert fp.view(393, 7, 8, 2, 4, 16, 16)[0, 0, 0, 0, 2, 0, 14] == 0
+        group, lane = divmod(column, 32)
+        assert (
+            fp.view(393, 7, 8, 2, 4, 16, 16)[0, 0, 0, lane // 16, group, 0, lane % 16]
+            == 0
+        )
     with pytest.raises(RuntimeError, match="column"):
         x.for_weight(weight, 1)
     with pytest.raises(RuntimeError, match="projection"):

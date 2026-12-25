@@ -51,12 +51,18 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.debug import (
     stamp_begin,
     stamp_flush,
 )
+from vllm.models.kimi_k3.amd.specialized_decode.mono.common.mx import (
+    clamp_fp8,
+    code_ceil,
+    rcp_pow2,
+)
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     CM_DEV,
     CM_NT,
     bf_hi,
     bf_lo,
     butterfly,
+    fp8_pack4,
     hw_exp2,
     hw_rsq,
     lane_gather,
@@ -502,10 +508,26 @@ def ahead_read(k, lane):
 
 
 @traced
+def store_mx_x(xbuf, task, t, cc, y):
+    # Each active lane owns four consecutive elements. An eight-lane
+    # partition shares a single power-of-two scale for its 32 columns.
+    high = fx.max(fx.max(abs(y[0]), abs(y[1])), fx.max(abs(y[2]), abs(y[3])))
+    high = butterfly(high, (4, 2, 1), fx.max)
+    code = fx.min(code_ceil(high * fx.Float32(1.0 / 448.0)), fx.Int32(253))
+    inv = rcp_pow2(code)
+    xbyte = fp8_pack4(*[clamp_fp8(el * inv) for el in y])
+    row = task * 32 + (cc // 32) * 8 + t
+    bo.buffer_store(xbyte, rsrc(xbuf), row * 8 + (cc % 32) // 4, cache_modifier=CM_DEV)
+    if cc % 32 == 0:
+        bo.buffer_store(code, rsrc(xbuf), 14336 + row, cache_modifier=CM_DEV)
+
+
+@traced
 def stage_mix(c, task, hold=None):
     """Columns 128 task ..: the softmax mix of the sources (4 columns a thread,
     16 tokens a round), its sum of squares (MSQ), every slice's -> rstd, then
-    bf16 x = mixed rstd w -> the plain x rows, and the slice's XRDY flag."""
+    x = mixed rstd w -> the normalized rows, and the slice's XRDY flag."""
+    mx_in = c.get("mx_in", False) if hold is not None else False
     coalesce = c.get("ar_coalesce", False) if hold is not None else False
     split = c.get("moment_poll", False) if coalesce else False
     s, ns, tid, lane, red = c["S"], c["NS"], c["tid"], c["lane"], c["red"]
@@ -605,17 +627,23 @@ def stage_mix(c, task, hold=None):
         for g in range_constexpr(1, 8):
             tot = tot + fx.ptr_load(red + (MSQ0 + g * s + t))
         r = hw_rsq(tot * fx.Float32(1.0 / HIDDEN) + fx.Float32(c["out_eps"]))
-        xw = bf4_words([mixed[j] * r * wn[j] for j in range(4)])
-        if mine:
-            if const_expr(native):
-                at = native_ix(task, t, cc) // 2
-            else:
-                at = (t * HIDDEN + c0 + cc) // 2
-            if const_expr(tag_x):
-                # K2 (``layer.OPT_TAG_X``): the rows also as tagged pairs,
-                # which the router and latent GEMVs poll (no XRDY wait)
-                c["put_words"](c["xt"], at, [xw[0], xw[1]])
-            bo.buffer_store(xw, rsrc(c["xbuf"]), at, cache_modifier=CM_DEV)
+        if const_expr(mx_in):
+            assert native and not tag_x and s == 8 and QC == 32
+            if mine:
+                y = [mixed[j] * r * wn[j] for j in range(4)]
+                store_mx_x(c["xbuf"], task, t, cc, y)
+        else:
+            xw = bf4_words([mixed[j] * r * wn[j] for j in range(4)])
+            if mine:
+                if const_expr(native):
+                    at = native_ix(task, t, cc) // 2
+                else:
+                    at = (t * HIDDEN + c0 + cc) // 2
+                if const_expr(tag_x):
+                    # K2 (``layer.OPT_TAG_X``): the rows also as tagged pairs,
+                    # which the router and latent GEMVs poll (no XRDY wait)
+                    c["put_words"](c["xt"], at, [xw[0], xw[1]])
+                bo.buffer_store(xw, rsrc(c["xbuf"]), at, cache_modifier=CM_DEV)
     publish(c["put"], c["xrdy"], task * xp, fx.Int32(1), tid == 0)
     gpu.barrier()
 

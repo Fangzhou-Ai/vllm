@@ -1306,7 +1306,7 @@ def configure_exits(runner, by, cpu, aux):
         os.getenv("K31_ROUTE_GRID") == "1" and cpu is not None and cpu.size() == 8, cpu
     )
     premix = tp_agree(os.getenv("K31_AR_PREMIX") == "1", cpu)
-    mx = premix and tp_agree(
+    mx = (premix or write) and tp_agree(
         os.getenv("K31_K1_MXFP8") == "1"
         and cpu is not None
         and cpu.size() == 8
@@ -1315,6 +1315,7 @@ def configure_exits(runner, by, cpu, aux):
         cpu,
     )
     mx_groups: list[int] = []
+    mx_writes: list[int] = []
     premixed: list[int] = []
     gridded: list[int] = []
     down_packed: list[int] = []
@@ -1442,16 +1443,21 @@ def configure_exits(runner, by, cpu, aux):
             at = _premix_at(run, head, options[0], runner.scratch.device)
             if tp_agree(bool(at), cpu):
                 options.insert(0, replace(options[0], premix_at=at))
-                if mx and tp_agree(
-                    head.packed_inputs is not None
-                    and head.key.packed_input
-                    and head.key.pack_column == options[0].pack_column
-                    and head.table_rows is None
-                    and head.exit_key is None
-                    and run.can_mx_input(options[0]),
-                    cpu,
-                ):
-                    options.insert(0, replace(options[0], mx_input=1))
+        if (
+            mx
+            and not first
+            and tp_agree(
+                (bool(options[0].premix_at) or (write and options[0].bw == 1))
+                and run.can_mx_input(options[0])
+                and head.packed_inputs is not None
+                and head.key.packed_input
+                and head.key.pack_column == options[0].pack_column
+                and head.table_rows is None
+                and head.exit_key is None,
+                cpu,
+            )
+        ):
+            options.insert(0, replace(options[0], mx_input=1))
         for option in options:
             if option not in compiled:
                 try:
@@ -1478,6 +1484,8 @@ def configure_exits(runner, by, cpu, aux):
                     head.packed_inputs = prepared
                     head.owner.tables.keep.extend(p.row.data for p in prepared)
                     mx_groups.append(i - 1)
+                    if option.bw:
+                        mx_writes.append(i - 1)
                 head.w13_scales = scales if option.ug_scale else None
                 if head.w13_scales is not None:
                     # A graph can retain descriptor addresses after recapture.
@@ -1520,6 +1528,8 @@ def configure_exits(runner, by, cpu, aux):
             3 * len(mx_groups) * EXTRA_BYTES / 2**30,
             mx_groups,
         )
+        if write:
+            logger.info("K31_K1_MXFP8=1 block-write groups %s", mx_writes)
     if premix:
         logger.info("K31_AR_PREMIX=1 enabled on DSA groups %s", premixed)
     if mode:
