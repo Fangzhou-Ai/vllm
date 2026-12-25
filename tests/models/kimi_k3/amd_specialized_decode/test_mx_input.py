@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU storage and identity checks for the optional TP8 MXFP8 K1 descriptor."""
+"""CPU storage and identity checks for the optional TP8 MXFP8 descriptors."""
 
 from types import SimpleNamespace
 
@@ -138,3 +138,83 @@ def test_mx_input_staging(monkeypatch):
     with pytest.raises(ValueError, match="Non-finite"):
         mx.pack_inputs(head, device)
     assert head.packed_inputs is rows
+
+
+@pytest.mark.parametrize("up", [True, False])
+def test_mx_up_layout(up):
+    """BF16 prefix, two E4M3 lane halves, and the two scale encodings."""
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.mx_up import _pack
+
+    n = 3584 if up else 768
+    rng = torch.Generator().manual_seed(638)
+    w = torch.randn(16, n, generator=rng).bfloat16()
+    gain = torch.randn(n, generator=rng).bfloat16() if up else None
+    w[0, :32] = 0
+    w[-1, -1] = -0.0
+    block = torch.empty(3 * w.numel() + n // 2 * (1 if up else 4), dtype=torch.uint8)
+    valid = torch.tensor(True)
+    _pack(w, block, valid, gain)
+    assert valid
+    assert torch.equal(block[: w.nbytes], w.view(torch.uint8).flatten())
+
+    raw = w.float() * gain.float() if gain is not None else w.float()
+    x = raw.view(16, n // 128, 4, 32)
+    m, e = torch.frexp(x.abs().amax(-1))
+    ex = torch.where(m == 0, -126, e - 9 + (m > 0.875))
+    sc = block[3 * w.numel() :]
+    if up:
+        sc = sc.view(7, 4, 16, 4).permute(2, 0, 3, 1).reshape_as(ex)
+    else:
+        sc = sc.view(torch.int32).view(6, 4, 16).permute(2, 0, 1)
+    assert torch.equal(sc, ex + 127)
+    fp = torch.ldexp(x, -ex.unsqueeze(-1)).to(torch.float8_e4m3fn)
+    got = block[w.nbytes : 3 * w.numel()].view(n // 128, 2, 4, 16, 16)
+    assert torch.equal(got.permute(3, 0, 1, 2, 4).reshape_as(fp), fp.view(torch.uint8))
+    w[0, 0] = float("inf")
+    _pack(w, block, valid, gain)
+    assert not valid
+
+
+@pytest.mark.parametrize("mode", [1, 2])
+def test_mx_up_storage(mode):
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.mx_up import (
+        MXUp,
+        _up_shard,
+    )
+
+    full = torch.zeros(7168, 3584, dtype=torch.bfloat16)
+    up = _up_shard(full, 7, False)
+    assert up.data_ptr() == full[7 * 896].data_ptr()
+    assert _up_shard(up, 7, True) is up
+    gain = torch.ones(3584, dtype=up.dtype)
+    down = torch.zeros(7168, 768, dtype=up.dtype)
+    inputs = (up, gain) if mode == 1 else (up, gain, down)
+    packed = MXUp.pack(39, (inputs,) * 4, up.device, mode)
+    width = 9734144 + (17203200 if mode >= 2 else 0)
+    assert packed.data.shape == (4, width)
+    assert packed.data.data_ptr() % 256 == 0
+    at = ("slot", "skip_k1", "w_up", "ln_w", "w_sd").index
+    rows = [
+        [39 + j, int(j == 0), up.data_ptr(), gain.data_ptr(), down.data_ptr()]
+        for j in range(4)
+    ]
+    copies = [row.copy() for row in rows]
+    packed.redirect(copies, mode, at)
+    for i, row in enumerate(copies):
+        addr = packed.data.data_ptr() + i * width
+        assert row[2:] == [
+            addr,
+            gain.data_ptr(),
+            addr + 9734144 if mode >= 2 else down.data_ptr(),
+        ]
+    with pytest.raises(RuntimeError, match="layout changed"):
+        packed.redirect(rows, 1 if mode >= 2 else 2, at)
+    # A late-row mismatch must leave even the earlier descriptors unchanged.
+    rows[-1][at("ln_w")] = 0
+    with pytest.raises(RuntimeError, match="layout changed"):
+        packed.redirect(rows, mode, at)
+    rows[-1][at("ln_w")] = gain.data_ptr()
+    assert all(row[2] == up.data_ptr() and row[4] == down.data_ptr() for row in rows)
+    gain.zero_()
+    with pytest.raises(RuntimeError, match="layout changed"):
+        packed.redirect(rows, mode, at)

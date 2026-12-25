@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.decode import Step
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import WholeLayer
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.mx_input import MXInput
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.mx_up import MXUp
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import K2Tiles
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.w2_scale import W2Scales
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.w13_scale import W13Scales
@@ -80,6 +81,7 @@ _NOT_OVERRIDABLE = frozenset(
         "premix_at",
         "mx_input",
         "mx_gate",
+        "up_front",
         "ar_ahead",
         "final_join",
         "dense_first",
@@ -502,6 +504,10 @@ class PendingExit(NamedTuple):
                 if self.head.k2_tiles is None:
                     raise RuntimeError("Missing K2 tiles for the joined exit")
                 rows = self.head.k2_tiles.rows(rows, mx_gate=bool(key.mx_gate))
+                if key.up_front:
+                    if self.head.mx_up is None:
+                        raise RuntimeError("Missing joined K2 MX up weights")
+                    self.head.mx_up.redirect(rows, key.up_front, run.ROW_FIELDS.index)
                 if key.ug_scale:
                     scales = self.head.w13_scales
                     if scales is None:
@@ -534,6 +540,7 @@ class KdaRun:
         self.packed_inputs: list[PackedInput] | list[MXInput] | None = None
         self.join_key = None
         self.k2_tiles: K2Tiles | None = None
+        self.mx_up: MXUp | None = None
         self.w13_scales: W13Scales | None = None
         self.w2_scales: W2Scales | None = None
         self.exit_key = None
@@ -1280,6 +1287,7 @@ def configure_exits(runner, by, cpu, aux):
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import K2Tiles
 
     from .mx_input import EXTRA_BYTES, pack_inputs
+    from .mx_up import MXUp
     from .tiled import MX_GROUP_BYTES
     from .w2_scale import W2Scales
     from .w13_scale import W13Scales, agreed_mode
@@ -1317,6 +1325,9 @@ def configure_exits(runner, by, cpu, aux):
         cpu,
     )
     gate = mx and tp_agree(os.getenv("K31_K2_MXFP8") == "1", cpu)
+    up = gate and premix and tp_agree(os.getenv("K31_UP_MXFP8") == "1", cpu)
+    up_groups: list[tuple[int, int]] = []
+    up_bytes = 0
     gate_groups: list[int] = []
     mx_groups: list[int] = []
     mx_writes: list[int] = []
@@ -1466,6 +1477,14 @@ def configure_exits(runner, by, cpu, aux):
                 tiles is not None and run.can_mx_gate(options[0]), cpu
             ):
                 options.insert(0, replace(options[0], mx_gate=1))
+                if up:
+                    # A shifted column can be local to one rank. Only insert
+                    # an option if all eight ranks agree on the same schedule.
+                    mode_up = 2 if options[0].nblocks in (4, 8) else 0
+                    candidate = replace(options[0], up_front=mode_up)
+                    common = tp_min(mode_up if run.can_mx_up(candidate) else 0, cpu)
+                    if common and tp_agree(mode_up == common, cpu):
+                        options.insert(0, candidate)
         for option in options:
             if option not in compiled:
                 try:
@@ -1477,6 +1496,17 @@ def configure_exits(runner, by, cpu, aux):
                     )
                     compiled[option] = False
             if tp_agree(compiled[option], cpu):
+                packed_up = None
+                if option.up_front:
+                    try:
+                        packed_up = MXUp.prepare(
+                            layers, runner.rank, runner.scratch.device, option.up_front
+                        )
+                    except Exception as exc:
+                        logger.warning("K2 MX up setup failed at layer %d (%s)", i, exc)
+                    if not tp_agree(packed_up is not None, cpu):
+                        del packed_up
+                        continue
                 candidate_tiles = tiles
                 if option.mx_gate:
                     # Keep the original tiles intact until the K1 and K2
@@ -1488,7 +1518,7 @@ def configure_exits(runner, by, cpu, aux):
                     except Exception as exc:
                         logger.warning("K2 MX setup failed at layer %d (%s)", i, exc)
                     if not tp_agree(candidate_tiles is not None, cpu):
-                        del candidate_tiles
+                        del candidate_tiles, packed_up
                         continue
                 if option.mx_input:
                     # Do not change a descriptor until all three allocations
@@ -1499,7 +1529,7 @@ def configure_exits(runner, by, cpu, aux):
                     except Exception as exc:
                         logger.warning("K1 MX setup failed at layer %d (%s)", i, exc)
                     if not tp_agree(prepared is not None, cpu):
-                        del prepared, candidate_tiles
+                        del prepared, candidate_tiles, packed_up
                         continue
                     assert prepared is not None
                     head.packed_inputs = prepared
@@ -1526,6 +1556,11 @@ def configure_exits(runner, by, cpu, aux):
                     grouped.append(i - 1)
                 if option.route_grid:
                     gridded.append(i - 1)
+                head.mx_up = packed_up
+                if packed_up is not None:
+                    head.owner.tables.keep.append(packed_up.data)
+                    up_bytes += packed_up.data.nbytes
+                    up_groups.append((i - 1, packed_up.mode))
                 head.k2_tiles = candidate_tiles if option.k2tile else None
                 if option.mx_gate:
                     assert head.k2_tiles is not None
@@ -1551,6 +1586,12 @@ def configure_exits(runner, by, cpu, aux):
     from .final import configure_final
 
     configure_final(runner, by, cpu, aux)
+    if up:
+        logger.info(
+            "K31_UP_MXFP8=1 added %.3f GiB per rank for (DSA, mode) %s",
+            up_bytes / 2**30,
+            up_groups,
+        )
     if gate:
         logger.info(
             "K31_K2_MXFP8=1 added %.3f GiB per rank for DSA groups %s",

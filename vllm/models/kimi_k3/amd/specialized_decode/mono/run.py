@@ -563,6 +563,7 @@ class RunBuild:
     mx_input: int = field(default=0, kw_only=True)
     # Private tiled K2 descriptors with an MXFP8 suffix.
     mx_gate: int = field(default=0, kw_only=True)
+    up_front: int = field(default=0, kw_only=True)
     # Restrict the W13 epilogue to complete active 32-lane token groups.
     ug_epi: int = field(default=0, kw_only=True)
     # Keep up to five W2 experts in flight per wave on the same C1 join.
@@ -653,6 +654,8 @@ class RunBuild:
             raise ValueError("KDA mx_input must be 0 or 1")
         if type(self.mx_gate) is not int or self.mx_gate not in (0, 1):
             raise ValueError("KDA mx_gate must be 0 or 1")
+        if type(self.up_front) is not int or self.up_front not in (0, 1, 2):
+            raise ValueError("KDA up_front must be 0, 1 or 2")
         if self.ug_epi not in (0, 1):
             raise ValueError("KDA ug_epi must be 0 or 1")
         if self.w2_five not in (0, 1):
@@ -1059,6 +1062,25 @@ def mx_schedule(key: RunBuild) -> int:
     if key.ohold or key.cflag or key.tail or key.ent:
         return 0
     return key.nblocks
+
+
+def can_mx_up(key: RunBuild) -> bool:
+    """The MX projection reuses the eighth, unused 256 KiB premix slot."""
+    return bool(
+        key.up_front in (1, 2)
+        and mx_schedule(key)
+        and key.pack_column == -1
+        and key.exit_pre
+        and not (key.final_join or key.dense_first or key.late or key.tail)
+        and key.opt & k2.OPT_H_LATE
+        and key.opt & k2.OPT_SENT_LATR
+        and k2.latr4_enabled(key.tokens, key.opt)
+        and key.opt & k2.OPT_SENT_FINAL
+        and key.opt & k2.OPT_FIN_ONE
+        and use_sd_pair(key)
+        and use_lat_pair(key)
+        and k2.k2_sent(k2_key(key))
+    )
 
 
 def use_paired_pv(key: RunBuild) -> bool:
@@ -2553,7 +2575,10 @@ def k2_body(c, key):
     if const_expr(key.tail):
         pass
     elif const_expr(use_sd_pair(key)):
-        k2b.sd_two_jobs(c, bid, a["w_sd"])
+        if const_expr(key.up_front >= 2):
+            k2b.us_remote(c, bid)
+        else:
+            k2b.sd_two_jobs(c, bid, a["w_sd"])
     elif const_expr(key.opt & k2.OPT_SDOWN_FIRST):
         k2b.run_sdown_first(c, bid, a["w_sd"])
         k2b.run_sdown_rest(c, bid, a["w_sd"])
@@ -3347,6 +3372,12 @@ def build(key: RunBuild):
         assert gemv.token_tiles(s) == [(0, 8)]
         assert key.omap and k2.m1b.GROWS == k2a.OK
         assert (k2a.OK, k2.OTASKS, omap_of(96)) == (1536, 448, (96, 160, 3))
+    if key.up_front:
+        if not can_mx_up(key):
+            raise ValueError("MX latent up requires a paired eight-row MX projection")
+        assert (s, L, THREADS, WAVES, NA, MAX_LAYERS) == (8, 8, 512, 8, 56, 8)
+        assert (k2b.LAT, k2b.UP_TASKS, k2b.up_splits(s)) == (3584, 56, 1)
+        assert premix.STRIDE == 4 * 65536
     prestate = use_prestate(key)
     if prestate:
         assert (s, L, NA, NH, NVCH, VCH, kda.HD) == (8, 8, 56, 12, 8, 16, 128)
@@ -3450,7 +3481,9 @@ def build(key: RunBuild):
         + ("_aux" if key.snapshot else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (
-            "_zw2"
+            f"_u{key.up_front}j{key.premix_at // 256:x}"
+            if key.up_front
+            else "_zw2"
             if key.bw and key.mx_gate
             else f"_j{key.premix_at // 256:x}"
             if mx_schedule(key)
@@ -3773,6 +3806,15 @@ def build(key: RunBuild):
             c["pack_down"] = k2.pack_down_enabled(s, key.opt)
             c["k2tile"] = key.k2tile
             c["mx_gate"] = key.mx_gate
+            if key.up_front:
+                c["up_front"] = key.up_front
+                # Four 64 KiB panels in premix slot 7, one per layer.
+                # Bytes 0..32255 hold latent FP8 data and scales, followed
+                # by generation words at 32768 and H at 40960..47871.
+                c["uf_panel"] = k1s + fx.Int64(
+                    key.premix_at + 7 * premix.STRIDE + li * 65536
+                )
+                c["uf_ready"] = sreg(c["uf_panel"], 32768, "lnrdy")
             c["route_wave"] = key.route_wave
             c["route_vote"] = route_vote
             c["route_radix"] = route_radix

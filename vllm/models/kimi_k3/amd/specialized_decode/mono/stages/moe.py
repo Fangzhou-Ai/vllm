@@ -59,8 +59,11 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.mx import (
     FP4,
     FP8,
     UNIT_SCALE,
+    clamp_fp8,
+    code_ceil,
     fp4_tile_load,
     mfma_scaled,
+    rcp_pow2,
     scale_index,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
@@ -74,9 +77,11 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     bf_lo,
     block_excl_scan,
     butterfly,
+    fp8_pack4,
     hw_exp2,
     hw_rcp,
     hw_rsq,
+    lane_gather,
     lanes_below,
     ordered_sum,
     popcount,
@@ -2664,6 +2669,9 @@ def down_fold(c, rgd):
 # ---------------------------------------------------------------- shared down
 @traced
 def stage_h(c, t):
+    if const_expr(c.get("up_front", 0) >= 2):
+        us_h(c, t)
+        return
     """Token t's shared h = SiTU(g, u) (vLLM's situ_and_mul, bf16) of SGU, once
     -> H; a thread a column pair, its polls in one batch."""
     tid = c["tid"]
@@ -2940,6 +2948,263 @@ def run_sdown_plain(c, bid, w_sd):
 
 
 # ---------------------------------------------------------------- lnorm / up / reduce
+@traced
+def uf_store(c, vals, t, wave, lane, chunk):
+    # The 16 lanes of one 128-column chunk form four contiguous groups.
+    hi = [fx.max(abs(vals[2 * j]), abs(vals[2 * j + 1])) for j in range(4)]
+    peak = fx.max(fx.max(hi[0], hi[1]), fx.max(hi[2], hi[3]))
+    peak = butterfly(peak, (2, 1), fx.max)
+    code = fx.min(code_ceil(peak * fx.Float32(1.0 / 448.0)), fx.Int32(253))
+    inv = rcp_pow2(code)
+    data = [
+        fp8_pack4(*[clamp_fp8(vals[4 * q + i] * inv) for i in range(4)])
+        for q in range(2)
+    ]
+    group = chunk * 32 + ((lane // 4) % 4) * 8 + t
+    ptr = rsrc(c["uf_panel"])
+    bo.buffer_store(
+        fx.Vector.from_elements(data, fx.Int32),
+        ptr,
+        chunk * 256 + ((lane % 16) // 2) * 32 + t * 4 + (lane % 2) * 2,
+        cache_modifier=CM_DEV,
+    )
+    if lane % 4 == 0:
+        bo.buffer_store(code, ptr, 7168 + group, cache_modifier=CM_DEV)
+
+
+def uf_vector(desc, at, cm):
+    return fx.Vector(
+        bo.buffer_load(desc, at, vec_width=4, dtype=T.i32, cache_modifier=cm)
+    )
+
+
+@traced
+def us_h(c, t):
+    """Publish a 6x128 MX activation after the original SiTU BF16 round."""
+    tid = c["tid"]
+    if tid < 384:
+        got = c["poll"](
+            [(c["sgu"], t * SI + tid, 1), (c["sgu"], t * SI + 384 + tid, 1)]
+        )
+        gu, up = got[0][0], got[1][0]
+        a = bf16_round(situ_vllm(bf_lo(gu), bf_lo(up)))
+        b = bf16_round(situ_vllm(bf_hi(gu), bf_hi(up)))
+        peak = butterfly(fx.max(abs(a), abs(b)), (8, 4, 2, 1), fx.max)
+        code = fx.min(code_ceil(peak * fx.Float32(1.0 / 448.0)), fx.Int32(253))
+        inv = rcp_pow2(code)
+        a, b = clamp_fp8(a * inv), clamp_fp8(b * inv)
+        packed = fp8_pack4(a, b, xshfl(a, 1), xshfl(b, 1))
+        p = rsrc(c["uf_panel"])
+        if (tid & 1) == 0:
+            # GFX950 FP8 data K=16*g and K=64+16*g. A distinct lane
+            # supplies the group scale, at K=32*g.
+            at = (tid // 8) * 32 + t * 4 + (tid % 8) // 2
+            bo.buffer_store(packed, p, 10240 + at, cache_modifier=CM_DEV)
+        if (tid & 15) == 0:
+            bo.buffer_store(code, p, 11776 + (tid // 16) * 8 + t, cache_modifier=CM_DEV)
+    publish(c["put"], c["uf_ready"], t, fx.Int32(1), tid == 0)
+    gpu.barrier()
+
+
+def us_load_w(c, job, step):
+    lane = c["lane"]
+    w = rsrc(c["args"]["w_sd"])
+    base = 7168 * 768 // 2
+    tile = job * 6 + step
+    data = [
+        uf_vector(w, base + tile * 512 + lane * 4 + q * 256, CM_NT) for q in range(2)
+    ]
+    sc = fx.Int32(
+        bo.buffer_load(
+            w,
+            base + 448 * 6 * 512 + tile * 64 + lane,
+            vec_width=1,
+            dtype=T.i32,
+            cache_modifier=CM_NT,
+        )
+    )
+    return data, sc
+
+
+def us_load_h(c, step):
+    lane = c["lane"]
+    p = rsrc(c["uf_panel"])
+    row = (lane // 16) * 8 + lane % 8
+    data = [
+        uf_vector(p, 10240 + step * 256 + row * 4 + 128 * q, CM_DEV) for q in range(2)
+    ]
+    sc = fx.Int32(
+        bo.buffer_load(
+            p, 11776 + step * 32 + row, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
+        )
+    )
+    return data, sc
+
+
+def us_mx(w, h, acc):
+    a = fx.Vector.from_elements([x[j] for x in w[0] for j in range(4)], fx.Int32)
+    b = fx.Vector.from_elements([x[j] for x in h[0] for j in range(4)], fx.Int32)
+    return mfma_scaled(a, b, acc, w[1], h[1], FP8, FP8, 0, 0)
+
+
+@traced
+def us_owner(c, job):
+    # This wave has no latent work. Compute all six chunks of its own
+    # shared row, then reindex a 16x8 tile to FINAL's 8 pairs per token.
+    lane = c["lane"]
+    weights = [us_load_w(c, job, i) for i in range(6)]
+    c["poll"]([(c["uf_ready"], lane % 8, 1)])
+    llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
+    operands = [us_load_h(c, i) for i in range(6)]
+    acc = fx.Vector.filled(4, 0.0, fx.Float32)
+    for i in range_constexpr(6):
+        acc = us_mx(weights[i], operands[i], acc)
+    src = (lane % 8 // 2) * 16 + lane // 8
+    a = lane_gather(bf16_pair(acc[0], acc[1]).bitcast(fx.Int32), src)
+    b = lane_gather(bf16_pair(acc[2], acc[3]).bitcast(fx.Int32), src)
+    return ((lane & 1) == 0).select(a, b)
+
+
+@traced
+def us_remote_pair(c, j):
+    """Six shared partial waves, then waves 0 and 1 write both jobs."""
+    wave, lane, red = c["wave"], c["lane"], c["red"]
+    if wave < 6:
+        w0 = us_load_w(c, j, wave)
+        w1 = us_load_w(c, j + 1, wave)
+        c["poll"]([(c["uf_ready"], lane % 8, 1)])
+        llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
+        h = us_load_h(c, wave)
+        v0 = us_mx(w0, h, fx.Vector.filled(4, 0.0, fx.Float32))
+        v1 = us_mx(w1, h, fx.Vector.filled(4, 0.0, fx.Float32))
+        if lane % 16 < 8:
+            fx.ptr_store(v0, red + c["tid"] * 4)
+            fx.ptr_store(v1, red + c["tid"] * 4 + 32)
+    gpu.barrier()
+    if wave < 2:
+        tt = lane // 8
+        rp = lane % 8
+        p = red + wave * 32
+        lo = row_sum(p, 2 * rp, tt, waves=range(6))
+        hi = row_sum(p, 2 * rp + 1, tt, waves=range(6))
+        si = sent_ix(c["rank"], (j + wave) * 16 + 2 * rp, tt, 8, HIDDEN)
+        word = sent_word(bf16_pair(lo, hi))
+        for peer in range_constexpr(TP):
+            put_sent(c["finals_peer"][peer], si, word)
+    gpu.barrier()
+
+
+@traced
+def us_remote(c, bid):
+    # 448 total jobs minus 56 local -> 196 pairs. 160 after W2, 32
+    # early and four additional early. Even base, no pair crosses 448.
+    if bid >= 64:
+        task = (bid >= 224).select(bid - 224, bid - 32)
+        while task < 196:
+            j = ((c["rank"] + 1) * 56 + task * 2) % 448
+            us_remote_pair(c, j)
+            task = task + 192
+
+
+@traced
+def uf_up(c, j):
+    # Seven 512-column fragments. Wave 0 receives the FP32 row
+    # multiplier and shared output, then performs the original FINAL.
+    lane, wave, red = c["lane"], c["wave"], c["red"]
+    row0 = c["rank"] * UP_N + j * ROWS
+    w = fx.Int32(0)
+    r = fx.Float32(0.0)
+    if wave == 0:
+        tl = lane // 8
+        if const_expr(c["up_front"] >= 2):
+            w = us_owner(c, c["rank"] * 56 + j)
+            meta = c["poll"]([(c["lnrdy"], tl, 1)])
+            r = fx.Int32(meta[0][0]).bitcast(fx.Float32)
+        else:
+            meta = c["poll"]([(c["lnrdy"], tl, 1), (c["shrdy"], j, 1)])
+            r = fx.Int32(meta[0][0]).bitcast(fx.Float32)
+            llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
+            w = fx.Int32(
+                bo.buffer_load(
+                    rsrc(c["shp"]),
+                    (tl * UP_N + j * ROWS) // 2 + lane % 8,
+                    vec_width=1,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
+                )
+            )
+    if wave > 0:
+        wi = wave - 1
+        desc = rsrc(c["args"]["w_up"])
+        # Each 16-row weight group has seven waves with four K-chunks each.
+        pref = 896 * 3584 // 2
+        codes = fx.Int32(
+            bo.buffer_load(
+                desc,
+                pref + 56 * 28 * 512 + (j * 7 + wi) * 64 + lane,
+                vec_width=1,
+                dtype=T.i32,
+                cache_modifier=CM_NT,
+            )
+        )
+        weights = [
+            [
+                uf_vector(
+                    desc,
+                    pref + ((j * 7 + wi) * 4 + i) * 512 + q * 256 + lane * 4,
+                    CM_NT,
+                )
+                for q in range(2)
+            ]
+            for i in range(4)
+        ]
+        c["poll"]([(c["lnrdy"], lane % 8, 1)])
+        llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
+        payload = rsrc(c["uf_panel"])
+        xs = []
+        for i in range_constexpr(4):
+            group = (wi * 4 + i) * 32 + (lane // 16) * 8 + lane % 8
+            xc = fx.Int32(
+                bo.buffer_load(
+                    payload,
+                    7168 + group,
+                    vec_width=1,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
+                )
+            )
+            xp = [
+                uf_vector(
+                    payload,
+                    (wi * 4 + i) * 256 + ((lane // 16) * 8 + lane % 8) * 4 + 128 * q,
+                    CM_DEV,
+                )
+                for q in range(2)
+            ]
+            xs.append((xc, xp))
+            if i in (0, 3):
+                rocdl.sched_barrier(0)
+        acc = fx.Vector.filled(4, 0.0, fx.Float32)
+        for i in range_constexpr(4):
+            sc, xp = xs[i]
+            xv = fx.Vector.from_elements([p[q] for p in xp for q in range(4)], fx.Int32)
+            wv = fx.Vector.from_elements(
+                [p[q] for p in weights[i] for q in range(4)], fx.Int32
+            )
+            acc = mfma_scaled(wv, xv, acc, codes, sc, FP8, FP8, i, 0)
+        fx.ptr_store(acc, red + (wi * 64 + lane) * 4)
+    gpu.barrier()
+    if wave == 0:
+        rp = lane % 8
+        tt = lane // 8
+        v0 = bf16_round(bf_lo(w) + row_sum(red, 2 * rp, tt, waves=range(7)) * r)
+        v1 = bf16_round(bf_hi(w) + row_sum(red, 2 * rp + 1, tt, waves=range(7)) * r)
+        si = sent_ix(c["rank"], row0 + 2 * rp, tt, 8, HIDDEN)
+        word = sent_word(bf16_pair(v0, v1))
+        for p in range_constexpr(TP):
+            put_sent(c["finals_peer"][p], si, word)
+
+
 def _latr4_values(c, starts):
     raw = poll_sent4(c["mb"], c["latrs_own"], starts)
     vals, sq = [], []
@@ -2968,16 +3233,20 @@ def stage_lnorm4(c, t):
     """
     assert c["S"] == 8 and TP == WAVES == 8 and LAT == 3584 and LN_TASKS == 28
     lane, wave, red = c["lane"], c["wave"], c["red"]
+    up_front = c.get("up_front", 0)
     chunk = fx.min(wave, 6) * 4 + (lane >> 4)
     col = chunk * 128 + (lane & 15) * 8
     first = latr_index(c, 0, col, t, 8)
     starts = [first + src * (LAT * 4) for src in range(TP)]
     vals = fx.Vector.filled(8, 0.0, fx.Float32)
-    w = fx.Vector(
-        bo.buffer_load(rsrc(c["args"]["ln_w"]), col >> 1, vec_width=4, dtype=T.i32)
-    )
+    if const_expr(not up_front):
+        w = fx.Vector(
+            bo.buffer_load(rsrc(c["args"]["ln_w"]), col >> 1, vec_width=4, dtype=T.i32)
+        )
     if wave < 7:
         vals, total = _latr4_values(c, starts)
+        if const_expr(up_front):
+            uf_store(c, vals, t, wave, lane, chunk)
         tl_stamp(c, 21)
         if (lane & 15) == 0:
             fx.ptr_store(total, red + chunk)
@@ -2992,18 +3261,25 @@ def stage_lnorm4(c, t):
     for q in range_constexpr(1, LN_TASKS):
         tot = tot + partials[q // 4][q % 4]
     r = hw_rsq(tot * fx.Float32(1.0 / LAT) + fx.Float32(c["ln_eps"]))
-    if wave < 7:
-        weights = w.bitcast(fx.BFloat16)
-        y = fx.Vector.from_elements(
-            [vals[j] * r * fx.Float32(weights[j]) for j in range(8)], fx.Float32
-        )
-        bo.buffer_store(
-            y.to(fx.BFloat16).bitcast(fx.Int32),
-            rsrc(c["ln"]),
-            (t * LAT + col) // 2,
-            cache_modifier=CM_DEV,
-        )
-    publish(c["put"], c["lnrdy"], t, fx.Int32(1), c["tid"] == 0)
+    # Keep the compile-time layout choice separate from the wave predicate.
+    if const_expr(not up_front):  # noqa: SIM102
+        if wave < 7:
+            weights = w.bitcast(fx.BFloat16)
+            y = fx.Vector.from_elements(
+                [vals[j] * r * fx.Float32(weights[j]) for j in range(8)], fx.Float32
+            )
+            bo.buffer_store(
+                y.to(fx.BFloat16).bitcast(fx.Int32),
+                rsrc(c["ln"]),
+                (t * LAT + col) // 2,
+                cache_modifier=CM_DEV,
+            )
+    if const_expr(up_front):
+        # LN weights are already in W_UP. Distribute the reciprocal RMS
+        # separately so the up projection consumes the raw latent panel.
+        publish(c["put"], c["lnrdy"], t, r, c["tid"] == 0)
+    else:
+        publish(c["put"], c["lnrdy"], t, fx.Int32(1), c["tid"] == 0)
     tl_stamp(c, 22)
     if wave < 7:
         rearm_sent4(c["latrs_own"], starts)
@@ -3110,7 +3386,9 @@ def up_splits(s):
 @traced
 def run_up(c, bid):
     s = c["S"]
-    if const_expr(up_splits(s) == 1):
+    if const_expr(c.get("up_front", 0)):
+        uf_up(c, bid)
+    elif const_expr(up_splits(s) == 1):
         stage_up(c, bid)
     else:
         stage_up(c, bid % UP_TASKS, bid // UP_TASKS)

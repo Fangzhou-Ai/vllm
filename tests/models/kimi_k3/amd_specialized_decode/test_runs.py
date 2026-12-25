@@ -2584,6 +2584,13 @@ def test_k2_mx_early_guards(monkeypatch):
         premix_at=848640,
         mx_input=1,
     )
+    assert base.up_front == 0
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "up_front=2")
+    with pytest.raises(ValueError, match="up_front"):
+        build_overrides(f.name for f in fields(base))
+    for bad in (-1, True, 3):
+        with pytest.raises(ValueError, match="up_front"):
+            replace(base, up_front=bad)
     assert base.mx_gate == 0
     monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "mx_gate=1")
     with pytest.raises(ValueError, match="mx_gate"):
@@ -2607,6 +2614,14 @@ def test_k2_mx_early_guards(monkeypatch):
         assert not run.mx_schedule(k)
         assert run.mx_schedule(packed) == (nb if nb in (4, 8) else 0)
         assert not run.mx_schedule(replace(packed, ohold=1))
+        assert not run.can_mx_up(packed)
+        for mode in (1, 2):
+            up = replace(packed, up_front=mode)
+            assert run.can_mx_up(up) == (nb in (4, 8) and col == -1)
+            assert not run.can_mx_up(replace(up, mx_gate=0))
+            assert not run.can_mx_up(replace(up, final_sync=0))
+            assert run.k1s_layout(up) == run.k1s_layout(packed)
+            assert run.k2_key(up) == run.k2_key(packed)
         assert run.k1s_layout(k) == run.k1s_layout(packed)
         assert run.k2_key(k) == run.k2_key(packed)
         assert run.exit_build(k) == run.exit_build(packed)
