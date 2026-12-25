@@ -1051,12 +1051,10 @@ def test_lat_pair_layout():
     assert live == set(range(8 * 8 * moe.LAT // 2))
 
 
-def test_ar_coalesce_guards(monkeypatch):
-    from dataclasses import fields, replace
-
+def _ar_coalesce_base():
     from vllm.models.kimi_k3.amd.specialized_decode.mono import layer, run
 
-    base = run.RunBuild(
+    return run.RunBuild(
         tokens=8, qlen=8, nblocks=4, state_len=10, kfast=3, reorder=1, dma_in=1,
         gate_norm=1, handoff=1, group_heads=1, route_wave=1, sd_pair=1,
         opt=layer.K2_OPT | layer.K2_OPT_MORE | layer.K2_OPT_EXPERIMENTAL,
@@ -1064,6 +1062,14 @@ def test_ar_coalesce_guards(monkeypatch):
         exit_pre=0.125, share_off=(layer.extra_peer_end()+255)//256*256+16384,
         lat_pair=2, route_vote=1, ar_ahead=1, ugp=6,
     )  # fmt: skip
+
+
+def test_ar_coalesce_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    base = _ar_coalesce_base()
     assert not run.use_ar_coalesce(base)
     with pytest.raises(ValueError, match="ar_coalesce"):
         replace(base, ar_coalesce=2)
@@ -1096,6 +1102,46 @@ def test_ar_coalesce_guards(monkeypatch):
         {"tokens": 16},
     ):
         assert not run.use_ar_coalesce(replace(key, **changes)), changes
+
+
+def test_c1_k1_stream_guards(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    base = replace(_ar_coalesce_base(), ug_issue=2, w2_fold=1, ar_coalesce=1)
+    assert not run.use_k1_stream(base)
+    with pytest.raises(ValueError, match="k1_stream"):
+        replace(base, k1_stream=2)
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "k1_stream=-1")
+    with pytest.raises(ValueError, match="k1_stream"):
+        build_overrides(f.name for f in fields(base))
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "k1_stream=1")
+    key = replace(base, **build_overrides(f.name for f in fields(base)))
+    for nb, write in ((1, 0), (4, 0), (4, 1), (7, 0), (8, 1)):
+        k = replace(key, nblocks=nb, bw=write, snapshot=int(nb >= 7))
+        assert run.use_k1_stream(k)
+        assert run.use_k1_stream(replace(k, pack_column=122, ug_first_row=1))
+        plain = replace(k, k1_stream=0)
+        assert run.k1s_layout(k) == run.k1s_layout(plain)
+        assert run.entry_key(k) == run.entry_key(plain)
+        assert run.exit_build(k) == run.exit_build(plain)
+    for changes in (
+        {"packed_input": False},
+        {"dma_in": 0},
+        {"kda0": 1},
+        {"reorder": 0},
+        {"group_heads": 0},
+        {"ar_coalesce": 0},
+        {"ug_issue": 1},
+        {"w2_fold": 0},
+        {"tokens": 16},
+        {"qlen": 4},
+        {"state_len": 6},
+        {"final_join": True},
+        {"dense_first": True},
+    ):
+        assert not run.use_k1_stream(replace(key, **changes)), changes
 
 
 def test_ar_coalesce_addresses():

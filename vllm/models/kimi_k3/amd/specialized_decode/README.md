@@ -602,6 +602,16 @@ tagged words. The reduction order, static logits, scratch size and
 DSA exit layout stay the same. Active kernels use `_ac2` in place
 of `_ar2`. Other builds retain their existing layout.
 
+### Overlap K1 input reads with BF16 decoding on MI355X
+
+For the packed TP8 C1 join with `ar_coalesce=1`, `ug_issue=2` and
+`w2_fold=1` active, append `,k1_stream=1` to `VLLM_KIMI_SD_RUN_BUILD`.
+The paired K1 projection issues activation reads in two batches. It
+decodes the last two packed weight chunks while those reads are in
+flight. The DMA wait, BF16 values and accumulation order are unchanged.
+The option defaults to 0. Eligible kernels use `_ks2` in place of
+`_ac2`. Other builds keep their existing schedule and kernel name.
+
 ### Paired shared down projections on MI355X
 
 With the TP8 C1 packed inline join and `gate_norm=1`, append

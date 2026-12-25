@@ -514,6 +514,8 @@ class RunBuild:
     ar_ahead: int = field(default=0, kw_only=True)
     # Coalesce the eight-row AttnRes reads on pulled, scored joins.
     ar_coalesce: int = field(default=0, kw_only=True)
+    # Overlap the packed K1 tail with reads of the activation tile.
+    k1_stream: int = field(default=0, kw_only=True)
     # C1: pair the K1 projections and prefetch the last BF16 chunks
     # during the preceding layer's K2 routing window.
     dma_in: int = 0
@@ -586,6 +588,8 @@ class RunBuild:
             raise ValueError("KDA route_vote must be 0 or 1")
         if self.ar_coalesce not in (0, 1):
             raise ValueError("KDA ar_coalesce must be 0 or 1")
+        if self.k1_stream not in (0, 1):
+            raise ValueError("KDA k1_stream must be 0 or 1")
         if self.ar_ahead not in (0, 1):
             raise ValueError("KDA ar_ahead must be 0 or 1")
         if self.ug_issue not in (0, 1, 2):
@@ -760,6 +764,18 @@ def use_ug_first_row(key: RunBuild) -> bool:
         and k2.pack_down_enabled(key.tokens, key.opt)
         and use_lat_pair(key)
         and use_route_vote(key)
+    )
+
+
+def use_k1_stream(key: RunBuild) -> bool:
+    """Only the paired, packed projection of a scored C1 inline join."""
+    return bool(
+        key.k1_stream
+        and can_pack_input(key)
+        and use_ar_coalesce(key)
+        and key.ug_issue == 2
+        and use_ug_issue(key)
+        and use_w2_fold(key)
     )
 
 
@@ -1322,14 +1338,14 @@ def exact_staging(c, group, q):
     return c["xl"] + 4 * at
 
 
-def exact_predecode(c, ops0, ops1):
-    """Overlap BF16 reconstruction of the first five chunks with X production.
+def exact_decode(c, ops0, ops1, start, stop):
+    """Keep decoded chunks in registers, except chunk 4 in the K1 LDS tile.
 
-    Chunks 0..3 stay in registers. Chunk 4 uses 64 KiB of the idle K1
-    GEMV tile. Chunks 5 and 6 depend on the outstanding DMA.
+    Chunks 5 and 6 read the separate DMA area and must follow the VMEM
+    drain in native_input. No other wave reads this lane's staging words.
     """
     result: list[list[list]] = [[], []]
-    for i in range(5):
+    for i in range(start, stop):
         for group, ops in enumerate((ops0, ops1)):
             raw = exact_frag(c, group, ops, i)
             ready = []
@@ -1338,7 +1354,7 @@ def exact_predecode(c, ops0, ops1):
                 if i == 4:
                     fx.ptr_store(v, exact_staging(c, group, q))
                 else:
-                    # Empty asm uses keep the unpack ahead of the XRDY poll.
+                    # Keep unpacked payloads live at this issue point.
                     llvm.inline_asm(
                         None,
                         [fx.Int32(v[j]).ir_value() for j in range(4)],
@@ -1348,11 +1364,17 @@ def exact_predecode(c, ops0, ops1):
                     )
                     ready.append(v)
             result[group].append(ready)
+    return result
+
+
+def exact_predecode(c, ops0, ops1):
+    """Overlap decoding chunks 0..4 with X production."""
+    result = exact_decode(c, ops0, ops1, 0, 5)
     return result[0] + ops0[5:], result[1] + ops1[5:]
 
 
 def exact_operand(c, group, ops, i, q):
-    if not c["predecode"] or i >= 5:
+    if not c["predecode"] or (i >= 5 and not c.get("k1_stream", False)):
         return exact_bf(ops, q)
     if i == 4:
         v = fx.Vector(
@@ -1364,11 +1386,30 @@ def exact_operand(c, group, ops, i, q):
     return ops[q].bitcast(fx.BFloat16)
 
 
+def stream_unpack(c, ops0, ops1, i):
+    a, b = exact_decode(c, ops0, ops1, i, i + 1)
+    return a[0], b[0]
+
+
 def exact_gemv(c, x, ops0, ops1):
     a = fx.Vector.filled(4, 0.0, fx.Float32)
     b = fx.Vector.filled(4, 0.0, fx.Float32)
+    stream = c.get("k1_stream", False)
+    if stream:
+        tail5 = stream_unpack(c, ops0, ops1, 5)
+        rocdl.sched_barrier(0)
     for i in range(7):
-        if c["predecode"] and i < 5:
+        if stream and i == 2:
+            # Retire 64 weight registers before requesting the last 24 X
+            # words and expanding chunk 6 into another 32 registers.
+            rocdl.sched_barrier(0)
+            x = x + native_x_reads(c, 4, 7)
+            rocdl.sched_barrier(0)
+            tail6 = stream_unpack(c, ops0, ops1, 6)
+            rocdl.sched_barrier(0)
+        if stream and i >= 5:
+            w0, w1 = tail5 if i == 5 else tail6
+        elif c["predecode"] and i < 5:
             w0, w1 = ops0[i], ops1[i]
         else:
             w0 = exact_frag(c, 0, ops0, i)
@@ -1383,8 +1424,8 @@ def exact_gemv(c, x, ops0, ops1):
     return a, b
 
 
-def native_x_reads(c):
-    """Get this wave's seven chunks. CM_DEV pairs with stage_mix's publish."""
+def native_x_reads(c, start=0, stop=kda.PER_WAVE):
+    """Read a range of this wave's chunks after stage_mix publishes X."""
     desc = rsrc(c["xbuf"])
     lane, wave = c["lane"], c["wave"]
     return [
@@ -1392,7 +1433,7 @@ def native_x_reads(c):
             fx.Vector(
                 bo.buffer_load(
                     desc,
-                    ((wave + WAVES * i) * 128 + p * 64 + lane) * 4,
+                    dsa_pre.wave_word(wave + WAVES * i, p, lane),
                     vec_width=4,
                     dtype=T.i32,
                     cache_modifier=CM_DEV,
@@ -1400,8 +1441,18 @@ def native_x_reads(c):
             )
             for p in range(2)
         ]
-        for i in range(kda.PER_WAVE)
+        for i in range(start, stop)
     ]
+
+
+def stream_front(c):
+    # Prioritize chunk 0. These compiler barriers schedule the X reads
+    # ahead of chunk 5's unpack without waiting for the reads to retire.
+    x0 = native_x_reads(c, 0, 1)
+    rocdl.sched_barrier(0)
+    x1 = native_x_reads(c, 1, 4)
+    rocdl.sched_barrier(0)
+    return x0 + x1
 
 
 def native_gemv(c, gi, x, ops0, ops1):
@@ -1548,7 +1599,8 @@ def native_input(c, gi):
     # All lanes consume only the words polled by this wave. Its last
     # weight chunks have the same owner. Complete DMA before the LDS reads.
     llvm.inline_asm(None, [], "s_waitcnt vmcnt(0)", "~{memory}", has_side_effects=True)
-    x = native_x_reads(c)
+    stream = c.get("k1_stream", False)
+    x = stream_front(c) if stream else native_x_reads(c)
     stamp(on, tls, tid, 4)
     if const_expr(c["packed_input"]):
         a, b = exact_gemv(c, x, ops0, ops1)
@@ -2685,6 +2737,10 @@ def build(key: RunBuild):
         assert 2 * s * (max(k2b.SI, k2b.LAT) + gemv.LDS_PAD) <= DMA_BASE
         assert DMA_BYTES == WAVES * 2 * 4 * 64 * 16
     predecode = bool(key.packed_input and key.route_wave and not key.tail)
+    k1_stream = use_k1_stream(key)
+    if k1_stream:
+        assert predecode and key.reorder and key.std and key.kda0 == 0
+        assert (s, L, kda.PER_WAVE, WAVES, THREADS) == (8, 8, 7, 8, 512)
     if predecode:
         # The previous K2 releases MainLds at the down fold or shared
         # down barrier. K1 reads X directly into registers. Its staging
@@ -2744,7 +2800,15 @@ def build(key: RunBuild):
         + (f"_wt{waits_of(key)}" if waits_of(key) else "")
         + ("_rv1" if route_vote else "_rw1" if key.route_wave else "")
         + ("_dx1" if use_exit_regs(key) else "")
-        + ("_ac2" if ar_coalesce else "_ar2" if key.ar_ahead else "")
+        + (
+            "_ks2"
+            if k1_stream
+            else "_ac2"
+            if ar_coalesce
+            else "_ar2"
+            if key.ar_ahead
+            else ""
+        )
         + (f"_k2t{key.k2tile}" if key.k2tile else "")
         + ("_final1" if key.final_join else "")
         + ("_wf1" if w2_fold else "_gn1" if key.gate_norm else "")
@@ -2862,6 +2926,7 @@ def build(key: RunBuild):
             "gate_norm": key.gate_norm,
             "pack_column": key.pack_column,
             "predecode": predecode,
+            "k1_stream": k1_stream,
             "dma": env["xl"] + DMA_BASE // 4 if key.dma_in else None,
             "st_defer": bool(key.std),
             "kfast": key.kfast if L == 8 and key.state_len == 10 else 0,
