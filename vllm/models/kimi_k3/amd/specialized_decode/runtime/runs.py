@@ -1478,12 +1478,10 @@ def configure_exits(runner, by, cpu, aux):
             ):
                 options.insert(0, replace(options[0], mx_gate=1))
                 if up:
-                    # A shifted column can be local to one rank. Only insert
-                    # an option if all eight ranks agree on the same schedule.
-                    mode_up = 2 if options[0].nblocks in (4, 8) else 0
-                    candidate = replace(options[0], up_front=mode_up)
-                    common = tp_min(mode_up if run.can_mx_up(candidate) else 0, cpu)
-                    if common and tp_agree(mode_up == common, cpu):
+                    # Only one rank may have a shifted column. Both the
+                    # original and shifted descriptors read the MX suffix.
+                    candidate = replace(options[0], up_front=2)
+                    if tp_agree(run.can_mx_up(candidate), cpu):
                         options.insert(0, candidate)
         for option in options:
             if option not in compiled:

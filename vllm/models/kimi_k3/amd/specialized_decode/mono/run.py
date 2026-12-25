@@ -1067,9 +1067,18 @@ def mx_schedule(key: RunBuild) -> int:
 def can_mx_up(key: RunBuild) -> bool:
     """The MX projection reuses the eighth, unused 256 KiB premix slot."""
     return bool(
-        key.up_front in (1, 2)
-        and mx_schedule(key)
-        and key.pack_column == -1
+        (
+            key.up_front == 2
+            or (key.up_front == 1 and key.pack_column == -1 and mx_schedule(key))
+        )
+        and use_prestate(key)
+        and can_premix(key)
+        and key.premix_at
+        and not (key.bw or key.ohold)
+        and (
+            key.pack_column == -1
+            or (key.nblocks, key.pack_column) in ((1, 74), (4, 78), (5, 117))
+        )
         and key.exit_pre
         and not (key.final_join or key.dense_first or key.late or key.tail)
         and key.opt & k2.OPT_H_LATE
