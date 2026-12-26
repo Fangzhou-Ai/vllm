@@ -1260,6 +1260,18 @@ def use_band_lnorm(key: RunBuild) -> bool:
             and key.write_up_at == 848640 + 7 * premix.STRIDE
             and can_mx_write_up(key)
         )
+    if key.nblocks in (1, 2) or key.pack_column != -1:
+        return bool(
+            key.lat_pair == key.up_front == 2
+            and can_mx_up(key)
+            and key.snapshot == int(key.nblocks >= 7)
+            and not (key.owner_final or key.o_tile or key.xnap or key.cflag or key.ent)
+            and use_w2_five(key)
+            and (
+                (key.pack_column == -1 and use_ug_stream(key))
+                or (key.nblocks, key.pack_column) in ((4, 78), (5, 117))
+            )
+        )
     return bool(
         key.lat_pair == 2
         and can_tile_o(key)

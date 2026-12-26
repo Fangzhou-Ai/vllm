@@ -3005,11 +3005,14 @@ def test_k2_mx_early_guards(monkeypatch):
             assert not run.use_w2_pacing(replace(up, final_sync=0))
             assert not run.use_w2_pacing(replace(up, w2_group=0))
             band = replace(up, owner_final=1) if compact and nb == 8 else up
-            enabled = compact and nb in (4, 8)
+            enabled = mode == 2 and (
+                (col == -1 and nb in (1, 2, 4, 8)) or (nb, col) in ((4, 78), (5, 117))
+            )
             assert run.use_band_lnorm(band) == enabled
             assert not run.use_band_lnorm(replace(band, lat_pair=1))
             assert not run.use_band_lnorm(replace(band, bw=1))
-            assert not run.use_band_lnorm(replace(band, final_sync=0))
+            wrong_sync = replace(band, final_sync=1 - band.final_sync)
+            assert not run.use_band_lnorm(wrong_sync)
             assert not run.use_band_lnorm(replace(band, mx_gate=0))
             for change in (
                 {"omap": 0},
@@ -3314,6 +3317,9 @@ def test_o_tile_options(monkeypatch):
         )
         if nb not in (3, 4, 5, 6, 8):
             assert not run.can_tile_o(k)
+            assert run.use_band_lnorm(k) == (nb in (1, 2))
+            assert not run.use_band_lnorm(replace(k, w2_five=0))
+            assert not run.use_band_lnorm(replace(k, o_tile=1))
             continue
         assert run.can_tile_o(k)
         tiled = replace(k, o_tile=1)
