@@ -190,3 +190,53 @@ def test_metadata_cpu_interpreter(monkeypatch):
             assert b.spec_sequence_masks[0] and b.num_accepted_tokens[0] == n
             assert torch.equal(b.spec_query_start_loc[:2], batch.query_start_loc)
             assert torch.equal(b.spec_token_indx[:8], torch.arange(8))
+
+
+@pytest.mark.parametrize(
+    "rows,indices", [(8, 16384), (400, 400 * 2048), (9, 0), (0, 16385)]
+)
+def test_metadata_after_prefill(monkeypatch, rows, indices):
+    """Only the previous sparse tails are cleared. Rejected layouts do no work."""
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import c1_metadata as md
+
+    s = NS(
+        _prev_req_extent=rows,
+        _prev_indices_extent=indices,
+        req_id_per_token_buffer=_buf(401),
+        paged_kv_indices=_buf(401 * 2048),
+    )
+    g = NS(layer_names=["sparse"])
+    state = NS(_sd_metadata_key=None, num_accepted_tokens_gpu=_buf(1))
+    batch = NS(seq_lens=_buf(1), query_start_loc=_buf(2))
+    plan: tuple[list, tuple] = (
+        [],
+        (None, None, NS(kernel_block_stride=20, layer_names=[]), None),
+    )
+    monkeypatch.setattr(md, "_eligible", lambda *a: True)
+    monkeypatch.setattr(md, "_layout", lambda *a: (*plan, (None, None, g, s)))
+    monkeypatch.setattr(md, "_index", lambda *a: None)
+    monkeypatch.setattr(md, "_sparse", lambda *a: s)
+    calls = Mock()
+    monkeypatch.setattr(md, "dispatch", calls)
+
+    def run():
+        return md.prepare(state, batch, (), None, (), 8, 599448)
+
+    assert run() is None
+    calls.assert_not_called()
+    assert (s._prev_req_extent, s._prev_indices_extent) == (rows, indices)
+    buffers = s.req_id_per_token_buffer, s.paged_kv_indices
+    assert all((b == -57).all() for b in buffers)
+    state._sd_metadata_key = md._key(batch.seq_lens.device, *plan)
+    result = run()
+    assert result["sparse"] is s
+    calls.assert_called_once()
+    assert (s._prev_req_extent, s._prev_indices_extent) == (8, 16384)
+    for b, start, end in zip(buffers, (8, 16384), (rows, indices)):
+        assert (b[:start] == -57).all()
+        assert (b[start:end] == 0).all()
+        assert (b[max(start, end) :] == -57).all()
+        b.fill_(-31)
+    # No stale extension to the previous lengths on the next replay.
+    run()
+    assert all((b == -31).all() for b in buffers)

@@ -384,8 +384,12 @@ def prepare(state, batch, bt, slots, groups, max_query_len, max_seq_len):
     ):
         return
     table, sm, group, s = sparse
-    if s._prev_req_extent > 8 or s._prev_indices_extent > 16384:
-        return
+    # Match the sparse builder's shrink clears on the first replay after
+    # prefill. Dispatch rewrites the active request IDs and the full indptr.
+    if s._prev_req_extent > 8:
+        s.req_id_per_token_buffer[8 : s._prev_req_extent].fill_(0)
+    if s._prev_indices_extent > 16384:
+        s.paged_kv_indices[16384 : s._prev_indices_extent].fill_(0)
     dispatch(
         state.num_accepted_tokens_gpu, batch, [(t, b) for t, _, b in kdas], index, s
     )
