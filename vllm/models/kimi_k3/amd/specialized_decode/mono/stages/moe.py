@@ -1134,11 +1134,11 @@ def _grid_prior_sg(got, j):
     return sg
 
 
-def _grid_reuse_sg(t, sg, prior, bias):
+def _grid_reuse_sg(t, sg, prior, bias, slope):
     sc = sg + bias
     delta = (prior > sg).select(prior - sg, fx.Float32(0.0))
     base = sc + sg * fx.Float32(1.0 / 32.0)
-    boosted = base + delta * fx.Float32(23.0 / 64.0)
+    boosted = base + delta * slope
     ranked = (t > 0).select(boosted, sc)
     return _okey((ranked == ranked).select(ranked, fx.Float32(-3.0e38)))
 
@@ -1260,7 +1260,7 @@ def route_grid(c, t):
     ]
     bits = c.get("route_mantissa", 0)
     tilt = c.get("route_tilt", 0)
-    if const_expr(tilt == 34):
+    if const_expr(tilt == 34 or tilt == 36):
         # Clamp at zero, never reference another request or future proposal.
         prev1 = (t > 0).select(t - 1, t * 0)
         prev2 = (t > 1).select(t - 2, t * 0)
@@ -1289,8 +1289,9 @@ def route_grid(c, t):
         a0 = _grid_prior_sg(packet[4:], 0)
         a1 = _grid_prior_sg(packet[4:], 1)
         # Rank with causal priors but mix only the unmodified current sigmoids.
-        k0 = _grid_reuse_sg(t, s0, a0, bias[0])
-        k1 = _grid_reuse_sg(t, s1, a1, bias[1])
+        slope = fx.Float32(28.0 / 64.0 if tilt == 36 else 23.0 / 64.0)
+        k0 = _grid_reuse_sg(t, s0, a0, bias[0], slope)
+        k1 = _grid_reuse_sg(t, s1, a1, bias[1], slope)
     elif const_expr(tilt == 32):
         # Identity via two copies of the current row when t < 2.
         prev1 = (t > 1).select(t - 1, t)

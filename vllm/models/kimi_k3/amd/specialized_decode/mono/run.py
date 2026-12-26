@@ -689,8 +689,9 @@ class RunBuild:
             16,
             32,
             34,
+            36,
         ):
-            raise ValueError("KDA route_tilt requires 0, 12, 16, 32 or 34")
+            raise ValueError("KDA route_tilt requires 0, 12, 16, 32, 34 or 36")
         if self.route_tilt and self.route_mantissa:
             raise ValueError("KDA route_mantissa and route_tilt cannot be combined")
         if (self.route_mantissa or self.route_tilt) and not (
@@ -1155,10 +1156,17 @@ def can_overlap_final(key: RunBuild) -> bool:
     )
 
 
+def _grid_tilt(key: RunBuild) -> int:
+    # The first five regular joins have one or two attention residual blocks.
+    if key.route_tilt == 36 and key.nblocks < 3:
+        return 34
+    return key.route_tilt
+
+
 def _grid_mode(key: RunBuild) -> int:
     """A single digit to stay within the device symbol length budget."""
     if key.route_tilt:
-        return {12: 7, 16: 8, 32: 2, 34: 3}[key.route_tilt]
+        return {12: 7, 16: 8, 32: 2, 34: 3, 36: 9}[key.route_tilt]
     return key.route_mantissa or 1
 
 
@@ -4884,7 +4892,7 @@ def build(key: RunBuild, *, dense_lookup: bool = False):
             c["w2_scale"] = key.w2_scale
             c["w2_group"] = key.w2_group
             c["route_mantissa"] = key.route_mantissa
-            c["route_tilt"] = key.route_tilt
+            c["route_tilt"] = _grid_tilt(key)
             if const_expr(use_compact_inter(key)):
                 c["compact_inter"] = True
                 c["inter_data"] = k1s + fx.Int64(
