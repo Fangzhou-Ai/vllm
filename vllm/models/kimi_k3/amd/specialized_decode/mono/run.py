@@ -565,6 +565,7 @@ class RunBuild:
     # TP-agreed paired router loads and compaction, only for C1 WC1.
     route_grid: int = field(default=0, kw_only=True)
     route_mantissa: int = field(default=0, kw_only=True)
+    route_tilt: int = field(default=0, kw_only=True)
     # Only the runtime can enable a five-slot W2 issue group.
     w2_group: int = field(default=0, kw_only=True)
     # Byte offset into this rank's K1 scratch, chosen by the installer.
@@ -682,14 +683,20 @@ class RunBuild:
             6,
         ):
             raise ValueError("KDA route_mantissa requires 0, 4, 5 or 6")
-        if self.route_mantissa and not (
+        if type(self.route_tilt) is not int or self.route_tilt not in (0, 12, 16):
+            raise ValueError("KDA route_tilt requires 0, 12 or 16")
+        if self.route_tilt and self.route_mantissa:
+            raise ValueError("KDA route_mantissa and route_tilt cannot be combined")
+        if (self.route_mantissa or self.route_tilt) and not (
             self.route_grid == self.w2_group == self.mx_input == 1
             and self.join == 2
             and self.exit_pre > 0
             and self.tokens == self.qlen == 8
             and not self.dense_first
         ):
-            raise ValueError("KDA route_mantissa requires a C1 MX grid exit")
+            raise ValueError(
+                "KDA route_mantissa or route_tilt requires a C1 MX grid exit"
+            )
         if self.route_grid not in (0, 1):
             raise ValueError("KDA route_grid requires 0 or 1 with packed W2")
         if self.w2_group not in (0, 1) or (
@@ -1140,6 +1147,13 @@ def can_overlap_final(key: RunBuild) -> bool:
         and key.kdr == key.tab == key.handoff == key.dma_in == 1
         and not (key.ent or key.cflag or key.xnap)
     )
+
+
+def _grid_mode(key: RunBuild) -> int:
+    """A single digit to stay within the device symbol length budget."""
+    if key.route_tilt:
+        return 7 if key.route_tilt == 12 else 8
+    return key.route_mantissa or 1
 
 
 def can_route_grid(key: RunBuild) -> bool:
@@ -4562,7 +4576,7 @@ def build(key: RunBuild, *, dense_lookup: bool = False):
         + (f"_xp{key.xpad}" if key.xpad else "")
         + (f"_wt{waits_of(key)}" if waits_of(key) else "")
         + (
-            f"_qv{key.route_mantissa or 1}"
+            f"_qv{_grid_mode(key)}"
             if key.route_grid
             else "_rx1"
             if route_radix
@@ -4864,6 +4878,7 @@ def build(key: RunBuild, *, dense_lookup: bool = False):
             c["w2_scale"] = key.w2_scale
             c["w2_group"] = key.w2_group
             c["route_mantissa"] = key.route_mantissa
+            c["route_tilt"] = key.route_tilt
             if const_expr(use_compact_inter(key)):
                 c["compact_inter"] = True
                 c["inter_data"] = k1s + fx.Int64(

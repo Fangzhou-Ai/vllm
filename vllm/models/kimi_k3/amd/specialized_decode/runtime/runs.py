@@ -81,6 +81,7 @@ _NOT_OVERRIDABLE = frozenset(
         "final_sync",
         "route_grid",
         "route_mantissa",
+        "route_tilt",
         "w2_group",
         "premix_at",
         "early_lse",
@@ -1502,10 +1503,18 @@ def _configure_route_mantissa(by, cpu, compile_run):
     from .peer import tp_agree, tp_min
 
     mode = os.getenv("K31_ROUTE_MANTISSA")
-    requested = int(mode) if mode in ("4", "5", "6") and levers.is_conc1() else 0
-    bits = tp_min(requested, cpu)
-    if not bits or not tp_agree(requested == bits, cpu):
+    tilt = os.getenv("K31_ROUTE_TILT")
+    requested = 0
+    if levers.is_conc1():
+        if mode in ("4", "5", "6") and tilt in (None, "0"):
+            requested = int(mode)
+        if tilt in ("12", "16") and mode in (None, "0"):
+            requested = int(tilt)
+    chosen = tp_min(requested, cpu)
+    if not chosen or not tp_agree(requested == chosen, cpu):
         return
+    field = "route_tilt" if chosen in (12, 16) else "route_mantissa"
+    name = "K31_" + field.upper()
 
     staged = []
     variants = {}
@@ -1516,7 +1525,7 @@ def _configure_route_mantissa(by, cpu, compile_run):
             if key is None:
                 break
             if key not in variants:
-                candidate = replace(key, route_mantissa=bits)
+                candidate = replace(key, **{field: chosen})
                 if (
                     run.entry_key(candidate) != run.entry_key(key)
                     or run.k1s_layout(candidate) != run.k1s_layout(key)
@@ -1529,11 +1538,11 @@ def _configure_route_mantissa(by, cpu, compile_run):
     except Exception as exc:
         logger.warning("Kimi approximate ranking unavailable (%s)", exc)
     if not tp_agree(len(staged) == 22, cpu):
-        logger.warning("K31_ROUTE_MANTISSA=%d unavailable, keeping exact grid", bits)
+        logger.warning("%s=%d unavailable, keeping exact grid", name, chosen)
         return
     for head, candidate in staged:
         head.exit_key = candidate
-    logger.info("K31_ROUTE_MANTISSA=%d admitted on 22 TP8 groups", bits)
+    logger.info("%s=%d admitted on 22 TP8 groups", name, chosen)
 
 
 def configure_exits(runner, by, cpu, aux):

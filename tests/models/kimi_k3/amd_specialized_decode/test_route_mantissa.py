@@ -119,13 +119,19 @@ def _heads():
     return by
 
 
-@pytest.mark.parametrize("bits", (4, 5, 6))
-def test_route_mantissa_atomic_install(monkeypatch, bits):
+@pytest.mark.parametrize(
+    "bits,tilt,tag", ((4, 0, 4), (5, 0, 5), (6, 0, 6), (0, 12, 7), (0, 16, 8))
+)
+def test_route_mantissa_atomic_install(monkeypatch, bits, tilt, tag):
     by = _heads()
     old = {i: h.exit_key for i, h in by.items()}
     assert len(old) == 22 and len(set(old.values())) < len(old)
     assert all(run.can_route_grid(k) for k in old.values())
-    candidates = {i: replace(k, route_mantissa=bits) for i, k in old.items()}
+    candidates = {
+        i: replace(k, route_mantissa=bits, route_tilt=tilt) for i, k in old.items()
+    }
+    assert all(run._grid_mode(k) == 1 for k in old.values())
+    assert all(run._grid_mode(k) == tag for k in candidates.values())
     for i, k in old.items():
         for layout in (run.entry_key, run.exit_build, run.k1s_layout):
             assert layout(k) == layout(candidates[i])
@@ -150,6 +156,7 @@ def test_route_mantissa_atomic_install(monkeypatch, bits):
     monkeypatch.setattr(levers, "is_conc1", lambda: True)
     monkeypatch.setattr(peer, "tp_min", lambda value, group: value)
     monkeypatch.setattr(peer, "tp_agree", vote)
+    monkeypatch.setenv("K31_ROUTE_TILT", str(tilt))
     monkeypatch.setenv("K31_ROUTE_MANTISSA", str(bits))
     runs._configure_route_mantissa(by, cpu, compile_run)
     assert set(builds) == set(candidates.values())
@@ -175,6 +182,7 @@ def test_route_mantissa_atomic_install(monkeypatch, bits):
     ),
 )
 def test_route_mantissa_rollback(monkeypatch, case):
+    monkeypatch.delenv("K31_ROUTE_TILT", raising=False)
     by = _heads()
     if case == "missing":
         del by[88]
@@ -214,3 +222,47 @@ def test_route_mantissa_rollback(monkeypatch, case):
         assert votes == [True, case == "remote"]
     else:
         assert not built
+
+
+def test_route_tilt_guard(monkeypatch):
+    key = _key(40)
+    assert key.route_tilt == 0
+    f = {f.name: f for f in fields(key)}
+    assert f["route_tilt"].kw_only
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "route_tilt=12")
+    with pytest.raises(ValueError, match="route_tilt"):
+        runs.build_overrides(f)
+    for invalid in (1, 5, 7, 8, True, 12.0, 15, 17, -1):
+        with pytest.raises(ValueError, match="route_tilt"):
+            replace(key, route_tilt=invalid)
+    for tilt in (12, 16):
+        with pytest.raises(ValueError, match="cannot be combined"):
+            replace(key, route_mantissa=4, route_tilt=tilt)
+        with pytest.raises(ValueError, match="route_tilt"):
+            replace(key, qlen=4, route_tilt=tilt)
+
+
+@pytest.mark.parametrize(
+    "mode,tilt,remote",
+    (("4", "12", 0), ("0", "8", 0), ("0", "16", 12), ("0", "12", 4), ("0", "12", 0)),
+)
+def test_route_tilt_veto(monkeypatch, mode, tilt, remote):
+    by = _heads()
+    initial = {i: h.exit_key for i, h in by.items()}
+    monkeypatch.setenv("K31_ROUTE_MANTISSA", mode)
+    monkeypatch.setenv("K31_ROUTE_TILT", tilt)
+    monkeypatch.setattr(levers, "is_conc1", lambda: True)
+
+    def minimum(value, group):
+        if mode == "4" or tilt == "8":
+            assert value == 0
+        return min(value, remote)
+
+    monkeypatch.setattr(peer, "tp_min", minimum)
+    monkeypatch.setattr(peer, "tp_agree", lambda ok, group: ok)
+
+    def unexpected(*a):
+        pytest.fail("Unexpected compile on unsupported configuration")
+
+    runs._configure_route_mantissa(by, object(), unexpected)
+    assert all(by[i].exit_key is k for i, k in initial.items())

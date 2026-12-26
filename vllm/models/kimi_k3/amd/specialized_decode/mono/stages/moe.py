@@ -1216,9 +1216,10 @@ def route_grid(c, t):
         (c["rlogp_own"], rlogp_pair(wave, part, c["S"], t, r), 2) for part in range(4)
     ]
     bits = c.get("route_mantissa", 0)
-    if const_expr(bits):
-        # All eight rows belong to one request. Break coarse score ties
-        # with the same expert at row zero, never with a later token.
+    tilt = c.get("route_tilt", 0)
+    if const_expr(bits or tilt):
+        # All eight rows belong to one request. The only auxiliary
+        # score comes from the same expert on the earliest row.
         # Keep the original sigmoid weights and full row-zero ranking.
         prior = [
             (c["rlogp_own"], rlogp_pair(wave, part, c["S"], 0, r), 2)
@@ -1230,8 +1231,21 @@ def route_grid(c, t):
         k1, s1 = _grid_values(got, 1, bias[1])
         a0, _ = _grid_values(packet[4:], 0, bias[0])
         a1, _ = _grid_values(packet[4:], 1, bias[1])
-        k0 = (t == 0).select(k0, _route_code(k0, a0, bits))
-        k1 = (t == 0).select(k1, _route_code(k1, a1, bits))
+        if const_expr(tilt):
+            # Move each ordered key toward a higher row-zero key by a
+            # bounded number of representable values. Both deltas are
+            # zero on row zero. The clamp never exceeds the higher key.
+            diff0 = (a0 > k0).select(a0, k0) - k0
+            diff1 = (a1 > k1).select(a1, k1) - k1
+            if const_expr(tilt == 16):
+                diff0 = diff0 >> 2
+                diff1 = diff1 >> 2
+            cap = fx.Uint32(tilt << 16)
+            k0 = k0 + (diff0 < cap).select(diff0, cap)
+            k1 = k1 + (diff1 < cap).select(diff1, cap)
+        else:
+            k0 = (t == 0).select(k0, _route_code(k0, a0, bits))
+            k1 = (t == 0).select(k1, _route_code(k1, a1, bits))
     else:
         got = c["poll"](specs, batch=4)
         k0, s0 = _grid_values(got, 0, bias[0])
