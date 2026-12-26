@@ -4090,6 +4090,8 @@ def test_mx_up_writing_reservation(first, nb, shift_rank, shift, monkeypatch):
         mix = replace(up, write_premix=1)
         assert run.mx_schedule(mix) == run.premix_schedule(up) == 0
         assert run.premix_schedule(mix) == 4
+        assert not run.use_early_logits(up)
+        assert run.use_early_logits(mix) == (first in (23, 35, 47, 59, 71, 83))
         assert options(run, up, first, None, {nb}) == [mix, up]
         assert run.entry_key(mix) == run.entry_key(up)
         assert run.exit_build(mix) == run.exit_build(up)
@@ -4109,6 +4111,7 @@ def test_mx_up_writing_reservation(first, nb, shift_rank, shift, monkeypatch):
         ):
             assert not run.use_band_lnorm(replace(up, **change)), change
             assert not run.can_write_premix(replace(up, **change)), change
+            assert not run.use_early_logits(replace(mix, **change)), change
         assert not run.can_mx_up(up) and not run.can_premix(up)
         assert run.k2_key(up) == run.k2_key(k)
         assert run.exit_build(up) == run.exit_build(k)
@@ -4138,6 +4141,18 @@ def test_mx_up_writing_reservation(first, nb, shift_rank, shift, monkeypatch):
     owner.k1s = buf
     owner.premix_at = 0
     assert choose(key) is None
+
+
+def test_early_logit_scratch():
+    """Each seam has disjoint scratch between its moments and INTER."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    p = run.premix
+    end = p.ROW_BYTES + 56 * 8 * 2 * 8
+    assert end <= p.LOGIT_OFFSET
+    assert p.LOGIT_OFFSET + run.AR_STRIDE <= p.INTER_OFFSET <= p.STRIDE
+    assert run.AR_STRIDE == 8 * 8 * 8
+    assert p.LOGIT_OFFSET % 256 == 0
 
 
 def test_write_premix_selection(monkeypatch):

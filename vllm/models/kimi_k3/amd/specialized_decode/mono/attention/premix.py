@@ -69,7 +69,10 @@ ROW_BYTES = 8 * HIDDEN * 4
 STRIDE = 1 << 18
 # A 24 KiB tile after the moments holds one copy of each routed activation.
 INTER_OFFSET = STRIDE - 128 * 48 * 4
-assert ROW_BYTES + 56 * 8 * 2 * 8 <= INTER_OFFSET
+# Seven basis panels share this layout. At seams 2..6 a writing join can
+# use the gap after the tagged moments for eight tagged logits per token.
+LOGIT_OFFSET = ROW_BYTES + 56 * 8 * 2 * 8
+assert LOGIT_OFFSET % 256 == 0 and LOGIT_OFFSET + 8 * 8 * 8 <= INTER_OFFSET
 assert INTER_OFFSET % 256 == 0
 # The eight premix slots already hold tagged data, compact INTER or UP.
 # Reserve separate untagged storage for the seven internal seams.
@@ -216,14 +219,82 @@ def prepare(
             s0 = s0 + fx.ptr_load(red + base + k * nb * 2)
             d0 = d0 + fx.ptr_load(red + base + k * nb * 2 + 1)
         z = ahead_logit(ahead_all(s0, lane), ahead_all(d0, lane), 1.0e-5)
-        peak = butterfly(z, (4, 2, 1), fx.max)
-        e = (lane % 8 < nb).select(hw_exp2(z - peak), fx.Float32(0.0))
-        den = butterfly(e, (4, 2, 1))
-        if lane < nb:
-            fx.ptr_store(e, red + 1536 + lane)
-        if lane == 0:
-            fx.ptr_store(peak, red + 1544)
-            fx.ptr_store(den, red + 1545)
+        _store_weights(z, lane, red, nb)
+    _publish_basis(red, ahead, put_words, t, lane, wave, nb, baseptr, cols, vals)
+
+
+@traced
+def prepare_append(a, red, ahead, seed, poll, put_words, t, lane, wave, nb, baseptr):
+    """Consume immutable logits once. Form the complete basis in original order."""
+    cols = [ar8_col(wave, lane, it) for it in range(2)]
+    vals = [[fx.Vector.filled(4, 0, fx.Int32) for it in range(2)] for src in range(nb)]
+    old = fx.Float32(0.0)
+    if wave < 7:
+        norm = [ar8_raw(a["ares_nw"], col) for col in cols]
+        query = [ar8_raw(a["ares_qk"], col) for col in cols]
+        # Prioritize the sole new block on the serial logit path.
+        appended = [
+            ar8_raw(a["blocks"], t * a["blk_sm"] + (nb - 1) * a["blk_sr"] + col, CM_DEV)
+            for col in cols
+        ]
+        vals = [
+            [
+                ar8_raw(a["blocks"], t * a["blk_sm"] + src * a["blk_sr"] + col)
+                for col in cols
+            ]
+            for src in range(nb - 1)
+        ] + [appended]
+        for it in range_constexpr(2):
+            v = [ar8_val(appended[it], k) for k in range(8)]
+            ss = ar8_sq(v)
+            dt = ar8_dt(v, norm[it], query[it])
+            if lane % 16 == 0:
+                at = (cols[it] // 128) * 2
+                fx.ptr_store(ss, red + at)
+                fx.ptr_store(dt, red + at + 1)
+    if wave == 7:
+        # Duplicate the last old source for excess lanes so every poll
+        # has a producer, including when there is only one old block.
+        old = f32_of(poll([(seed, t * 8 + fx.min(lane % 8, nb - 2), 1)])[0][0])
+    gpu.barrier()
+    if wave == 7:
+        base = lane // 8 * 7 * 2
+        s0 = fx.ptr_load(red + base)
+        d0 = fx.ptr_load(red + base + 1)
+        for k in range_constexpr(1, 7):
+            s0 = s0 + fx.ptr_load(red + base + k * 2)
+            d0 = d0 + fx.ptr_load(red + base + k * 2 + 1)
+        z1 = ahead_logit(ahead_all(s0, lane), ahead_all(d0, lane), 1.0e-5)
+        # Lanes 0..7 see exactly the production values including the masked
+        # duplicates of the last source. The upper groups never publish.
+        z = (lane % 8 < nb - 1).select(old, z1)
+        if lane < nb - 1:
+            # One reader wave per token. The final preparation drain covers
+            # these stores before publishing either word of the ready header.
+            bo.buffer_store(
+                fx.Vector.filled(2, 0, fx.Int32),
+                rsrc(baseptr),
+                LOGIT_OFFSET // 4 + (t * 8 + lane) * 2,
+                cache_modifier=CM_DEV,
+            )
+        _store_weights(z, lane, red, nb)
+    _publish_basis(red, ahead, put_words, t, lane, wave, nb, baseptr, cols, vals)
+
+
+@traced
+def _store_weights(z, lane, red, nb):
+    peak = butterfly(z, (4, 2, 1), fx.max)
+    e = (lane % 8 < nb).select(hw_exp2(z - peak), fx.Float32(0.0))
+    den = butterfly(e, (4, 2, 1))
+    if lane < nb:
+        fx.ptr_store(e, red + 1536 + lane)
+    if lane == 0:
+        fx.ptr_store(peak, red + 1544)
+        fx.ptr_store(den, red + 1545)
+
+
+@traced
+def _publish_basis(red, ahead, put_words, t, lane, wave, nb, baseptr, cols, vals):
     gpu.barrier()
     if wave < 7:
         weights = [fx.ptr_load(red + 1536 + j) for j in range(nb)]

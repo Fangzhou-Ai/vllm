@@ -1462,6 +1462,13 @@ def can_write_premix(key: RunBuild, *, first: int | None = None) -> bool:
     )
 
 
+def use_early_logits(key: RunBuild) -> bool:
+    """Compute immutable logits at entry on selected block-writing joins."""
+    return bool(
+        key.write_premix and key.nblocks in (3, 4, 5, 6, 7, 8) and can_write_premix(key)
+    )
+
+
 def premix_base(key: RunBuild) -> int:
     """FP32 basis offsets share one reservation with the four UP panels."""
     if key.write_premix:
@@ -3601,7 +3608,8 @@ def ahead_entry(env, key, bid, tid, appended=False):
     # One CTA per seam and token. K2 uses slot + 128, the exit its
     # actual DSA layer. Publish using the precise tag of the later poll.
     # With writing premix, entry covers seams 0 and 1 on the old bank.
-    # The post-K1 helper computes seams 2..7 once on the complete bank.
+    # For seams 2..7 the K1 helper can reuse immutable logits from entry.
+    # Other premix shapes do all their work on the complete bank after K1.
     # With plain logits, that helper adds only the new block to those seams.
     seam = (bid - 56) // 8
     a = {
@@ -3616,7 +3624,48 @@ def ahead_entry(env, key, bid, tid, appended=False):
     )
     ahead = sreg(env["k1s"], AR_START + seam * AR_STRIDE, "part")
     n = (key.nblocks if key.write_premix else 1) if appended else key.nblocks - key.bw
-    if const_expr(premix_base(key) != 0):
+    if const_expr(use_early_logits(key)):
+        t, lane, wave = bid % 8, tid % 64, tid // 64
+        # Release only logits until the corresponding basis really exists.
+        # The final header at AR_START never aliases this interim mailbox.
+        if seam < 7:
+            ptr = env["k1s"] + fx.Int64(premix_base(key) + seam * premix.STRIDE)
+            seed = sreg(ptr, premix.LOGIT_OFFSET, "part")
+            if const_expr(appended):
+                premix.prepare_append(
+                    a,
+                    env["red"],
+                    ahead,
+                    seed,
+                    mb.poll,
+                    mb.put_words,
+                    t,
+                    lane,
+                    wave,
+                    key.nblocks,
+                    ptr,
+                )
+            else:
+                if seam < 2:
+                    premix.prepare(
+                        a, env["red"], ahead, mb.put_words, t, lane, wave, n, ptr
+                    )
+                else:
+                    kda.ahead_static(a, env["red"], seed, mb.put, t, lane, wave, n)
+        else:
+            # Ordinary two-pass exit. No output at this site is a basis header.
+            kda.ahead_static(
+                a,
+                env["red"],
+                ahead,
+                mb.put,
+                t,
+                lane,
+                wave,
+                1 if appended else n,
+                key.nblocks - 1 if appended else 0,
+            )
+    elif const_expr(premix_base(key) != 0):
         # The eighth seam feeds the scored DSA exit, which reads plain logits.
         if seam < 7:
             ptr = env["k1s"] + fx.Int64(premix_base(key) + seam * premix.STRIDE)
@@ -3702,7 +3751,8 @@ def dsa_entry(env, key):
     if const_expr(key.ar_ahead):  # noqa: SIM102 - compile-time guard
         # No DSA merge or split task uses this range. The selector has
         # returned and its LDS is free. Resume the usual O schedule below.
-        if (bid >= 56) & (bid < (72 if key.write_premix else 120)):
+        limit = 72 if key.write_premix and not use_early_logits(key) else 120
+        if (bid >= 56) & (bid < limit):
             ahead_entry(env, key, bid, tid)
     if const_expr(key.final_join):  # noqa: SIM102
         if (bid >= 56) & (bid < 112):
@@ -4253,6 +4303,8 @@ def build(key: RunBuild, *, dense_lookup: bool = False):
             if use_inter_prefetch(key)
             else f"_u{key.up_front}j{key.premix_at // 256:x}"
             if key.up_front and not key.bw
+            else "_lg2"
+            if use_early_logits(key)
             else "_mp2"
             if key.write_premix
             else "_wu2"
