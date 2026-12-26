@@ -561,6 +561,24 @@ step counter update on eight-row C1 dense-prefix and dense-tail steps
 with a replicated BF16 embedding. Leave this disabled for models with
 embedding hooks or a custom embedding implementation.
 
+`K31_DENSE_LOOKUP=1` precomputes the target KDA layer zero input projection
+before KV sizing. Enable it with `K31_EMBED_EPOCH=1`, `K31_DENSE_JOIN=1`
+and `K31_ROUTE_GRID=1` on all eight ranks. It requires a replicated BF16
+embedding, the admitted three-layer dense grid and fixed weights. Budget
+1,965 MiB per rank plus an 8 × 6,288 BF16 panel per captured graph. Only
+an eight-row target graph with a joined first DSA score uses the panel.
+Convolution, state updates and later projections still run in the graph.
+If setup fails on any rank, all ranks retain the ordinary launch.
+
+`K31_DRAFT_LOOKUP=1` precomputes the first DSpark projection before
+rotary position encoding. Use it on all eight ranks with the replicated
+embedding, the seven-proposal FP8 draft KV setup and
+`K31_DRAFT_EPOCH=1`, `K31_DRAFT_QKV=1` and `K31_DRAFT_STACK=1`.
+The table uses 320 MiB per rank. Each replay applies the current
+positions and updates KV as usual. Startup keeps the original stack
+on all ranks if any worker cannot build the table. Both lookup
+options assume fixed model parameters for the lifetime of the graph.
+
 `K31_CONTEXT_FC=1` captures the DSpark local context projection in
 the single full eight-row target graph before the output head. Use
 `K31_TARGET_HEAD_INLINE=1` and `K31_TARGET_OUTPUTS=1` with the

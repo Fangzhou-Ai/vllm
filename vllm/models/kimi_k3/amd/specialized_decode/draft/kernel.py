@@ -686,6 +686,22 @@ def finish_head_rows(c, key, a, h, tw):
     ss = wave_sum(v * v)
     rs = hw_rsq(ss * fx.Float32(1.0 / HEAD_DIM) + fx.Float32(key.qk_eps))
     n = bf16_round(bf16_round(v * rs) * wn)
+    if const_expr(a.get("prime", False)):
+        # Only the local startup primer writes here. Each panel uses seven
+        # distinct token IDs. V bypasses the Q/K normalization.
+        row = ld_i32(a["ids"], t)
+        val = is_v.select(v, n)
+        word = bf16_pair(val, xshfl(val, 1)).bitcast(fx.Int32)
+        if live & ((d % 2) == 0):
+            off = ((row * NHEAD + h) * HEAD_DIM + d) // 2
+            bo.buffer_store(word, rsrc(a["q_out"]), off, cache_modifier=CM_DEV)
+    else:
+        write_head_rows(key, a, h, t, live, d, is_q, is_v, v, n)
+
+
+@traced
+def write_head_rows(key, a, h, t, live, d, is_q, is_v, v, n):
+    """Apply this position's RoPE and KV scales, then publish Q and KV."""
     pos = ld_i32(a["positions"], 2 * t)
     j = d % (HEAD_DIM // 2)
     cs = ld_bf(a["cos_sin"], pos * HEAD_DIM + j)

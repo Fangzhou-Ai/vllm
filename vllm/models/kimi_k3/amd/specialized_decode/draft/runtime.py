@@ -948,6 +948,12 @@ def setup(spec) -> None:
             chain=level >= 1, cache_read=level >= 2, fan=level == 3
         )
         logger.info("DSpark compact TP8 Markov graph exchange initialized")
+    if tagged_qkv:
+        # The optional table is a second local signature. Agree on it after
+        # the normal compiled stack is usable and before any graph capture.
+        from vllm.models.kimi_k3.amd.specialized_decode.draft import lookup
+
+        lookup.install(spec, mono, group, tp_agree, logger)
     spec._draft_mono = mono
     model.model.forward = mono.forward
     logger.info(

@@ -61,6 +61,8 @@ from vllm.models.kimi_k3.amd.specialized_decode.draft.kernel import (
     wait_flags,
     wait_rstd,
 )
+from vllm.models.kimi_k3.amd.specialized_decode.draft.lookup import VOCAB
+from vllm.models.kimi_k3.amd.specialized_decode.mono.abi import FAILED
 from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.kda import (
     TAG_SLOTS,
     step_tag,
@@ -826,16 +828,111 @@ def stage_native(c, key, a):
     stamp(c["tl_on"], c["tls"], c["tid"], 12)
 
 
+@traced
+def cache_entry(env, key, tid, lay):
+    # SWA and O workers other than the finishers can proceed immediately.
+    # Each AR1 reducer alone reads its own 224 columns of the embedding.
+    table = env["table"]
+    bid = env["bid"]
+    ids = stack_word(table, COLUMN["attn"])
+    # Plain and gathered graphs share the six slots and the private step.
+    # Refresh dormant tags now so a plain call after 2**22-1 intervening
+    # lookups can never consume its own old MSQs or QKV partials. No current
+    # consumer reads either region. The next graph is ordered by the stream.
+    if (bid >= 144) & (bid < 208):  # noqa: SIM102 - CTA guard
+        if tid < 448:
+            target = env["workspace"] + fx.Int64(lay["qkvp"][0])
+            ix = (bid - 144) * 448 + tid
+            bo.buffer_store(
+                fx.Int32(0), rsrc(target), 2 * ix + 1, cache_modifier=CM_DEV
+            )
+    if bid == 143:  # noqa: SIM102 - CTA guard
+        if tid < 224:
+            dest = env["workspace"] + fx.Int64(lay["msq2"][0])
+            bo.buffer_store(fx.Int32(0), rsrc(dest), 2 * tid + 1, cache_modifier=CM_DEV)
+    if bid >= NW:
+        src = stack_word(table, COLUMN["res_in"])
+        dst = stack_word(table, COLUMN["res_out"])
+        if tid < 7 * 28:
+            t = tid // 28
+            col = (bid - NW) * 224 + (tid % 28) * 8
+            token = ld_i32(ids, t)
+            row = ((token >= 0) & (token < VOCAB)).select(token, 0)
+            data = fx.Vector(
+                bo.buffer_load(
+                    rsrc(src), (row * HIDDEN + col) // 2, vec_width=4, dtype=T.i32
+                )
+            )
+            bo.buffer_store(
+                data, rsrc(dst), (t * HIDDEN + col) // 2, cache_modifier=CM_DEV
+            )
+        rocdl.s_waitcnt(vmcnt=0)
+    if (bid >= QKV_FINISH) & (bid < QKV_FINISH + NHEAD):
+        wave, lane = tid // 64, tid % 64
+        token = ld_i32(ids, fx.min(wave, 6))
+        valid = (token >= 0) & (token < VOCAB)
+        # Bound both embedding and projected reads even on malformed inputs.
+        # One head reports invalid IDs using the regular fail-stop protocol.
+        if (bid == QKV_FINISH) & (lane == 0) & (wave < 7) & ~valid:
+            bo.buffer_store(fx.Int32(1), rsrc(env["alarm"]), 0, cache_modifier=CM_SYS)
+            rocdl.s_waitcnt(vmcnt=0)
+            bo.buffer_store(
+                fx.Int32(1), rsrc(env["health"]), FAILED, cache_modifier=CM_SYS
+            )
+        row = valid.select(token, 0)
+        off = (row * NHEAD + bid - QKV_FINISH) * HEAD_DIM + lane
+        val = dk.ld_bf(stack_word(table, COLUMN["out"]), off)
+        # The original epilogue consumes either n (Q/K) or v (V), never both.
+        h = bid - QKV_FINISH
+        dk.write_head_rows(
+            key,
+            {
+                "in_stack": True,
+                "cos_sin": stack_word(table, COLUMN["cos_sin"]),
+                "positions": stack_word(table, COLUMN["positions"]),
+                "slots": stack_word(table, COLUMN["slots"]),
+                "kv": stack_word(table, COLUMN["kv"]),
+                "kv_s0": uniform(fx.ptr_load(table + 2 * COLUMN["kv_s0"])),
+                "kv_s1": uniform(fx.ptr_load(table + 2 * COLUMN["kv_s1"])),
+                "kv_s2": uniform(fx.ptr_load(table + 2 * COLUMN["kv_s2"])),
+                "kv_bs": uniform(fx.ptr_load(table + 2 * COLUMN["kv_bs"])),
+                "k_scale": stack_word(table, COLUMN["k_scale"]),
+                "v_scale": stack_word(table, COLUMN["v_scale"]),
+                "q_out": stack_word(table, COLUMN["q_out"]),
+            },
+            h,
+            fx.min(wave, 6),
+            wave < 7,
+            lane,
+            h < Q_HEADS,
+            h >= Q_HEADS + KV_HEADS,
+            val,
+            val,
+        )
+        tag = (env["step"] % (1 << 22)) * TAG_SLOTS
+        notify = Mailbox(tag + 1, env["health"], env["alarm"], region_ids(REGIONS))
+        signal = sreg(env["workspace"], 2 * STACK_STRIDE - 2048, "qkvrdy")
+        publish(notify.put, signal, bid - QKV_FINISH, fx.Int32(1), tid == 0)
+    gpu.barrier()
+
+
 def build_stack(
     key: DraftPostBuild,
     gather: bool = False,
     advance: bool = False,
     *,
     tagged_qkv: bool = False,
+    first: str = "stock",
 ):
+    prime = first == "prime"
+    lookup = first == "lookup"
+    if first != "stock" and not (
+        (prime or lookup) and gather and tagged_qkv and advance
+    ):
+        raise ValueError("Draft lookup requires the tagged gathered stack")
     if tagged_qkv and not advance:
         raise ValueError("Tagged QKV requires the private stack epoch")
-    cache_key = (key, gather, advance, tagged_qkv)
+    cache_key = (key, gather, advance, tagged_qkv, first)
     if cache_key in _STACK_BUILDS:
         return _STACK_BUILDS[cache_key]
     check(key)
@@ -859,6 +956,9 @@ def build_stack(
         assert dk.LAUNCH_SLOTS % 2 == 0 and BLOCKS * 4 <= 2048
     s, inter = key.tokens, key.inter
     lay = scratch_layout(key, tagged_qkv=tagged_qkv)
+    if lookup:
+        assert lay["msq2"][1] == 224 * 8 and lay["qkvp"][1] == 448 * 64 * 8
+        assert SW_K <= 143 and (QKV_FINISH, NW, AR_WIDTH, NR) == (208, 224, 2, 32)
     play = peer_layout()
     half = peer_half_bytes()
     xk = HIDDEN
@@ -889,6 +989,9 @@ def build_stack(
     if tagged_qkv:
         name += "_qkv"
         keyed += (("tagged_qkv", True),)
+    if first != "stock":
+        name += "_" + first
+        keyed += (("first", first),)
 
     @traced
     def iteration(env, slot):
@@ -1223,6 +1326,10 @@ def build_stack(
                 key,
                 {
                     "in_stack": True,
+                    "prime": prime,
+                    "ids": stack_word(table, idx + COLUMN["attn"])
+                    if prime
+                    else fx.Int64(0),
                     "src": stack_word(table, idx + COLUMN["res_out"]),
                     "src_cm": CM_DEV,
                     "w_nn": stack_word(table, idx + COLUMN["w_nn"]),
@@ -1315,10 +1422,15 @@ def build_stack(
         }
         if const_expr(advance):
             env["step"] = uniform(fx.ptr_load(tab + 2 * COLUMN["w_o"]))
-        slot = fx.Int32(0)
-        while slot <= layers:
-            iteration(env, slot)
-            slot = slot + 1
+        if const_expr(prime):
+            iteration(env, fx.Int32(0))
+        else:
+            if const_expr(lookup):
+                cache_entry(env, key, tid, lay)
+            slot = fx.Int32(1 if lookup else 0)
+            while slot <= layers:
+                iteration(env, slot)
+                slot = slot + 1
         if const_expr(advance):  # noqa: SIM102 - compile-time guard
             if tid == 0:
                 bo.buffer_store(
@@ -1367,6 +1479,7 @@ class DraftStack:
         self.advance = advance
         # Both signatures alternate on a single workspace and epoch.
         self.tagged_qkv = tagged_qkv
+        self.first_lookup = None
         self.fn = build_stack(key, advance=advance, tagged_qkv=tagged_qkv)
         self.embed_fn = (
             build_stack(key, gather=True, advance=advance, tagged_qkv=tagged_qkv)
@@ -1418,7 +1531,9 @@ class DraftStack:
             else:
                 os.environ["COMPILE_ONLY"] = old
 
-    def _table(self, embedding, w_first, head, metadata, lookup=None):
+    def _table(
+        self, embedding, w_first, head, metadata, lookup=None, *, projected=None
+    ):
         # Slot 0 forms the first head. Slots 1..5 consume the preceding head
         # and form the next one, ending with the final norm in slot 5.
         rows = []
@@ -1429,6 +1544,8 @@ class DraftStack:
                 if lookup is not None:
                     weight, ids = lookup
                     row.update(res_in=weight, attn=ids)
+                    if projected is not None:
+                        row["out"] = projected
             else:
                 i = slot - 1
                 h = head[i]
@@ -1482,7 +1599,18 @@ class DraftStack:
     def forward(self, embedding, w_first, head, metadata, *, lookup=None):
         fn = self.fn if lookup is None else self.embed_fn
         assert fn is not None
-        table = self._table(embedding, w_first, head, metadata, lookup)
+        bank = self.first_lookup
+        projected = None
+        if (
+            bank is not None
+            and lookup is not None
+            and bank.matches(lookup[0], w_first, head[0], self.qkv[0])
+        ):
+            fn = bank.fn
+            projected = bank.values
+        table = self._table(
+            embedding, w_first, head, metadata, lookup, projected=projected
+        )
         r = self.runner
         _run_compiled(
             fn,

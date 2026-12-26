@@ -39,6 +39,9 @@ if TYPE_CHECKING:
     )
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.bf16_pack import PackedInput
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.decode import Step
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.dense_lookup import (
+        DenseLookup,
+    )
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.runs import KdaRun
 
 
@@ -360,6 +363,7 @@ class WholeLayer(_Layer):
     paired_dense: tuple["DensePairBuild", torch.Tensor, "PackedInput"] | None = None
 
     dense_head: "KdaRun | None" = None
+    dense_lookup: "DenseLookup | None" = None
 
     def prepare_dense_pair(self, cpu_group) -> None:
         """Agree before capture. Every rank can still run the two launches."""
@@ -508,7 +512,13 @@ class WholeLayer(_Layer):
                 if self.dense_head is not None and self.dense_head.takes_dense(step):
                     from .runs import DenseEntry
 
-                    return prefix, block_residual, DenseEntry(self.dense_head, params)
+                    panel = None
+                    if self.dense_lookup is not None and step.dense_panel is not None:
+                        hidden, candidate = step.dense_panel
+                        if hidden is prefix_sum:
+                            panel = candidate
+                    entry = DenseEntry(self.dense_head, params, panel)
+                    return prefix, block_residual, entry
                 dense_pair.launch(**params)
                 return prefix, block_residual, out
         core = None

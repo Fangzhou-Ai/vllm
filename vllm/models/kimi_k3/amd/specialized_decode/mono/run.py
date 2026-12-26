@@ -2612,10 +2612,10 @@ def native_halo(c, gi, meta):
 
 
 @traced
-def native_convolve(c, gi, meta):
+def native_convolve(c, gi, meta, cached=False):
     """One CTA owns a 32-channel tile, including all state loads and writes.
 
-    Only GEMV CTAs use this handoff scratch. The accumulator barrier
+    Only input CTAs use this handoff scratch. The barrier below
     makes the history (0..95) and weights (352..479) visible before
     any state write. Rows 96..351 hold the BF16-rounded projections.
     """
@@ -2624,7 +2624,10 @@ def native_convolve(c, gi, meta):
     t, r = tid // 32, tid % 32
     chan = gi * 32 + r
     if tid < 256:
-        val = kda.bf16r(kda.row_sum(c["red"], r % 16, t + 8 * (r // 16)))
+        if const_expr(cached):
+            val = kda.ld_bf(c["args"]["w_in"], t * kda.NPROJ + gi * 32 + r)
+        else:
+            val = kda.bf16r(kda.row_sum(c["red"], r % 16, t + 8 * (r // 16)))
         fx.ptr_store(val, hand + 96 + tid)
     gpu.barrier()
     if tid < 256:
@@ -2756,6 +2759,49 @@ def native_input(c, gi):
 
 
 @traced
+def store_embedding(c, token):
+    # These eight CTAs still own the block-zero side effect. As in stock,
+    # readers in this launch use the immutable embedding via the descriptor.
+    tid, args = c["tid"], c["args"]
+    for j in range_constexpr(2):
+        group = tid + j * 512
+        if group < HIDDEN // 8:
+            col = group * 8
+            x = fx.Vector(
+                bo.buffer_load(
+                    rsrc(args["delta"]),
+                    (token * HIDDEN + col) // 2,
+                    vec_width=4,
+                    dtype=T.i32,
+                )
+            )
+            bo.buffer_store(
+                x, rsrc(args["blocks"]), (token * args["blk_sm"] + col) // 2
+            )
+    gpu.barrier()
+
+
+@traced
+def lookup_input(c, gi):
+    # w_in is redirected to an immutable contiguous BF16 projection of this
+    # exact eight-token panel, prepared by the preceding embedding kernel.
+    tid = c["tid"]
+    if gi < 144:
+        meta = conv_meta(c)
+        native_halo(c, gi, meta)
+        # Halo writes use 0..95 and 352..479. This CTA stores its projection
+        # at 96..351. native_convolve has a full barrier before reading either.
+        native_convolve(c, gi, meta, cached=True)
+    else:
+        col = gi * 32 + tid % 32
+        if (tid < 256) & (col < kda.NPROJ):
+            at = (tid // 32) * kda.NPROJ + col
+            value = kda.ld_bf(c["args"]["w_in"], at)
+            c["put"](c["proj"], at, value)
+    gpu.barrier()
+
+
+@traced
 def dense_mix(c, bid):
     # Layer zero has one source, the immutable embedding in descriptor
     # field delta. Write the real bank for later launches. All reads of
@@ -2839,7 +2885,7 @@ def dense_k2(c, key, env, scratch):
 
 
 @traced
-def k1_body(c, c2, cp, key, li):
+def k1_body(c, c2, cp, key, li, lookup=False):
     """K1 of the layer (``kda.build``'s kernel body, its stages) behind the
     hand-off in. ``c``: K1's context, ``c2``: the core hand-off's (this layer's K2
     mailbox, CT and CF), ``cp``: the previous layer's FINAL (its mailbox)."""
@@ -2851,7 +2897,10 @@ def k1_body(c, c2, cp, key, li):
         c["args"].pin(PIN_K1)
     if const_expr(key.dense_first):  # noqa: SIM102 - compile-time guard
         if (li == 0) & (bid < 8):
-            dense_mix(c, bid)
+            if const_expr(lookup):
+                store_embedding(c, bid)
+            else:
+                dense_mix(c, bid)
     regular = ((bid < NA) & (li > 0)) if key.dense_first else (bid < NA)
     if regular:
         # INVARIANT (the AttnRes worker's jobs megaar_rk1 / rk3 / rk4,
@@ -2914,7 +2963,13 @@ def k1_body(c, c2, cp, key, li):
                 c["poll"]([(c["hrdy"], tid, 1)])
             gpu.barrier()
         if const_expr(key.dma_in):
-            native_input(c, reordered_tile(gi) if key.reorder else gi)
+            if const_expr(lookup):
+                if li == 0:
+                    lookup_input(c, reordered_tile(gi))
+                else:
+                    native_input(c, reordered_tile(gi))
+            else:
+                native_input(c, reordered_tile(gi) if key.reorder else gi)
         else:
             ops0 = kda.gemv_loads(c, rg0, range(kda.PER_WAVE))
             # group 1's first ``pre`` chunks in flight before the XRDY poll
@@ -3745,9 +3800,12 @@ def _selector(digest):
     )
 
 
-def build(key: RunBuild):
-    if key in _BUILDS:
-        return _BUILDS[key]
+def build(key: RunBuild, *, dense_lookup: bool = False):
+    if dense_lookup and key != dense_grid_key(_dense_entry()):
+        raise ValueError("Dense lookup requires the checked three-layer grid")
+    cache_key = (key, "dense_lookup") if dense_lookup else key
+    if cache_key in _BUILDS:
+        return _BUILDS[cache_key]
     s, L = key.tokens, key.qlen
     ns = key.nblocks + 1
     _, kk2 = k1_key(key), k2_key(key)
@@ -4144,7 +4202,8 @@ def build(key: RunBuild):
         assert lds_bytes(MainLds) >= 108544 and total_lds + 4096 <= LDS_BYTES
 
     up_panel = key.write_up_at or key.premix_at + 7 * premix.STRIDE
-    keyed = key_tuple(key, kda._SOURCES)
+    sources = kda._SOURCES + ("/dense_lookup" if dense_lookup else "")
+    keyed = key_tuple(key, sources)
     name = (
         f"k3_mono_kda_run_s{s}_l{L}_nb{key.nblocks}_o{key.opt}_late{key.late}"
         f"_ip{key.inproj}_k{key.kda0}_cf{key.cflag}_tail{key.tail}_tab{key.tab}_nap{key.nap}"
@@ -4257,7 +4316,13 @@ def build(key: RunBuild):
         + ("_final1" if key.final_join else "")
         + ("_term1" if key.terminal else "")
         + (fold_suffix if w2_fold else "_gn1" if key.gate_norm else "")
-        + ("_dense0compact" if key.dense_first else "")
+        + (
+            "_dense0lut"
+            if dense_lookup
+            else "_dense0compact"
+            if key.dense_first
+            else ""
+        )
         + ("_ns" if key.stream_states else "")
         + (
             "_tile"
@@ -4413,7 +4478,7 @@ def build(key: RunBuild):
             c1["wgt"] = sreg(k1s, lay1["wg1"][0], "wg1")
             c1["wst"] = wgt_stride(key)
         c1["waits"] = bool(waits_of(key) & 2)
-        if const_expr(key.dma_in and not key.join):  # noqa: SIM102
+        if const_expr(key.dma_in and not key.join and not dense_lookup):  # noqa: SIM102
             # Use the actual table row even on a previous-FINAL handoff.
             if li == 0:
                 dma_prime(c1, key, c1["args"]["w_in"], c1["dma"])
@@ -4654,7 +4719,7 @@ def build(key: RunBuild):
         elif const_expr(key.dense_first):
             # Only the 0,1,2 prefix is admitted. Keep addresses of the first
             # row opaque to the optimizer to avoid loop-invariant spilling.
-            k1_body(c1, ch, cp, key, slot)
+            k1_body(c1, ch, cp, key, slot, dense_lookup)
         elif const_expr(key.ent):
             if ent32(env, r0 + _AT["skip_k1"] // 8) == 0:
                 k1_body(c1, ch, cp, key, li)
@@ -4906,7 +4971,7 @@ def build(key: RunBuild):
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     ABI.check(run, launch)
-    _BUILDS[key] = launch
+    _BUILDS[cache_key] = launch
     return launch
 
 
@@ -5030,6 +5095,7 @@ def run_launch(
     health,
     alarm,
     tl=None,
+    dense_lookup: bool = False,
 ):
     """Host launcher: ``table`` the device descriptor table (``fill_table``),
     ``nlayers`` (1 .. MAX_LAYERS) its rows to run; ``scratch`` the runner's (K2's
@@ -5062,7 +5128,7 @@ def run_launch(
     ):
         raise ValueError("Invalid AttnRes moment scratch or layer count")
     assert k1s.numel() * k1s.element_size() >= k1s_bytes(key)
-    f = build(key)
+    f = build(key, dense_lookup=True) if dense_lookup else build(key)
     _run_compiled(
         f,
         table.data_ptr(),

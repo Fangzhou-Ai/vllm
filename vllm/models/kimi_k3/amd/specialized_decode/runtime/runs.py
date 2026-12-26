@@ -339,6 +339,7 @@ class DenseEntry(NamedTuple):
 
     consumer: "KdaRun"
     params: dict
+    panel: torch.Tensor | None = None
 
     def materialize(self):
         from vllm.models.kimi_k3.amd.specialized_decode.mono import dense_pair
@@ -445,7 +446,7 @@ class PendingExit(NamedTuple):
     out: torch.Tensor
     incoming: PendingFinal | DenseEntry | torch.Tensor
 
-    def issue(self, key, rows):
+    def issue(self, key, rows, *, dense_lookup=False):
         from vllm.models.kimi_k3.amd.specialized_decode.mono import run
 
         owner = self.head.owner
@@ -456,6 +457,7 @@ class PendingExit(NamedTuple):
             key,
             table=table,
             nlayers=len(self.rows) + int(key.dense_first),
+            dense_lookup=dense_lookup,
             k1s=owner.k1s,
             **runner.launch_args(),
             **runner.peer_args(),
@@ -510,7 +512,20 @@ class PendingExit(NamedTuple):
                 expected = grid
             if joined is None or joined != expected:
                 raise RuntimeError("Kimi dense exit changed during capture")
-            self.issue(joined, self.incoming.prepend(self.rows, row))
+            rows = self.incoming.prepend(self.rows, row)
+            panel = self.incoming.panel
+            if panel is not None:
+                # Only this private descriptor sees the short panel. Both
+                # materialize() paths retain the packed weight and ordinary key.
+                if not run.use_dense_grid(joined) or not (
+                    panel.shape == (8, 6288)
+                    and panel.dtype == torch.bfloat16
+                    and panel.device == self.incoming.params["prefix"].device
+                    and panel.is_contiguous()
+                ):
+                    raise RuntimeError("Kimi dense lookup changed during capture")
+                rows[0][run.ROW_FIELDS.index("w_in")] = panel.data_ptr()
+            self.issue(joined, rows, dense_lookup=panel is not None)
         else:
             rows = self.rows
             if key.k2tile:
@@ -914,11 +929,11 @@ def run_key(run, kernel: "WholeLayer", width: int, over: dict, bw: bool = False)
     return run.RunBuild(**{**base, **over})
 
 
-def compile_run(run, key) -> None:
+def compile_run(run, key, *, dense_lookup=False) -> None:
     """Compiles a run build without launching it (``layers.compile_build``)."""
     import os
 
-    launch = run.build(key)
+    launch = run.build(key, dense_lookup=True) if dense_lookup else run.build(key)
     old = os.environ.get("COMPILE_ONLY")
     os.environ["COMPILE_ONLY"] = "1"
     try:

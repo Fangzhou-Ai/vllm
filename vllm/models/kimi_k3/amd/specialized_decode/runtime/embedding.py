@@ -8,7 +8,16 @@ from vllm.triton_utils import tl, triton
 
 
 @triton.jit(debug=True)
-def _embed_begin(ids, table, dst, epoch, N: tl.constexpr, BLOCK: tl.constexpr):
+def _embed_begin(
+    ids,
+    table,
+    dst,
+    epoch,
+    N: tl.constexpr,
+    BLOCK: tl.constexpr,
+    projection=None,
+    out=None,
+):
     pid = tl.program_id(0)
     if pid == 0:
         tl.store(epoch, (tl.load(epoch).to(tl.int64) + 1).to(tl.int32))
@@ -21,6 +30,9 @@ def _embed_begin(ids, table, dst, epoch, N: tl.constexpr, BLOCK: tl.constexpr):
     col = pid % (7168 // BLOCK) * BLOCK + lane
     vector = tl.load(table + token * 7168 + col)
     tl.store(dst + pid * BLOCK + lane, vector)
+    if projection is not None:
+        projected = tl.load(projection + token * 6288 + col, mask=col < 6288, other=0)
+        tl.store(out + row * 6288 + col, projected, mask=col < 6288)
 
 
 def embed_begin(ids, table, epoch):
@@ -32,7 +44,17 @@ def embed_begin(ids, table, epoch):
     return dst
 
 
-def try_embed(ids, embedding, runner):
+def embed_panel(ids, table, epoch, projection):
+    # This graph owns both outputs. The table is immutable across captures.
+    dst = table.new_empty((8, 7168))
+    panel = projection.new_empty((8, 6288))
+    _embed_begin[(224,)](
+        ids, table, dst, epoch, table.shape[0], 256, projection, panel, num_warps=1
+    )
+    return dst, panel
+
+
+def target_table(ids, embedding, runner):
     """Only the unmodified replicated BF16 target with a plain mono epoch."""
     table = getattr(embedding, "_sd_full_weight", None)
     epoch = runner.epoch
@@ -58,4 +80,11 @@ def try_embed(ids, embedding, runner):
         or epoch.dtype != torch.int32
     ):
         return None
-    return embed_begin(ids, table, epoch)
+    return table
+
+
+def try_embed(ids, embedding, runner):
+    table = target_table(ids, embedding, runner)
+    if table is None:
+        return None
+    return embed_begin(ids, table, runner.epoch)

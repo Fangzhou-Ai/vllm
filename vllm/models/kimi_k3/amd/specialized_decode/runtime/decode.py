@@ -93,6 +93,7 @@ class Step(NamedTuple):
     kernels: Mapping[int, Kernel]  # by decoder layer, at this width
 
     epoch_started: bool = False
+    dense_panel: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def embed(self, model, ids: torch.Tensor):
         """The local copy returned to this forward owns the epoch increment."""
@@ -111,6 +112,11 @@ class Step(NamedTuple):
                 try_embed,
             )
 
+            if first.dense_lookup is not None:
+                pair = first.dense_lookup.embed(self, first, model.embed_tokens, ids)
+                if pair is not None:
+                    logger.info_once("K31_DENSE_LOOKUP fused target embedding")
+                    return pair[0], self._replace(epoch_started=True, dense_panel=pair)
             hidden = try_embed(ids, model.embed_tokens, first.runner)
             if hidden is not None:
                 logger.info_once(
@@ -360,6 +366,17 @@ class SpecializedDecode:
                 tp.cpu_group,
                 getattr(backbone, "aux_hidden_state_layers", ()),
             )
+            if tp_agree(
+                os.getenv("K31_DENSE_LOOKUP") == "1"
+                and os.getenv("K31_EMBED_EPOCH") == "1"
+                and dense_tail,
+                tp.cpu_group,
+            ):
+                from .dense_lookup import configure_lookup
+
+                configure_lookup(
+                    self.kernels[8][0], backbone.embed_tokens, tp.cpu_group
+                )
         self.failstop = FailStop(
             runner.health[FAILED : FAILED + 1], runner.rank, tp.world_size, tp.cpu_group
         )
