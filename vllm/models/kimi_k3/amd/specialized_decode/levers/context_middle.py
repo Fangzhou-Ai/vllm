@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Overlap one local DSpark FC with the final C1 Pair4 publication."""
 
+import os
 from contextlib import contextmanager
 
 import torch
@@ -63,6 +64,12 @@ class Projection:
         self.pending = None
         self.completed = None
 
+        self.mx = None
+        if os.getenv("K31_MX_CONTEXT") == "1":
+            from vllm.models.kimi_k3.amd.specialized_decode.levers import mx_context
+
+            self.mx = mx_context.prepare(fc)
+
         # Initialize the exact dispatch and stream's BLAS handle outside
         # capture. The dummy sources never alias persistent model buffers.
         rows = fc.weight.new_zeros((7, 8, 7168))
@@ -95,7 +102,10 @@ class Projection:
         self.branch.wait_stream(main)
         try:
             with torch.cuda.stream(self.branch):
-                local = self.fc.quant_method.apply(self.fc, packed)
+                if self.mx is None:
+                    local = self.fc.quant_method.apply(self.fc, packed)
+                else:
+                    local = self.mx.project(self.weight, packed)
             yield local
         finally:
             main.wait_stream(self.branch)
