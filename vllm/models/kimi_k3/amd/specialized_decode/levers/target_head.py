@@ -24,6 +24,8 @@ class TargetHead:
     target_graph: torch.cuda.CUDAGraph
     token: object = field(default_factory=object)
     context: context_fc.LocalContext | None = None
+    # Also retain the owning peer allocation, address table and shared bank.
+    fan: Any = None
 
     def run(self, model, hidden: torch.Tensor) -> torch.Tensor:
         # The target graph already projected its own final hidden states.
@@ -53,7 +55,7 @@ def _linear(model):
 
 
 @contextmanager
-def _append(manager, model, linear, desc):
+def _append(manager, model, linear, desc, fan=None):
     captured = None
     context = None
     fc = getattr(manager, "_sd_context_fc", None)
@@ -66,12 +68,20 @@ def _append(manager, model, linear, desc):
         assert hidden.shape == (8, 7168) and hidden.dtype == torch.bfloat16
         local = context_fc.project(fc, output) if fc is not None else None
         mx = getattr(linear, "_k31_mx_head", None)
+        capturing = torch.cuda.is_current_stream_capturing()
+        if capturing and fan is not None and fan.mx is not mx:
+            raise RuntimeError("Kimi target vocabulary owner changed")
         if mx is None:
             logits = linear._project_target_logits(hidden)
         else:
-            logits = linear._project_target_logits(hidden, mx_head=mx)
+            # A rank can be arbitrarily late during eager warmup, for
+            # example while binding a JIT launcher on its host thread.
+            if capturing and fan is not None:
+                logits = linear._project_target_logits(hidden, mx_head=mx, fan=fan)
+            else:
+                logits = linear._project_target_logits(hidden, mx_head=mx)
             logger.info_once("K31_HEAD_MXFP8 attached the target vocabulary shard")
-        if torch.cuda.is_current_stream_capturing():
+        if capturing:
             assert captured is None and logits.shape == (8, 163840)
             captured = logits
             context = local
@@ -93,6 +103,7 @@ def _append(manager, model, linear, desc):
         captured,
         manager.graphs[desc],
         context=context,
+        fan=fan,
     )
     if context is not None:
         logger.info("K31_CONTEXT_FC captured the local DSpark projection")
@@ -138,7 +149,10 @@ def capture(manager, model, has_lora: bool, has_aux: bool):
         logger.info("Kimi target head graph skipped for unsupported layout")
         yield
         return
-    with _append(manager, model, linear, desc):
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import head_fan
+
+    fan = head_fan.setup(linear, tp)
+    with _append(manager, model, linear, desc, fan):
         yield
 
 

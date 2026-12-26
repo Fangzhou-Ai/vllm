@@ -128,6 +128,20 @@ class MonoRunner:
                 # A separate shared projection for the adjacent DSA at 92.
                 if os.getenv("K31_FINAL_JOIN") == "1":
                     nbytes += dsa_pre.SHARE_BYTES
+        # Reserve private target logits after *all* attention peer regions.
+        # This local reservation never changes the addresses of other users.
+        self.head_offset = 0
+        if (
+            self.world == 8
+            and self.dcp == 1
+            and os.getenv("K31_HEAD_FAN") == "1"
+            and os.getenv("K31_HEAD_MXFP8") == "1"
+            and os.getenv("K31_TARGET_HEAD_INLINE") == "1"
+        ):
+            from .head_fan import WORDS
+
+            self.head_offset = (nbytes + 255) // 256 * 256
+            nbytes = self.head_offset + WORDS * 4
         self.peers = PeerBuffer(nbytes, tp.cpu_group, self.rank, tp.world_size, device)
         self.peers.bytes.zero_()
         self.peers.bytes[sent_lo : sent_lo + layer.sent_bytes()].fill_(0xFF)
@@ -135,6 +149,11 @@ class MonoRunner:
         torch.distributed.barrier(group=tp.cpu_group)
         layer.SENT_READY = True
         self.peer_table = self.peers.addresses + PEER_HEAD
+        # The graph stores raw addresses. Keep their table for the entire
+        # lifetime of the runner, including graph release and recapture.
+        self.head_peers = (
+            self.peers.addresses + self.head_offset if self.head_offset else None
+        )
         self.alarm = int(self.peers.addresses[0].item()) + 4 * self.rank
         self.flags = self.peers.bytes[: 4 * tp.world_size].view(torch.int32)
         self.fault: dict = {}  # K2Build's fault_* fields (tests only)
