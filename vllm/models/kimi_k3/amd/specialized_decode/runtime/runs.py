@@ -91,6 +91,7 @@ _NOT_OVERRIDABLE = frozenset(
         "ar_ahead",
         "final_join",
         "terminal",
+        "local_fc",
         "dense_first",
         "dense_mx",
         "share_off",

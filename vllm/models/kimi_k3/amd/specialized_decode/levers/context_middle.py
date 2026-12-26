@@ -177,7 +177,7 @@ class Projection:
         return True
 
     @contextmanager
-    def publish(self, call, *, terminal=False):
+    def publish(self, call, *, terminal=False, split=False):
         # try_publish already validated the stream, top-k buffers, score
         # shape and TP8 group. A terminal selector has transferred
         # the live row to its own K2 on this stream before branching.
@@ -196,8 +196,19 @@ class Projection:
         ):
             yield
             return
-        with self._project(packed) as local:
-            yield
+        if terminal and split and self.mx is not None:
+            # A terminal join has packed on this capture stream. The
+            # projection consumes no peer data and adds no TP operations.
+            if not (
+                torch.cuda.is_current_stream_capturing()
+                and torch.cuda.current_stream().cuda_stream == stream
+            ):
+                raise RuntimeError("DSpark terminal FC lost its capture stream")
+            with self.mx.parts(self.weight, packed) as (slots, local):
+                yield slots
+        else:
+            with self._project(packed) as local:
+                yield
         self.completed = (out, sources, local)
 
     def matches(self, out, aux):

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Optional MXFP8 local DSpark context projection on the terminal branch."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -63,7 +64,9 @@ class ContextBank:
             and _stamp(self.bank) == self.bank_stamp
         )
 
-    def project(self, weight, x):
+    @contextmanager
+    def parts(self, weight, x):
+        """Keep the operands live from pack through the ordered FP32 sum."""
         import flydsl.expr as fx
         from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
@@ -81,21 +84,25 @@ class ContextBank:
             and x.device.index == torch.accelerator.current_device_index()
         ):
             raise RuntimeError("DSpark context projection lost its static layout")
-        pack, project, combine = kernels()
+        pack, _, combine = kernels()
         stream = fx.Stream(torch.cuda.current_stream())
         work = x.new_empty((ACT + 8 * K // 32,), dtype=torch.int32)
         partial = x.new_empty((PARTS, 8, N), dtype=torch.float32)
         out = x.new_empty((8, N))
         _run_compiled(pack, x.data_ptr(), work.data_ptr(), stream)
-        _run_compiled(
-            project,
-            work.data_ptr(),
-            self.bank.data_ptr(),
-            self.bank.data_ptr() + N * K,
-            partial.data_ptr(),
-            stream,
-        )
+        yield (work.data_ptr(), self.bank.data_ptr(), partial.data_ptr()), out
         _run_compiled(combine, partial.data_ptr(), out.data_ptr(), stream)
+
+    def project(self, weight, x):
+        import flydsl.expr as fx
+        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+        from vllm.models.kimi_k3.amd.specialized_decode.draft.mx_context import kernels
+
+        with self.parts(weight, x) as ((work, bank, partial), out):
+            _, project, _ = kernels()
+            stream = fx.Stream(torch.cuda.current_stream())
+            _run_compiled(project, work, bank, bank + N * K, partial, stream)
         return out
 
 

@@ -107,6 +107,7 @@ class TerminalJoin(NamedTuple):
 
     owner: Any
     key: Any
+    fc_key: Any = None
 
     def launch(self, op, call, core, prefix, bank, m1b, attn):
         from vllm.models.kimi_k3.amd.specialized_decode.levers import context_cat
@@ -131,12 +132,20 @@ class TerminalJoin(NamedTuple):
             terminal_out=out,
         )
         table = self.owner.tables.take()
-        self.owner.tables.defer(table, [entry.row])
-        # Only the local projection can overlap this launch. Rejoin before
-        # returning the delta to the model's output AttnRes.
-        with context_cat.overlap(call, terminal=True):
+        # Use the ordinary terminal key unless capture has supplied a
+        # validated local projection. The K2 row and TP protocol are identical.
+        with context_cat.overlap(
+            call, terminal=True, split=self.fc_key is not None
+        ) as slots:
+            key = self.key
+            rows = [entry.row]
+            if slots is not None:
+                assert self.fc_key is not None and len(slots) == 3
+                rows.append([*slots, *([0] * (run.ROW_WORDS - 3))])
+                key = self.fc_key
+            self.owner.tables.defer(table, rows)
             run.run_launch(
-                self.key,
+                key,
                 table=table,
                 nlayers=1,
                 k1s=self.owner.k1s,
@@ -205,6 +214,23 @@ def configure_final(runner, by, cpu, aux):
         if tp_agree(terminal is not None, cpu):
             by[92].terminal_join = terminal
             logger.info("K31_TERMINAL_PAIR4 compiled DSA 92 selector and K2")
+            assert terminal is not None
+            if not tp_agree(
+                os.getenv("K31_TERMINAL_FC") == "1"
+                and os.getenv("K31_MX_CONTEXT") == "1"
+                and run.use_terminal_k2(terminal.key),
+                cpu,
+            ):
+                return
+            try:
+                fc_key = replace(terminal.key, local_fc=True)
+                compile_run(run, fc_key)
+            except Exception as exc:
+                logger.warning("K31_TERMINAL_FC setup failed (%s)", exc)
+                fc_key = None
+            if tp_agree(fc_key is not None, cpu):
+                by[92].terminal_join = terminal._replace(fc_key=fc_key)
+                logger.info("K31_TERMINAL_FC compiled DSA 92 with local context")
 
 
 class FinalPending:

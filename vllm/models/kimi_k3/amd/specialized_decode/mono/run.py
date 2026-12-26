@@ -55,6 +55,8 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T, as_ir_value
 
+from vllm.models.kimi_k3.amd.specialized_decode.draft import mx_context
+from vllm.models.kimi_k3.amd.specialized_decode.levers import mx_context as fc_layout
 from vllm.models.kimi_k3.amd.specialized_decode.mono import dense
 from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
 from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import back as k2a
@@ -508,6 +510,7 @@ class RunBuild:
     # One DSA K2 row, one D1a row, and a third descriptor holding the FC pointers.
     final_join: bool = field(default=False, kw_only=True)
     terminal: bool = field(default=False, kw_only=True)
+    local_fc: bool = field(default=False, kw_only=True)
     # Wave-local activations for shared C1 DSA exits with sd_pair.
     exit_regs: int = field(default=0, kw_only=True)
     # Pair shared-down jobs on an eligible pulled C1 join. The runtime
@@ -851,6 +854,8 @@ def use_w2_fold(key: RunBuild) -> bool:
 
 def use_terminal_k2(key: RunBuild) -> bool:
     """Reuse the eight-row expert schedule on the single DSA 91 or 92 row."""
+    if key.local_fc and not key.terminal:
+        return False
     if key.final_join == key.terminal:
         return False
     if key.final_join:
@@ -882,6 +887,7 @@ def use_terminal_k2(key: RunBuild) -> bool:
         inline_top=key.inline_top,
         final_join=key.final_join,
         terminal=key.terminal,
+        local_fc=key.local_fc,
         exit_regs=int(key.final_join),
         share_off=key.share_off,
         exit_pre=key.exit_pre,
@@ -3822,6 +3828,26 @@ def ahead_entry(env, key, bid, tid, appended=False):
 
 
 @traced
+def _terminal_fc(src, weight, partial, red, bid, tid):
+    """Compute the same seven local projection parts as mx_context.kernels."""
+    part = (bid < 56).select(fx.Int32(0), fx.Int32(3))
+    end = (bid < 56).select(fx.Int32(3), fx.Int32(7))
+    tile = bid % 56
+    scales = weight + fc_layout.N * fc_layout.K
+    while part < end:
+        task = part * 56 + tile
+        value = mx_context.product(src, weight, scales, tid, task)
+        fx.ptr_store(value, red + tid * 4)
+        gpu.barrier()
+        if tid < 64:
+            mx_context.store_parts(red, partial, task, tid)
+        # Wave zero has read all eight partials before the next product
+        # or DSA role can overwrite the same MainLds allocation.
+        gpu.barrier()
+        part = part + 1
+
+
+@traced
 def dsa_entry(env, key):
     """The top 128 CTAs produce split partials; 48 tasks merge into tagged CT."""
     dk = entry_key(key)
@@ -3870,6 +3896,18 @@ def dsa_entry(env, key):
             )
         )
         gpu.barrier()
+    if const_expr(key.local_fc):  # noqa: SIM102 - compile-time guard
+        # The selector has released MainLds. CTAs 128..255 own the
+        # attention splits. Do three parts before merge or four before O.
+        if (bid >= 0) & (bid < 112):
+            _terminal_fc(
+                ent64(env, ROW_WORDS),
+                ent64(env, ROW_WORDS + 1),
+                ent64(env, ROW_WORDS + 2),
+                env["fc_red"],
+                bid,
+                tid,
+            )
     if const_expr(key.ar_ahead):  # noqa: SIM102 - compile-time guard
         # No DSA merge or split task uses this range. The selector has
         # returned and its LDS is free. Resume the usual O schedule below.
@@ -4006,6 +4044,11 @@ def build(key: RunBuild, *, dense_lookup: bool = False):
         assert (TP_, WAVES, gemv.ROWS, gemv.KCH) == (8, 8, 16, 128)
         assert (HIDDEN, k2b.E, k2b.LAT, k2b.SI) == (7168, 896, 3584, 768)
         assert (k2b.R_PARTS, k2b.L_PARTS) == (4, 2)
+    if key.local_fc:
+        assert key.terminal and key.inline_top and use_terminal_k2(key)
+        assert NA == 56 and WAVES == 8 and ROW_WORDS + 3 <= PEER0
+        assert _AT["skip_k1"] // 8 >= 3 and THREADS * 4 <= WAVES * 8 * 128
+        assert (fc_layout.PARTS, fc_layout.N, fc_layout.K) == (7, 896, 35840)
     if key.terminal:
         assert can_terminal(key)
         assert (BLOCKS, THREADS, TP_, HIDDEN) == (256, 512, 8, 7168)
@@ -4507,6 +4550,7 @@ def build(key: RunBuild, *, dense_lookup: bool = False):
         + (f"_k2t{key.k2tile}" if key.k2tile else "")
         + ("_final1" if key.final_join else "")
         + ("_term1" if key.terminal else "")
+        + ("_ctx1" if key.local_fc else "")
         + (fold_suffix if w2_fold else "_gn1" if key.gate_norm else "")
         + (
             "_dense0lut"
@@ -5101,6 +5145,8 @@ def build(key: RunBuild, *, dense_lookup: bool = False):
             if tid == 0:
                 fx.ptr_store(memrealtime(), tls + (TL_RUN + 9))
         if const_expr(key.join):
+            if const_expr(key.local_fc):
+                env["fc_red"] = main.uk.peek().p.ptr
             env["dlds"] = main.dsa.peek().raw.ptr
             env["mlat"] = main.m1b.peek().lat.ptr
             env["mcw"] = main.m1b.peek().cw.ptr
@@ -5299,7 +5345,7 @@ def run_launch(
     assert 1 <= nlayers <= MAX_LAYERS
     if key.terminal:
         assert nlayers == 1 and can_terminal(key)
-        assert table.shape[0] >= 1 and table.shape[1] == ROW_WORDS
+        assert table.shape[0] >= 1 + int(key.local_fc) and table.shape[1] == ROW_WORDS
         assert k1s.device == scratch.device == table.device
         assert k1s.is_contiguous() and k1s.data_ptr() % 256 == 0
         assert k1s.dtype == torch.uint8 and k1s.nbytes >= k1s_bytes(key)

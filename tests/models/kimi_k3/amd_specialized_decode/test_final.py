@@ -342,13 +342,7 @@ def _terminal_fixture(monkeypatch):
     return runner, by
 
 
-def test_terminal_expert_schedule(monkeypatch):
-    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
-
-    runner, by = _terminal_fixture(monkeypatch)
-    head = by[88]
-    plain = final._candidate(runner, by, AUX)
-    ordinary = final._terminal(plain)
+def _fast_schedule(head):
     head.exit_key = replace(
         head.exit_key,
         lat_pair=2,
@@ -367,6 +361,16 @@ def test_terminal_expert_schedule(monkeypatch):
         ug_scale=1,
         w2_scale=1,
     )
+
+
+def test_terminal_expert_schedule(monkeypatch):
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    runner, by = _terminal_fixture(monkeypatch)
+    head = by[88]
+    plain = final._candidate(runner, by, AUX)
+    ordinary = final._terminal(plain)
+    _fast_schedule(head)
     assert not run.use_terminal_k2(head.exit_key)
     assert run.use_k1_perm(head.exit_key) and run.can_pack_w2(head.exit_key)
     plan = final._candidate(runner, by, AUX)
@@ -489,7 +493,52 @@ def test_terminal_rollback(monkeypatch, mode):
         assert votes[-1] is False
 
 
-def test_terminal_launch(monkeypatch):
+@pytest.mark.parametrize(
+    "mode", ["off", "no_mx", "plain", "veto", "compile", "peer", "on"]
+)
+def test_terminal_fc_admission(monkeypatch, mode):
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    r, by = _terminal_fixture(monkeypatch)
+    if mode != "plain":
+        _fast_schedule(by[88])
+    monkeypatch.setenv("K31_TERMINAL_FC", "0" if mode == "off" else "1")
+    monkeypatch.setenv("K31_MX_CONTEXT", "0" if mode == "no_mx" else "1")
+    builds, votes = [], []
+
+    def agree(ok, group):
+        votes.append(ok)
+        return ok and not (
+            (mode == "veto" and len(votes) == 5) or (mode == "peer" and len(votes) == 6)
+        )
+
+    def compile_run(module, key):
+        builds.append(key)
+        if key.local_fc and mode == "compile":
+            raise RuntimeError("local FC only")
+
+    monkeypatch.setattr(peer, "tp_agree", agree)
+    monkeypatch.setattr(runs, "compile_run", compile_run)
+    final.configure_final(r, by, None, AUX)
+    terminal = by[92].terminal_join
+    assert terminal.key == builds[1] and not terminal.key.local_fc
+    assert len(builds) == (3 if mode in ("compile", "peer", "on") else 2)
+    if mode == "on":
+        split = terminal.fc_key
+        assert split == replace(terminal.key, local_fc=True) == builds[2]
+        assert run.use_terminal_k2(split)
+        assert run.entry_key(split) == run.entry_key(terminal.key)
+        assert run.k1s_layout(split) == run.k1s_layout(terminal.key)
+        assert not run.use_terminal_k2(replace(builds[0], local_fc=True))
+        monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "local_fc=1")
+        with pytest.raises(ValueError, match="local_fc"):
+            runs.build_overrides(["local_fc"])
+    else:
+        assert terminal.fc_key is None
+
+
+@pytest.mark.parametrize("mode", ["ordinary", "no_bank", "split"])
+def test_terminal_launch(monkeypatch, mode):
     from contextlib import contextmanager
 
     from vllm.models.kimi_k3.amd.specialized_decode.levers import (
@@ -500,7 +549,10 @@ def test_terminal_launch(monkeypatch):
     from vllm.models.kimi_k3.amd.specialized_decode.runtime import dsa
 
     r, by = _terminal_fixture(monkeypatch)
+    _fast_schedule(by[88])
     terminal = final._terminal(final._candidate(r, by, AUX))
+    if mode != "ordinary":
+        terminal = terminal._replace(fc_key=replace(terminal.key, local_fc=True))
     last = by[92]
     last.terminal_join = terminal
     tables = runs.RunTables(torch.device("cpu"), run.MAX_LAYERS, run.ROW_WORDS)
@@ -524,6 +576,18 @@ def test_terminal_launch(monkeypatch):
         yield source
         events.append("rejoin")
 
+    slots = (0x1000, 0x2000, 0x3000)
+
+    @contextmanager
+    def parts(weight, x):
+        assert weight is middle.weight and x is packed and call.pending is None
+        events.append("pack")
+        yield slots, packed
+        events.append("sum")
+
+    middle.weight = object()
+    middle.mx = None if mode == "no_bank" else SimpleNamespace(parts=parts)
+
     def entry(*args, **kw):
         x = kw["dsa_in"]["inline_pair4"]
         assert x[0] is logits and x[1] is ends and x[2] is r.pull.workspace
@@ -533,7 +597,8 @@ def test_terminal_launch(monkeypatch):
         return SimpleNamespace(row=row)
 
     def launch(key, **kw):
-        assert key == terminal.key and kw["nlayers"] == 1
+        assert key == (terminal.fc_key if mode == "split" else terminal.key)
+        assert kw["nlayers"] == 1
         assert kw["k1s"] is terminal.owner.k1s
         assert tables.pending[0][0] is kw["table"]
         events.append("launch")
@@ -552,7 +617,15 @@ def test_terminal_launch(monkeypatch):
         out = last.post(None, prefix, None, {}, attn)
     finally:
         context_cat._active.reset(token)
-    assert events == ["fc", "launch", "rejoin"]
+    rows = tables.pending[0][1]
+    if mode == "split":
+        assert events == ["pack", "launch", "sum"]
+        assert len(rows) == 2
+        assert rows[1] == list(slots) + [0] * (run.ROW_WORDS - 3)
+        assert rows[1][run.ROW_FIELDS.index("skip_k1")] == 0
+    else:
+        assert events == ["fc", "launch", "rejoin"]
+        assert len(rows) == 1
     assert middle.completed is not None
     assert middle.completed[2] is packed and not call.published
     assert out.data_ptr() != prefix.data_ptr()
