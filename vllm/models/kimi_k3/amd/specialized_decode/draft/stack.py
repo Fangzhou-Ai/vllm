@@ -107,6 +107,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.sync import (
     Mailbox,
     _noted,
     _spin,
+    _tag_tree,
     preg,
     publish,
     sent_word,
@@ -556,21 +557,64 @@ def ar_load(mb, a, starts, live):
     return _spin(load_all, pending, mb.health, mb.alarm, rid, fx.Int32(starts[0]), SENT)
 
 
-def _act_specs(c, k):
-    """Two aligned two-pair reads per row_loads vector, including tail lanes."""
+# The tagged stack always uses this protocol, for both plain and gathered
+# signatures. The private workspace is not shared with another stack.
+ACT_PAIRS = 7 * 1792 // 2
+ACT_CLEARS = ACT_PAIRS // (4 * NR)
+assert ACT_PAIRS == 6272 and ACT_CLEARS == 49 and 4 * ACT_CLEARS * NR == ACT_PAIRS
+
+
+@traced
+def _clear_act(c, r):
+    # All 32 reducers enter this branch before reducing AR1. The existing
+    # row_squares vmcnt(0) + CTA barrier precedes every MSQ1 publication.
+    # No producer or consumer can proceed without every contributing MSQ1.
+    tid = c["tid"]
+    if tid < ACT_CLEARS:
+        i = (r * ACT_CLEARS + tid) * 4
+        bo.buffer_store(
+            fx.Vector.filled(4, SENT, fx.Int32),
+            rsrc(c["act"].value),
+            i,
+            cache_modifier=CM_DEV,
+        )
+
+
+def _act_starts(c, k):
     assert k == 1792 and c["S"] == 7 and THREADS == 512
-    words = c["S"] * k // 8
-    return [
-        (c["act"], 4 * fx.min(c["tid"] + THREADS * i, words - 1) + 2 * j, 2)
-        for i in range(4)
-        for j in range(2)
-    ]
+    return [4 * fx.min(c["tid"] + THREADS * i, ACT_PAIRS // 4 - 1) for i in range(4)]
 
 
 def _act_loads(c, k):
-    batch = c["poll"](_act_specs(c, k))
+    addr = c["act"]
+    mb = c["mb"]
+    buf = rsrc(_noted(addr, "poll"))
+    starts = _act_starts(c, k)
+
+    def load_all():
+        words = []
+        for i in starts:
+            v = fx.Vector(
+                bo.buffer_load(
+                    buf,
+                    i,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
+                )
+            )
+            words.extend([v[j] for j in range(4)])
+        return fx.Vector.from_elements(words, fx.Int32)
+
+    def pending(v):
+        # No atomicity across dwords is assumed. A nonempty cell cannot
+        # change until all consumers finish and the next graph launches.
+        return _tag_tree([v[j] for j in range(16)], "v_max3_u32") == fx.Int32(SENT)
+
+    rid = mb.region_ids[addr.region]
+    words = _spin(load_all, pending, mb.health, mb.alarm, rid, starts[0], SENT)
     return [
-        fx.Vector.from_elements(batch[2 * i] + batch[2 * i + 1], fx.Int32)
+        fx.Vector.from_elements([words[4 * i + j] for j in range(4)], fx.Int32)
         for i in range(4)
     ]
 
@@ -956,6 +1000,9 @@ def build_stack(
         assert dk.LAUNCH_SLOTS % 2 == 0 and BLOCKS * 4 <= 2048
     s, inter = key.tokens, key.inter
     lay = scratch_layout(key, tagged_qkv=tagged_qkv)
+    if tagged_qkv:
+        # Keep the slot ABI. Only the first half holds active words.
+        assert lay["act"][0] % 256 == 0 and lay["act"][1] == ACT_PAIRS * 8
     if lookup:
         assert lay["msq2"][1] == 224 * 8 and lay["qkvp"][1] == 448 * 64 * 8
         assert SW_K <= 143 and (QKV_FINISH, NW, AR_WIDTH, NR) == (208, 224, 2, 32)
@@ -987,7 +1034,7 @@ def build_stack(
         keyed += (("epoch", True),)
     name += "_embed" if gather else ""
     if tagged_qkv:
-        name += "_qkv"
+        name += "_qkv_act"
         keyed += (("tagged_qkv", True),)
     if first != "stock":
         name += "_" + first
@@ -1157,6 +1204,8 @@ def build_stack(
 
             # ---- reducers: AR1 + residual -> RES, MSQ1
             if is_red:
+                if const_expr(tagged_qkv):
+                    _clear_act(c, rb)
                 ar_reduce(
                     c,
                     rb,

@@ -784,15 +784,25 @@ def test_draft_stack_activation_pairs(monkeypatch: pytest.MonkeyPatch) -> None:
     reads: list[int] = []
     for tid in range(stack.THREADS):
         c = {"act": "act", "S": 7, "tid": tid}
-        specs = stack._act_specs(c, INTER)
-        assert len(specs) == 8
-        for i, (address, start, count) in enumerate(specs):
-            vector = tid + (i // 2) * stack.THREADS
-            assert address == "act" and count == 2 and start % 2 == 0
-            assert start == 4 * min(vector, pairs // 4 - 1) + 2 * (i % 2)
+        starts = stack._act_starts(c, INTER)
+        assert len(starts) == 4
+        for i, start in enumerate(starts):
+            vector = tid + i * stack.THREADS
+            assert start == 4 * min(vector, pairs // 4 - 1)
             if vector < pairs // 4:
-                reads.extend((start, start + 1))
+                reads.extend(range(start, start + 4))
     assert sorted(reads) == list(range(pairs))
+    assert stack.ACT_CLEARS <= stack.THREADS
+    cleared = [
+        4 * (r * stack.ACT_CLEARS + tid) + j
+        for r in range(stack.NR)
+        for tid in range(stack.ACT_CLEARS)
+        for j in range(4)
+    ]
+    assert cleared == list(range(pairs))
+    key = replace(_key(7, pre=True), kv_fp8=True)
+    offset, size = stack.scratch_layout(key, tagged_qkv=True)["act"]
+    assert offset % 256 == 0 and size == pairs * 8
 
 
 def test_draft_stack_attention_pairs(monkeypatch: pytest.MonkeyPatch) -> None:

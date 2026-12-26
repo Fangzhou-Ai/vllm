@@ -92,6 +92,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ranks import peer_bases
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.sync import (
     Mailbox,
+    _noted,
     poll_sent,
     preg,
     publish,
@@ -313,7 +314,7 @@ def store_act(c, acc, task, inter, prefetch, nloads):
     rows) x S tokens -> bf16 gate / up (the GEMM's output) -> bf16(bf16(silu(
     gate)) x up) (vLLM's SiluAndMul) -> ACT [S, I] (device scope), then
     ``prefetch()`` (``nloads`` loads per thread, returned). The private stack
-    epoch permits a tag on each pair. Plain ACT rows need a separate flag
+    uses one sentinel per pair. Plain ACT rows need a separate flag
     after draining the stores while leaving the newer prefetch in flight."""
     tagged = c.get("tagged_qkv", False)
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
@@ -329,7 +330,12 @@ def store_act(c, acc, task, inter, prefetch, nloads):
             e2 = hw_exp2(g * fx.Float32(-LOG2E))
             act.append(bf16_round(g / (fx.Float32(1.0) + e2)) * u)
         if const_expr(tagged):
-            c["mb"].put_bf(c["act"], tt * inter + 8 * task + j0, act)
+            bo.buffer_store(
+                sent_word(bf16_pair(act[0], act[1])),
+                rsrc(_noted(c["act"], "put")),
+                (tt * inter + 8 * task + j0) // 2,
+                cache_modifier=CM_DEV,
+            )
         else:
             bo.buffer_store(
                 bf16_pair(act[0], act[1]),
