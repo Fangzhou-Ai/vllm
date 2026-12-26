@@ -1114,6 +1114,20 @@ def route_grid_pair(wave, lane):
     return wave * (E // TP) + lane * 2
 
 
+def _grid_prior_pair(got, j, bias):
+    left = f32_of(got[0][j])
+    right = f32_of(got[4][j])
+    for part in range_constexpr(1, 4):
+        left = left + f32_of(got[part][j])
+        right = right + f32_of(got[4 + part][j])
+    # One common sigmoid and bias. Ignore an invalid prior.
+    left = (left == left).select(left, right)
+    lg = (right > left).select(right, left)
+    sg = hw_rcp(fx.Float32(1.0) + hw_exp2(lg * fx.Float32(-LOG2E)))
+    sc = sg + bias
+    return _okey((sc == sc).select(sc, fx.Float32(-3.0e38)))
+
+
 def _grid_values(got, j, bias):
     lg = f32_of(got[0][j])
     for part in range_constexpr(1, 4):
@@ -1217,7 +1231,35 @@ def route_grid(c, t):
     ]
     bits = c.get("route_mantissa", 0)
     tilt = c.get("route_tilt", 0)
-    if const_expr(bits or tilt):
+    if const_expr(tilt == 32):
+        # Identity via two copies of the current row when t < 2.
+        prev1 = (t > 1).select(t - 1, t)
+        prev2 = (t > 1).select(t - 2, t)
+        previous = [
+            (c["rlogp_own"], rlogp_pair(wave, part, c["S"], prev1, r), 2)
+            for part in range(4)
+        ]
+        # Only same-request C1. Same epoch/slot and identical source order.
+        older = [
+            (c["rlogp_own"], rlogp_pair(wave, part, c["S"], prev2, r), 2)
+            for part in range(4)
+        ]
+        packet = c["poll"](specs + previous + older, batch=12)
+        got = packet[:4]
+        k0, s0 = _grid_values(got, 0, bias[0])
+        k1, s1 = _grid_values(got, 1, bias[1])
+        a0 = _grid_prior_pair(packet[4:], 0, bias[0])
+        a1 = _grid_prior_pair(packet[4:], 1, bias[1])
+        # Only ranking uses the prior. Keep the current sigmoids for mixing.
+        diff0 = (a0 > k0).select(a0, k0) - k0
+        diff1 = (a1 > k1).select(a1, k1) - k1
+        low = fx.Uint32(12 << 16)
+        cap = fx.Uint32(384 << 16)
+        e0 = (diff0 > low).select(diff0, low) - low
+        e1 = (diff1 > low).select(diff1, low) - low
+        k0 = k0 + ((e0 < cap).select(e0, cap) >> 1)
+        k1 = k1 + ((e1 < cap).select(e1, cap) >> 1)
+    elif const_expr(bits or tilt):
         # All eight rows belong to one request. The only auxiliary
         # score comes from the same expert on the earliest row.
         # Keep the original sigmoid weights and full row-zero ranking.

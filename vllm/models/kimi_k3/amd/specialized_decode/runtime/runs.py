@@ -1508,12 +1508,12 @@ def _configure_route_mantissa(by, cpu, compile_run):
     if levers.is_conc1():
         if mode in ("4", "5", "6") and tilt in (None, "0"):
             requested = int(mode)
-        if tilt in ("12", "16") and mode in (None, "0"):
+        if tilt in ("12", "16", "32") and mode in (None, "0"):
             requested = int(tilt)
     chosen = tp_min(requested, cpu)
     if not chosen or not tp_agree(requested == chosen, cpu):
         return
-    field = "route_tilt" if chosen in (12, 16) else "route_mantissa"
+    field = "route_tilt" if chosen in (12, 16, 32) else "route_mantissa"
     name = "K31_" + field.upper()
 
     staged = []

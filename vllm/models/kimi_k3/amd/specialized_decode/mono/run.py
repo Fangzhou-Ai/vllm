@@ -683,8 +683,8 @@ class RunBuild:
             6,
         ):
             raise ValueError("KDA route_mantissa requires 0, 4, 5 or 6")
-        if type(self.route_tilt) is not int or self.route_tilt not in (0, 12, 16):
-            raise ValueError("KDA route_tilt requires 0, 12 or 16")
+        if type(self.route_tilt) is not int or self.route_tilt not in (0, 12, 16, 32):
+            raise ValueError("KDA route_tilt requires 0, 12, 16 or 32")
         if self.route_tilt and self.route_mantissa:
             raise ValueError("KDA route_mantissa and route_tilt cannot be combined")
         if (self.route_mantissa or self.route_tilt) and not (
@@ -1152,7 +1152,7 @@ def can_overlap_final(key: RunBuild) -> bool:
 def _grid_mode(key: RunBuild) -> int:
     """A single digit to stay within the device symbol length budget."""
     if key.route_tilt:
-        return 7 if key.route_tilt == 12 else 8
+        return {12: 7, 16: 8, 32: 2}[key.route_tilt]
     return key.route_mantissa or 1
 
 
