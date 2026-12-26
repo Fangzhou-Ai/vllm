@@ -123,8 +123,9 @@ def _project(blk, tid, src, weights, scales):
 
     def ingress(j):
         pos = (j * 8 + wave) * 256 + low
-        xh = _i8(x, pos, 128, 0)
-        xl = _i8(x, ACT_WORDS + pos, 128, 0)
+        # Issue the ten non-temporal weight loads before the four
+        # activation loads. These barriers constrain compiler scheduling
+        # without draining the in-flight vectors.
         y = [
             _i8(
                 w,
@@ -134,6 +135,9 @@ def _project(blk, tid, src, weights, scales):
             )
             for g in range(GROUPS)
         ]
+        rocdl.sched_barrier(0)
+        xh = _i8(x, pos, 128, 0)
+        xl = _i8(x, ACT_WORDS + pos, 128, 0)
         rocdl.sched_barrier(0)
         return xh, xl, y
 
