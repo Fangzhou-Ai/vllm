@@ -80,6 +80,7 @@ _NOT_OVERRIDABLE = frozenset(
         "owner_final",
         "final_sync",
         "route_grid",
+        "route_mantissa",
         "w2_group",
         "premix_at",
         "early_lse",
@@ -1493,6 +1494,48 @@ def _early_lse(run, runner, head, key, first, blocks, cpu, extra=frozenset()):
     return key
 
 
+def _configure_route_mantissa(by, cpu, compile_run):
+    """Install approximate grid ranking only if every TP rank can use it."""
+    from vllm.models.kimi_k3.amd.specialized_decode import levers
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    from .peer import tp_agree, tp_min
+
+    mode = os.getenv("K31_ROUTE_MANTISSA")
+    requested = int(mode) if mode in ("4", "5", "6") and levers.is_conc1() else 0
+    bits = tp_min(requested, cpu)
+    if not bits or not tp_agree(requested == bits, cpu):
+        return
+
+    staged = []
+    variants = {}
+    try:
+        for i in range(4, 89, 4):
+            head = by[i]
+            key = head.exit_key
+            if key is None:
+                break
+            if key not in variants:
+                candidate = replace(key, route_mantissa=bits)
+                if (
+                    run.entry_key(candidate) != run.entry_key(key)
+                    or run.k1s_layout(candidate) != run.k1s_layout(key)
+                    or run.exit_build(candidate) != run.exit_build(key)
+                ):
+                    break
+                compile_run(run, candidate)
+                variants[key] = candidate
+            staged.append((head, variants[key]))
+    except Exception as exc:
+        logger.warning("Kimi approximate ranking unavailable (%s)", exc)
+    if not tp_agree(len(staged) == 22, cpu):
+        logger.warning("K31_ROUTE_MANTISSA=%d unavailable, keeping exact grid", bits)
+        return
+    for head, candidate in staged:
+        head.exit_key = candidate
+    logger.info("K31_ROUTE_MANTISSA=%d admitted on 22 TP8 groups", bits)
+
+
 def configure_exits(runner, by, cpu, aux):
     """Append one scored DSA projection to each compatible group."""
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
@@ -1821,6 +1864,7 @@ def configure_exits(runner, by, cpu, aux):
                 if option.share_off:
                     shared.append(j)
                 break
+    _configure_route_mantissa(by, cpu, compile_run)
     from .final import configure_final
 
     configure_final(runner, by, cpu, aux)

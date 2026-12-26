@@ -564,6 +564,7 @@ class RunBuild:
     o_tile: int = field(default=0, kw_only=True)
     # TP-agreed paired router loads and compaction, only for C1 WC1.
     route_grid: int = field(default=0, kw_only=True)
+    route_mantissa: int = field(default=0, kw_only=True)
     # Only the runtime can enable a five-slot W2 issue group.
     w2_group: int = field(default=0, kw_only=True)
     # Byte offset into this rank's K1 scratch, chosen by the installer.
@@ -674,6 +675,21 @@ class RunBuild:
             raise ValueError("KDA o_tile must be 0 or 1")
         if type(self.early_lse) is not int or self.early_lse not in (0, 1):
             raise ValueError("KDA early_lse must be 0 or 1")
+        if type(self.route_mantissa) is not int or self.route_mantissa not in (
+            0,
+            4,
+            5,
+            6,
+        ):
+            raise ValueError("KDA route_mantissa requires 0, 4, 5 or 6")
+        if self.route_mantissa and not (
+            self.route_grid == self.w2_group == self.mx_input == 1
+            and self.join == 2
+            and self.exit_pre > 0
+            and self.tokens == self.qlen == 8
+            and not self.dense_first
+        ):
+            raise ValueError("KDA route_mantissa requires a C1 MX grid exit")
         if self.route_grid not in (0, 1):
             raise ValueError("KDA route_grid requires 0 or 1 with packed W2")
         if self.w2_group not in (0, 1) or (
@@ -4546,7 +4562,7 @@ def build(key: RunBuild, *, dense_lookup: bool = False):
         + (f"_xp{key.xpad}" if key.xpad else "")
         + (f"_wt{waits_of(key)}" if waits_of(key) else "")
         + (
-            "_qv1"
+            f"_qv{key.route_mantissa or 1}"
             if key.route_grid
             else "_rx1"
             if route_radix
@@ -4847,6 +4863,7 @@ def build(key: RunBuild, *, dense_lookup: bool = False):
             c["ug_scale"] = key.ug_scale
             c["w2_scale"] = key.w2_scale
             c["w2_group"] = key.w2_group
+            c["route_mantissa"] = key.route_mantissa
             if const_expr(use_compact_inter(key)):
                 c["compact_inter"] = True
                 c["inter_data"] = k1s + fx.Int64(

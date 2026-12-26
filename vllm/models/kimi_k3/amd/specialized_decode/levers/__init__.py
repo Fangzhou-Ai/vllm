@@ -140,6 +140,11 @@ def activate_preparation(install_patches: bool = True) -> None:
     _preparation_active = True
 
 
+def is_conc1() -> bool:
+    """One active request with a single eight-row decode width."""
+    return _active and _conc1
+
+
 def conc1_deployment(max_num_seqs: int, rows: int, wide=()) -> bool:
     """The deployment ``CONC1_SWITCHES``' first values are measured at: one
     request a step of ``CONC1_ROWS`` rows, no wide steps."""

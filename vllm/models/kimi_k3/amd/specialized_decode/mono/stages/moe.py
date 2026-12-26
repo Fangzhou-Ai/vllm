@@ -1191,6 +1191,11 @@ def _grid_finish(c, t, lane, red, n_c):
     _route_out(c, t, red, (lane < n_c) & (rank < TOPK), rank, me, ms)
 
 
+def _route_code(key, anchor, bits):
+    """Concatenate two prefixes of unsigned, order-preserving FP32 keys."""
+    return ((key >> (23 - bits)) << (23 - bits)) | (anchor >> (9 + bits))
+
+
 @traced
 def route_grid(c, t):
     """One wave per source rank. Each lane sums two experts in part order.
@@ -1210,9 +1215,27 @@ def route_grid(c, t):
     specs = [
         (c["rlogp_own"], rlogp_pair(wave, part, c["S"], t, r), 2) for part in range(4)
     ]
-    got = c["poll"](specs, batch=4)
-    k0, s0 = _grid_values(got, 0, bias[0])
-    k1, s1 = _grid_values(got, 1, bias[1])
+    bits = c.get("route_mantissa", 0)
+    if const_expr(bits):
+        # All eight rows belong to one request. Break coarse score ties
+        # with the same expert at row zero, never with a later token.
+        # Keep the original sigmoid weights and full row-zero ranking.
+        prior = [
+            (c["rlogp_own"], rlogp_pair(wave, part, c["S"], 0, r), 2)
+            for part in range(4)
+        ]
+        packet = c["poll"](specs + prior, batch=8)
+        got = packet[:4]
+        k0, s0 = _grid_values(got, 0, bias[0])
+        k1, s1 = _grid_values(got, 1, bias[1])
+        a0, _ = _grid_values(packet[4:], 0, bias[0])
+        a1, _ = _grid_values(packet[4:], 1, bias[1])
+        k0 = (t == 0).select(k0, _route_code(k0, a0, bits))
+        k1 = (t == 0).select(k1, _route_code(k1, a1, bits))
+    else:
+        got = c["poll"](specs, batch=4)
+        k0, s0 = _grid_values(got, 0, bias[0])
+        k1, s1 = _grid_values(got, 1, bias[1])
     live = lane < 56
     hi = (fx.Int32((k0 > k1).select(k0, k1)) >> 16) & 65535
     fx.ptr_store(live.select(hi, fx.Int32(0)).bitcast(fx.Float32), red + tid)
