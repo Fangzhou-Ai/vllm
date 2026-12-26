@@ -1250,6 +1250,16 @@ def use_w2_pacing(key: RunBuild) -> bool:
 
 def use_band_lnorm(key: RunBuild) -> bool:
     """Have each of the seven UP waves wait only for its own K band."""
+    if key.bw:
+        # The writer appends a block and drains FINAL. It uses slot seven
+        # of the same allocation without the premix producers in slots 0-6.
+        return bool(
+            key.lat_pair == 2
+            and key.tokens == key.qlen == 8
+            and not (key.o_tile or key.owner_final)
+            and key.write_up_at == 848640 + 7 * premix.STRIDE
+            and can_mx_write_up(key)
+        )
     return bool(
         key.lat_pair == 2
         and can_tile_o(key)

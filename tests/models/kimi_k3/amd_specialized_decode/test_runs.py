@@ -4035,6 +4035,17 @@ def test_mx_up_writing_reservation(first, nb, shift_rank, shift, monkeypatch):
         up = choose(k)
         assert up is not None and up.up_front == 2 and not up.premix_at
         assert run.can_mx_write_up(up)
+        assert run.use_band_lnorm(up)
+        for change in (
+            dict(lat_pair=1),
+            dict(write_up_at=up.write_up_at + 256),
+            dict(route_grid=0),
+            dict(w2_group=0),
+            dict(pack_column=106 if nb == 7 else 96),
+            dict(o_tile=1),
+            dict(owner_final=1),
+        ):
+            assert not run.use_band_lnorm(replace(up, **change)), change
         assert not run.can_mx_up(up) and not run.can_premix(up)
         assert run.k2_key(up) == run.k2_key(k)
         assert run.exit_build(up) == run.exit_build(k)
