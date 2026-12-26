@@ -1328,6 +1328,30 @@ def test_markov_cache_read_levels() -> None:
     assert offset == cache_read.FAN_WORDS
 
 
+def test_markov_final_vote_layout() -> None:
+    """The last vote consumes disjoint producer and reader words before logits."""
+    from vllm.models.kimi_k3.amd.specialized_decode.draft import cache_read
+
+    scores = {rank * 240 + producer for rank in range(8) for producer in range(160)}
+    acks = {rank * 240 + 160 + k for rank in range(8) for k in range(80)}
+    assert not scores & acks
+    assert scores | acks == set(range(cache_read.FINAL_WORDS))
+    assert cache_read.FINAL_WORDS <= 2048
+    # Each reader must observe the last keys of its own logit segment.
+    paced = [(k // 10) * 240 + (k % 10) * 16 + i for k in range(80) for i in range(16)]
+    assert paced == sorted(scores)
+
+    # The smallest valid payload beats an ACK. Stale high bits must win
+    # over any current score and force another poll, even at tag wrap.
+    assert 0x3FFFF - (VOCAB - 1) > 0
+    for epoch in (0, 1, 0x3FFE):
+        expected = epoch << 50
+        valid = expected | ((1 << 50) - 1)
+        for stale in (0x3FFF, (epoch - 1) % 0x3FFF):
+            best = max(valid ^ expected, (stale << 50) ^ expected)
+            assert best >> 50
+
+
 def test_markov_cache_read_weights() -> None:
     from vllm.models.kimi_k3.amd.specialized_decode.draft.cache_read import (
         supports_weight,
@@ -1398,21 +1422,25 @@ def _compact_exchange_checks(
             words = inbox[: 6 * 256].view(torch.int64).reshape(6, 256)
             if cache_read:
                 raw = inbox.view(torch.int64)
-                final = raw[6 * 256 : 7 * 256]
                 tag = (expected - 1) % 0x3FFF
-                assert ((final[:248] >> 50) & 0x3FFF == tag).all()
-                assert (final[160:240] & ((1 << 50) - 1) == 0).all()
-                assert (raw[6 * 256 + 248 : 2048] == -1).all()
                 assert ((raw[2048:73728] >> 32) == tag).all()
                 assert (owner == -1).all()
                 if fan:
-                    assert (words == -1).all() and (guard == -1).all()
+                    final = raw[:1920].reshape(8, 240)
+                    assert (((final >> 50) & 0x3FFF) == tag).all()
+                    assert (final[:, 160:] & ((1 << 50) - 1) == 0).all()
+                    assert (raw[1920:2048] == -1).all() and (guard == -1).all()
                     packets = raw[73728:].reshape(6, 8, 160)
                     assert (((packets >> 50) & 0x3FFF) == tag).all()
-                    tokens = 0x3FFFF - (packets & 0x3FFFF)
                     producers = torch.arange(8 * 160, device=device).reshape(8, 160)
-                    assert (tokens // 128 == producers).all()
+                    for scores in (packets, final[:, :160]):
+                        tokens = 0x3FFFF - (scores & 0x3FFFF)
+                        assert (tokens // 128 == producers).all()
                     return
+                final = raw[6 * 256 : 7 * 256]
+                assert ((final[:248] >> 50) & 0x3FFF == tag).all()
+                assert (final[160:240] & ((1 << 50) - 1) == 0).all()
+                assert (raw[6 * 256 + 248 : 2048] == -1).all()
             used = (expected - 1) % 0x3FFF
             assert (((words[:, :168] >> 50) & 0x3FFF) == used).all()
             assert (words[:, 168:] == -1).all() and (guard == -1).all()

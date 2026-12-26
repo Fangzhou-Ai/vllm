@@ -6,12 +6,13 @@ For seven steps, 160 producers score 128 tokens each. The 80 other programs
 read one 2048-token segment each from the eight peers and populate the local
 draft cache. All 240 programs fit the 256 CUs of the draft runner.
 
-Each peer word carries both its data and a generation. At the last step
-program zero includes all 80 local reader completions in its vote. It waits
-for every peer's vote before advancing the shared generation. Thus no rank
-can recycle any word before every reader has finished. A peer also cannot
-overwrite that final vote until all ranks join the next chain. Generation
-0x3fff is reserved for the runner's initial all-ones fill.
+One exchange layout and epoch are shared by all graphs on a runner. In
+direct mode each rank receives all final scores and reader completions.
+Otherwise each peer leader folds its local completions into its final vote.
+Either way the leader waits for every reader before advancing the epoch.
+No final word can be overwritten until all ranks enter the next chain.
+Its producers need the first six global votes, and its readers need a
+final producer key before acknowledging. The initial tag 0x3fff is invalid.
 """
 
 import torch
@@ -25,7 +26,10 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import spec_step_seed
 from vllm.v1.worker.gpu.spec_decode.draft_logits import draft_logits_row
 
-# Seven 256-word control rows, one reserved row, then seven local logit rows.
+# The 2048-word prefix holds seven 256-word control rows in leader mode.
+# Direct mode reuses it for 8 x (160 scores + 80 reader ACKs) on draw seven.
+FINAL_WORDS = 8 * 240
+_FINAL_WORDS = tl.constexpr(FINAL_WORDS)
 WORDS = 2048 + 7 * 10240
 # Direct first-six votes append one tagged maximum per producer per rank.
 FAN_WORDS = WORDS + 6 * 1280
@@ -110,15 +114,17 @@ def _consume(src, cache, row, step, pid, tag, stride0, stride1):
 # above the payload of every valid key. Masked lanes contribute zero.
 @triton.jit
 def _fan_vote(words, tag, N: tl.constexpr):
-    lane = tl.arange(0, 2048 if N == 1280 else 512)
+    lane = tl.arange(0, 2048)
     expected = tag << 50
-    addr = words + lane
-    if N == 1280:
-        # Keep the aligned 64-bit signaling convention even on the first
-        # read. Opaque lane offsets disable merging adjacent words.
-        addr = addr + tl.inline_asm_elementwise(
+    # Keep the aligned 64-bit signaling convention even on the first
+    # read. Opaque lane offsets disable merging adjacent words.
+    addr = (
+        words
+        + lane
+        + tl.inline_asm_elementwise(
             "v_mov_b32 $0, 0", "=v", [], dtype=tl.int32, is_pure=False, pack=1
         )
+    )
     value = tl.load(addr, mask=lane < N, other=expected, cache_modifier=".cv")
     best = tl.max(value ^ expected, 0)
     spin = 0
@@ -140,7 +146,17 @@ def _fan_vote(words, tag, N: tl.constexpr):
 
 @triton.jit
 def _cache_worker(
-    local, peers, k, tag, idx_map, cache, stride0, stride1, mapping, FAN: tl.constexpr
+    local,
+    peers,
+    k,
+    me,
+    tag,
+    idx_map,
+    cache,
+    stride0,
+    stride1,
+    mapping,
+    FAN: tl.constexpr,
 ):
     rank = k // 10
     data = tl.load(peers + rank).to(tl.pointer_type(tl.uint64))
@@ -157,7 +173,11 @@ def _cache_worker(
             else:
                 _rank_keys(local + step * 256 + 160, tag, 8)
         else:
-            _rank_keys(local + step * 256, tag, 160)
+            if FAN:
+                # The final keys also gate ACK reuse across generations.
+                _rank_keys(local + rank * 240 + (k % 10) * 16, tag, 16)
+            else:
+                _rank_keys(local + step * 256, tag, 160)
         req = tl.load(idx_map + step).to(tl.int64)
         row = draft_logits_row(req, mapping)
         _consume(data + step * pitch, cache, row, step, k, tag, stride0, stride1)
@@ -165,7 +185,11 @@ def _cache_worker(
     # the local cache row is absent. A later epoch cannot recycle those
     # words until every rank's final vote includes all 80 acknowledgements.
     tl.debug_barrier()
-    tl.store(local + 6 * 256 + 160 + k, tag << 50, cache_modifier=".wt")
+    if FAN:
+        dest = tl.load(peers + tl.arange(0, 8)).to(tl.pointer_type(tl.uint64))
+        tl.store(dest + me * 240 + 160 + k, tag << 50, cache_modifier=".wt")
+    else:
+        tl.store(local + 6 * 256 + 160 + k, tag << 50, cache_modifier=".wt")
 
 
 @triton.jit
@@ -204,7 +228,17 @@ def _k31_markov_cache_read(
     tag = tl.load(ep).to(tl.uint64)
     if pid >= 160:
         _cache_worker(
-            local, peers, pid - 160, tag, idx_map, cache, stride0, stride1, mapping, FAN
+            local,
+            peers,
+            pid - 160,
+            me,
+            tag,
+            idx_map,
+            cache,
+            stride0,
+            stride1,
+            mapping,
+            FAN,
         )
     else:
         off = me * 20480
@@ -266,18 +300,11 @@ def _k31_markov_cache_read(
             payload = (tag << 50) | ((best >> 32) << 18) | (best & 0x3FFFF)
             words = local + step * 256
             if FAN:
-                if step < 6:
-                    # One hop from each producer to every TP rank. The rank
-                    # leadership path is still needed for the final reader ACKs.
-                    dest = tl.load(peers + tl.arange(0, 8)).to(
-                        tl.pointer_type(tl.uint64)
-                    )
-                    offset = _FAN_BASE + step * 1280
-                    tl.store(
-                        dest + offset + 160 * me + pid, payload, cache_modifier=".wt"
-                    )
-                else:
-                    tl.store(words + pid, payload, cache_modifier=".wt")
+                dest = tl.load(peers + tl.arange(0, 8)).to(tl.pointer_type(tl.uint64))
+                offset = tl.where(
+                    step < 6, _FAN_BASE + step * 1280 + 160 * me, 240 * me
+                )
+                tl.store(dest + offset + pid, payload, cache_modifier=".wt")
             else:
                 tl.store(words + pid, payload, cache_modifier=".wt")
             _publish_logits(local, logits, step, first, tag)
@@ -302,16 +329,15 @@ def _k31_markov_cache_read(
                     # Low 50 bits of an acknowledgement are zero. Even
                     # the lowest inverted valid token ID is positive.
                     if FAN:
-                        part = _fan_vote(words, tag, 240)
+                        win = _fan_vote(local, tag, _FINAL_WORDS)
                     else:
                         part = _rank_keys(words, tag, 240)
-                    dest = tl.load(peers + tl.arange(0, 8)).to(
-                        tl.pointer_type(tl.uint64)
-                    )
-                    tl.store(dest + step * 256 + 240 + me, part, cache_modifier=".wt")
-                    if FAN:
-                        win = _fan_vote(words + 240, tag, 8)
-                    else:
+                        dest = tl.load(peers + tl.arange(0, 8)).to(
+                            tl.pointer_type(tl.uint64)
+                        )
+                        tl.store(
+                            dest + step * 256 + 240 + me, part, cache_modifier=".wt"
+                        )
                         win = _rank_keys(words + 240, tag, 8)
                     token = (0x3FFFF - (win & 0x3FFFF)).to(tl.int64)
                     tl.store(tokens + step, token)
