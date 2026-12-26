@@ -513,6 +513,21 @@ def _stack_qkv_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port
     )
 
 
+@ray.remote(num_gpus=1, max_calls=1)
+@torch.inference_mode()
+def _stack_mx_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    _stack_case(
+        monkeypatch,
+        tp_size,
+        pp_size,
+        rank,
+        distributed_init_port,
+        True,
+        tagged_qkv=True,
+        mx_ffn=True,
+    )
+
+
 def _stack_case(
     monkeypatch,
     tp_size,
@@ -522,6 +537,7 @@ def _stack_case(
     advance,
     *,
     tagged_qkv=False,
+    mx_ffn=False,
 ):
     from vllm.models.kimi_k3.amd.specialized_decode.draft.stack import (
         BLOCKS,
@@ -589,6 +605,22 @@ def _stack_case(
         tagged_qkv=tagged_qkv,
     )
     stack.compile()
+    if mx_ffn:
+        from vllm.models.kimi_k3.amd.specialized_decode.draft.mx_ffn import prepare
+
+        stack = prepare(stack)
+        # Quantize the unpacked reference in the original row order.
+        # Keep all BF16 operations and the ordinary reference launch.
+        for layer in weights:
+            for name in ("w_gu", "w_d"):
+                src = layer[name]
+                x = src.float().view(-1, 32)
+                peak = x.abs().amax(dim=1, keepdim=True)
+                exp = torch.where(peak == 0, 0.0, torch.ceil(torch.log2(peak / 448.0)))
+                scale = exp.exp2()
+                q = (x / scale).to(torch.float8_e4m3fn)
+                layer[name] = (q.float() * scale).bfloat16().view_as(src)
+
     private = stack.workspace[
         EPOCH_BYTES_OFFSET : EPOCH_BYTES_OFFSET + 4 * BLOCKS
     ].view(torch.int32)
@@ -931,6 +963,13 @@ def test_draft_stack_tp8_fused_step(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_draft_stack_tp8_tagged_qkv(monkeypatch: pytest.MonkeyPatch) -> None:
     """Check plain and lookup signatures and every split tag through epoch wrap."""
     multi_process_parallel(monkeypatch, 8, 1, _stack_qkv_worker)
+
+
+@needs_gfx950
+@multi_gpu_test(num_gpus=8)
+def test_draft_stack_tp8_mx_ffn(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compare packed FFN to a precision-matched BF16 reference across tag wrap."""
+    multi_process_parallel(monkeypatch, 8, 1, _stack_mx_worker)
 
 
 # ---------------------------------------------------------------- Markov

@@ -590,6 +590,22 @@ positions and updates KV as usual. Startup keeps the original stack
 on all ranks if any worker cannot build the table. Both lookup
 options assume fixed model parameters for the lifetime of the graph.
 
+`K31_DRAFT_MX_FFN=1` stores the five DSpark layers' gate/up and down
+weights as E4M3 with a shared power-of-two scale per 32 adjacent columns
+of each row. Each worker converts the weights back to BF16 for the same
+matrix instructions. This can change draft proposals and acceptance.
+The verifier and sampling policy are unchanged.
+
+The option defaults off. Enable it on all eight ranks together with
+`K31_DRAFT_STACK=1`, `K31_DRAFT_EPOCH=1` and `K31_DRAFT_QKV=1` for
+a single request with seven proposals and FP8 draft KV. The draft
+lookup is optional. Prepare the stack once with fixed weights before
+graph capture. Allow about 190 MiB per rank plus temporary conversion
+space during setup. Successful setup releases the BF16 copies of the
+stack's FFN weights and saves about 178 MiB per rank overall. If any
+rank declines, all ranks keep the ordinary stack. The separate draft
+launches always retain the original BF16 parameters.
+
 `K31_CONTEXT_FC=1` captures the DSpark local context projection in
 the single full eight-row target graph before the output head. Use
 `K31_TARGET_HEAD_INLINE=1` and `K31_TARGET_OUTPUTS=1` with the

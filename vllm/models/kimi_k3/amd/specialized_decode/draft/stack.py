@@ -21,7 +21,7 @@ import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import arith, const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
-from flydsl.expr.typing import Int32, Int64, T
+from flydsl.expr.typing import Int32, Int64, T, as_ir_value
 
 from vllm.models.kimi_k3.amd.ops.flydsl_swa_gqa_gfx950 import _fp8x16_to_bf16
 from vllm.models.kimi_k3.amd.specialized_decode.draft import kernel as dk
@@ -477,6 +477,64 @@ def scratch_layout(key: DraftPostBuild, *, tagged_qkv: bool = False) -> dict:
 def scratch_bytes(key: DraftPostBuild, *, tagged_qkv: bool = False) -> int:
     lay = scratch_layout(key, tagged_qkv=tagged_qkv)
     return max(o + n for o, n in lay.values())
+
+
+# Every live (16,128) tile contains 2048 E4M3 values and 64 E8M0 codes.
+# A row's four codes at adjacent addresses serve its four 32-column MFMAs.
+def _mx_native(lane, wave, w, nbytes, row0, k, live, *, start=0, stop=None):
+    per, n = gemv.chunks(k)
+    length = nbytes // 2
+    total = length + length // 32
+    rw = rsrc(w, total)
+    # Mask both bases. In particular an inactive payload load must not
+    # read the first header when row0 is the first inactive reducer row.
+    head = live.select(row0 * (k // 4) + lane * 4, fx.Int32(total // 4))
+    codes = live.select(length // 4 + row0 * n + lane % ROWS, fx.Int32(total // 4))
+    out = []
+    for i in range(start, per if stop is None else stop):
+        ch = fx.min(wave + WAVES * i, n - 1)
+        p = head + ch * 512
+        words = [
+            fx.Vector(
+                bo.buffer_load(
+                    rw, p + 256 * half, vec_width=4, dtype=T.i32, cache_modifier=CM_NT
+                )
+            )
+            for half in range(2)
+        ]
+        code = fx.Int32(
+            bo.buffer_load(
+                rw, codes + ch * ROWS, vec_width=1, dtype=T.i32, cache_modifier=CM_NT
+            )
+        )
+        out.append((words, code))
+    return out
+
+
+class _MXTile:
+    """Decode the eight values for q only when gemv.mfmas consumes them."""
+
+    def __init__(self, packet):
+        self.words, self.codes = packet
+
+    def __getitem__(self, q):
+        exponent = (self.codes >> (q * 8)) & fx.Int32(255)
+        scale = (exponent << 23).bitcast(fx.Float32)
+        vec = self.words[q // 2]
+        result = []
+        for i in range(2):
+            word = vec[2 * (q % 2) + i]
+            for high in (False, True):
+                pair = rocdl.cvt_scalef32_pk_bf16_fp8(
+                    T.bf16x2, as_ir_value(fx.Int32(word)), as_ir_value(scale), high
+                )
+                result.append(fx.Vector(pair).bitcast(fx.Int32)[0])
+        return fx.Vector.from_elements(result, fx.Int32)
+
+
+def _mx_mfmas(lane, wave, xl, xrow, k, s, ops):
+    tiles = [_MXTile(packet) for packet in ops]
+    return gemv.mfmas(lane, wave, xl, xrow, k, s, tiles)
 
 
 def native(lane, wave, w, nbytes, row0, k, live, *, start=0, stop=None):
@@ -967,6 +1025,7 @@ def build_stack(
     *,
     tagged_qkv: bool = False,
     first: str = "stock",
+    mx_ffn: bool = False,
 ):
     prime = first == "prime"
     lookup = first == "lookup"
@@ -976,7 +1035,9 @@ def build_stack(
         raise ValueError("Draft lookup requires the tagged gathered stack")
     if tagged_qkv and not advance:
         raise ValueError("Tagged QKV requires the private stack epoch")
-    cache_key = (key, gather, advance, tagged_qkv, first)
+    if mx_ffn and (not tagged_qkv or prime):
+        raise ValueError("MXFP8 FFN requires the tagged seven-row draft stack")
+    cache_key = (key, gather, advance, tagged_qkv, first, mx_ffn)
     if cache_key in _STACK_BUILDS:
         return _STACK_BUILDS[cache_key]
     check(key)
@@ -1036,9 +1097,16 @@ def build_stack(
     if tagged_qkv:
         name += "_qkv_act"
         keyed += (("tagged_qkv", True),)
+    if mx_ffn:
+        name += "_mxffn"
+        keyed += (("mx_ffn", True),)
     if first != "stock":
         name += "_" + first
         keyed += (("first", first),)
+
+    ffn_load = _mx_native if mx_ffn else native
+    ffn_mfmas = _mx_mfmas if mx_ffn else gemv.mfmas
+    ffn_loads = 3 if mx_ffn else 4
 
     @traced
     def iteration(env, slot):
@@ -1174,7 +1242,7 @@ def build_stack(
             # combined attention rows to start loading gate/up weights.
             # Preserve the chunk order consumed by the gate/up MFMAs.
             rocdl.sched_barrier(0)
-            gu_early = native(
+            gu_early = ffn_load(
                 lane,
                 wave,
                 stack_word(table, idx + COLUMN["w_gu"]),
@@ -1220,7 +1288,7 @@ def build_stack(
             # ---- workers: the gate_up weights in flight over the MSQ1 wait,
             # then the normed rows, gate_up -> ACT and down projection.
             if is_w:
-                gops = gu_early + native(
+                gops = gu_early + ffn_load(
                     lane,
                     wave,
                     stack_word(table, idx + COLUMN["w_gu"]),
@@ -1246,7 +1314,7 @@ def build_stack(
                 # The other half issues after the ACT store. Only the plain
                 # ACT path needs a vmcnt allowance for these later reads.
                 down_first, down_second = (
-                    native(
+                    ffn_load(
                         lane,
                         wave,
                         stack_word(table, idx + COLUMN["w_d"]),
@@ -1256,7 +1324,7 @@ def build_stack(
                         is_w,
                         stop=1,
                     ),
-                    native(
+                    ffn_load(
                         lane,
                         wave,
                         stack_word(table, idx + COLUMN["w_d"]),
@@ -1268,7 +1336,7 @@ def build_stack(
                     ),
                 )
                 rocdl.sched_barrier(0)
-                acc_g = gemv.mfmas(
+                acc_g = ffn_mfmas(
                     lane, wave, c["xl"], HIDDEN + LDS_PAD, HIDDEN, s, gops
                 )
                 dops, dops1 = store_act(
@@ -1278,7 +1346,7 @@ def build_stack(
                     inter,
                     lambda: (
                         down_first
-                        + native(
+                        + ffn_load(
                             lane,
                             wave,
                             stack_word(table, idx + COLUMN["w_d"]),
@@ -1289,7 +1357,7 @@ def build_stack(
                             start=1,
                         ),
                         down_second
-                        + native(
+                        + ffn_load(
                             lane,
                             wave,
                             stack_word(table, idx + COLUMN["w_d"]),
@@ -1300,7 +1368,7 @@ def build_stack(
                             start=1,
                         ),
                     ),
-                    2 * 4 * (gemv.chunks(inter)[0] - 1),
+                    2 * ffn_loads * (gemv.chunks(inter)[0] - 1),
                 )
                 stamp(on, tls, tid, 5)
 
@@ -1315,9 +1383,9 @@ def build_stack(
                 stamp(on, tls, tid, 6)
                 rows_store(c, actl, inter)
                 stamp(on, tls, tid, 7)
-                acc_d = gemv.mfmas(lane, wave, c["xl"], inter + LDS_PAD, inter, s, dops)
+                acc_d = ffn_mfmas(lane, wave, c["xl"], inter + LDS_PAD, inter, s, dops)
                 push_pair(c, acc_d, bid, peer["ar2"])
-                acc_d1 = gemv.mfmas(
+                acc_d1 = ffn_mfmas(
                     lane, wave, c["xl"], inter + LDS_PAD, inter, s, dops1
                 )
                 push_pair(c, acc_d1, bid + NW, peer["ar2"])
@@ -1574,6 +1642,8 @@ class DraftStack:
             self.fn(*[0] * 8, stream=torch.cuda.current_stream())
             if self.embed_fn is not None:
                 self.embed_fn(*[0] * 8, stream=torch.cuda.current_stream())
+            if self.first_lookup is not None:
+                self.first_lookup.fn(*[0] * 8, stream=torch.cuda.current_stream())
         finally:
             if old is None:
                 del os.environ["COMPILE_ONLY"]

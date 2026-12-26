@@ -959,6 +959,10 @@ def setup(spec) -> None:
         from vllm.models.kimi_k3.amd.specialized_decode.draft import lookup
 
         lookup.install(spec, mono, group, tp_agree, logger)
+        # Stage all active signatures together, including an admitted lookup.
+        from vllm.models.kimi_k3.amd.specialized_decode.draft import mx_ffn
+
+        mx_ffn.install(spec, mono, group, tp_agree, logger)
     if level == 4:
         # The original FAN exchange remains ready if any table build declines.
         from vllm.models.kimi_k3.amd.specialized_decode.draft import markov_table
