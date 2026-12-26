@@ -98,7 +98,7 @@ def project(fc, output):
     )
 
 
-def consume(runner, state, side):
+def local(runner, state):
     from vllm.models.kimi_k3.amd.specialized_decode.levers.target_head import (
         for_batch,
     )
@@ -123,7 +123,14 @@ def consume(runner, state, side):
         )
     ):
         return None
-    gathered = side.ag.gather_last(ctx.local)
+    return ctx.local
+
+
+def consume(runner, state, side):
+    value = local(runner, state)
+    if value is None:
+        return None
+    gathered = side.ag.gather_last(value)
     if gathered is not None:
         logger.info_once("K31_CONTEXT_FC consumed the target graph's local DSpark FC")
     return gathered

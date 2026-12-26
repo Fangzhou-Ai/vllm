@@ -568,6 +568,21 @@ seven-proposal DSpark setup. Reuse requires a matching graph replay,
 the same FC parameters and the same five auxiliary output buffers.
 Otherwise DSpark computes the projection on its context stream.
 
+`K31_CONTEXT_PUBLISH=1` gathers DSpark's BF16 context directly into
+the hidden buffer and computes its positions and physical slots in the
+same launch. Enable it on every TP8 worker with `K31_CONTEXT_FC=1`,
+`K31_TARGET_HEAD_INLINE=1`, `K31_TARGET_OUTPUTS=1`, `K31_DRAFT_REJOIN=1`,
+`K31_SHARED_PREP_STREAM=1`, `K31_DFLASH_PAD=1` and `K31_VERIFY_QUERY=1`.
+The fused path requires a pure C1 eight-row graph replay, CP1, one
+draft KV group and the rejoined preparation stream. It defaults off.
+
+The side all-gather checks agreement once at startup. Enabling the
+option reserves an additional 16 MiB IPC buffer per rank. Every BF16
+8 × 896 side gather then uses 56 fixed tiles on that buffer, including
+a rank that needs the ordinary staging copy and slot preparation. Other
+shapes keep their existing mailbox and epochs. A timeout on a tile
+stops the worker to prevent publishing stale data.
+
 `K31_CONTEXT_CAT=1` also packs the five auxiliary tensors during the
 final eight-row AttnRes register-tile launch when `K31_CONTEXT_FC=1`
 is active. The FC reads this graph-private input in the next launch.

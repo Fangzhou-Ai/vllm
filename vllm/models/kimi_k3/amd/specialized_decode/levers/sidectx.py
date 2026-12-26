@@ -27,6 +27,7 @@ order). Under decode_backend=latency_specialized only."""
 
 import functools
 import os
+from collections.abc import Callable
 
 import torch
 
@@ -69,6 +70,7 @@ class _Side:
         self.stream = torch.cuda.Stream(device=device)
         self.done = torch.cuda.Event()
         self.ready_stream = None
+        self.publisher: Callable[..., bool] | None = None
         self.ready = False
         self.ag = ll_allreduce.get_side_ag()
         ib = spec.input_buffers
@@ -125,7 +127,14 @@ def setup(spec, device) -> None:
     if why is not None:
         logger.info("Drafter context side stream off: %s", why)
         return
-    spec._sd_side = _Side(spec, device)
+    side = _Side(spec, device)
+    spec._sd_side = side
+    if getattr(side.ag, "context_tiles", None) is not None and not _VERIFY:
+        from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+            context_publish,
+        )
+
+        side.publisher = context_publish.prepare(spec, side)
     logger.info("Drafter context side stream on (fc + context K/V overlap the "
                 "target's sampling)")  # fmt: skip
 
@@ -241,18 +250,32 @@ def launch(runner) -> None:
     _wait_for_target(runner, ib, main, stream)
     with torch.cuda.stream(stream):
         projected = None
+        published = False
         if n == 8 and getattr(ib, "_sd_head_token", None) is not None:
             from vllm.models.kimi_k3.amd.specialized_decode.levers import context_fc
 
-            projected = context_fc.consume(runner, st, side)
-        if projected is None:
+            publisher = getattr(side, "publisher", None)
+            prep = getattr(runner, "_sd_prep", None)
+            if (
+                publisher is not None
+                and stream is getattr(prep, "stream", None)
+                and stream is not side.stream
+                and stream != main
+            ):
+                local = context_fc.local(runner, st)
+                if local is not None:
+                    published = publisher(runner, st, side, local)
+            if not published:
+                projected = context_fc.consume(runner, st, side)
+        if not published and projected is None:
             torch.cat(
                 [h[:n] for h in st.aux_hidden_states],
                 dim=-1,
                 out=spec._aux_staging[:n],
             )
             projected = _fc(spec, spec._aux_staging[:n])
-        spec.hidden_states[:n].copy_(projected)
+        if not published:
+            spec.hidden_states[:n].copy_(projected)
         from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
             prepare_dflash_inputs,
         )
@@ -260,44 +283,45 @@ def launch(runner) -> None:
         bt = spec.block_tables
         slots = []
         for i, gid in enumerate(spec.draft_kv_cache_group_ids):
-            # The context rows' positions and slots, every row valid.
-            prepare_dflash_inputs(
-                side.ib,
-                side.qslots,
-                side.ctx_pos,
-                side.ctx_slots[i],
-                side.s_idx,
-                side.s_pos,
-                side.s_map,
-                side.temp,
-                side.seeds,
-                ib,
-                side.ones,
-                side.zeros,
-                # Only context outputs are consumed. Do not read the live
-                # last-token buffer that main may concurrently update.
-                side.zeros
-                if n == 8
-                and spec.max_num_reqs == 1
-                and os.getenv("K31_VERIFY_QUERY") == "1"
-                else runner.req_states.last_sampled_tokens,
-                runner.req_states.next_prefill_tokens,
-                runner.sampler.sampling_states.temperature.gpu,
-                runner.sampler.sampling_states.seeds.gpu,
-                bt.input_block_tables[gid],
-                bt.block_sizes[gid],
-                bt.cp_rank,
-                spec.dcp_size,
-                bt.cp_interleave,
-                spec.parallel_drafting_token_id,
-                spec.num_query_per_req,
-                spec.num_speculative_steps,
-                spec.max_num_reqs,
-                spec.max_num_tokens,
-                spec.max_model_len,
-                spec.sample_from_anchor,
-                1,
-            )
+            if not published:
+                # The context rows' positions and slots, every row valid.
+                prepare_dflash_inputs(
+                    side.ib,
+                    side.qslots,
+                    side.ctx_pos,
+                    side.ctx_slots[i],
+                    side.s_idx,
+                    side.s_pos,
+                    side.s_map,
+                    side.temp,
+                    side.seeds,
+                    ib,
+                    side.ones,
+                    side.zeros,
+                    # Only context outputs are consumed. Do not read the live
+                    # last-token buffer that main may concurrently update.
+                    side.zeros
+                    if n == 8
+                    and spec.max_num_reqs == 1
+                    and os.getenv("K31_VERIFY_QUERY") == "1"
+                    else runner.req_states.last_sampled_tokens,
+                    runner.req_states.next_prefill_tokens,
+                    runner.sampler.sampling_states.temperature.gpu,
+                    runner.sampler.sampling_states.seeds.gpu,
+                    bt.input_block_tables[gid],
+                    bt.block_sizes[gid],
+                    bt.cp_rank,
+                    spec.dcp_size,
+                    bt.cp_interleave,
+                    spec.parallel_drafting_token_id,
+                    spec.num_query_per_req,
+                    spec.num_speculative_steps,
+                    spec.max_num_reqs,
+                    spec.max_num_tokens,
+                    spec.max_model_len,
+                    spec.sample_from_anchor,
+                    1,
+                )
             s = side.ctx_slots[i][:n]
             for group in spec.attn_groups[gid]:
                 if group.kernel_slot_mapping is not None:
