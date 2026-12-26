@@ -3111,6 +3111,37 @@ def pace_w2(bid, row, nt):
         rocdl.sched_barrier(0)
 
 
+def use_next_k1_pacing(key: RunBuild) -> bool:
+    """Pace the high, single-pair SD workers only in the NB4 early-LSE join."""
+    return bool(
+        key.early_lse
+        and key.nblocks == 4
+        and key.up_front == 2
+        and key.dma_in
+        and not (key.bw or key.snapshot)
+        and can_early_lse(key)
+        and use_w2_pacing(key)
+        and use_sd_pair(key)
+    )
+
+
+@traced
+def pace_next_k1(bid, more):
+    # After its last peer send, delay only the next K1 weight burst. On this
+    # schedule CTAs 228..255 have no W2 and one remote SD pair. No correctness
+    # dependency uses this hint. Scalar sleep must also skip an empty EXEC.
+    rocdl.sched_barrier(0)
+    if (bid >= 228) & more:
+        llvm.inline_asm(
+            None,
+            [],
+            "s_cbranch_execz 4\ns_sleep 56\ns_sleep 56\ns_sleep 56\ns_sleep 56",
+            "~{memory}",
+            has_side_effects=True,
+        )
+    rocdl.sched_barrier(0)
+
+
 @traced
 def k2_body(c, key):
     """K2 of the layer (``layer.build``'s kernel body for a KDA layer, its
@@ -3339,6 +3370,8 @@ def k2_body(c, key):
         llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
     elif const_expr(key.kdr):
         rocdl.s_waitcnt(vmcnt=0)
+    if const_expr(use_next_k1_pacing(key)):
+        pace_next_k1(bid, c["more_layers"])
 
 
 # The K1-only words of the first row alias DSA/M1b launch fields. The row's

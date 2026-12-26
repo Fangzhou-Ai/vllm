@@ -4335,6 +4335,43 @@ def test_dense_grid_agreement(monkeypatch, fallback):
         assert head.dense_exit == base
 
 
+def test_next_k1_pacing():
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    active = replace(
+        _raw_moment_base(),
+        nblocks=4,
+        up_front=2,
+        o_tile=1,
+        group_heads=1,
+        snapshot=0,
+        early_lse=1,
+    )
+    assert run.use_next_k1_pacing(active)
+    assert not run.use_w2_swap(active)
+    assert not run.use_next_k1_pacing(
+        replace(_raw_moment_base(), up_front=2, o_tile=1, early_lse=1, owner_final=1)
+    )
+    for change in (
+        dict(early_lse=0),
+        dict(nblocks=5),
+        dict(bw=1),
+        dict(snapshot=1),
+        dict(o_tile=0),
+        dict(up_front=1),
+        dict(group_heads=0),
+        dict(pack_column=78),
+        dict(dma_in=0),
+        dict(sd_pair=0),
+        dict(final_sync=0),
+        dict(w2_group=0),
+        dict(timeline=True),
+    ):
+        assert not run.use_next_k1_pacing(replace(active, **change)), change
+
+
 def test_early_lse_reservation(monkeypatch):
     from dataclasses import fields
 
