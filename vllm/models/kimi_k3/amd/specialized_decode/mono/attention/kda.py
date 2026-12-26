@@ -527,12 +527,12 @@ def store_mx_x(xbuf, task, t, cc, y):
 
 
 @traced
-def stage_mix(c, task, hold=None):
+def stage_mix(c, task, hold=None, direct_mx=False):
     """Columns 128 task ..: the softmax mix of the sources (4 columns a thread,
     16 tokens a round), its sum of squares (MSQ), every slice's -> rstd, then
     x = mixed rstd w -> the normalized rows, and the slice's XRDY flag."""
-    mx_in = c.get("mx_in", False) if hold is not None else False
-    mx_gate = c.get("mx_gate", False) if hold is not None else False
+    mx_in = c.get("mx_in", False) if hold is not None or direct_mx else False
+    mx_gate = c.get("mx_gate", False) if hold is not None or direct_mx else False
     coalesce = c.get("ar_coalesce", False) if hold is not None else False
     split = c.get("moment_poll", False) if coalesce else False
     s, ns, tid, lane, red = c["S"], c["NS"], c["tid"], c["lane"], c["red"]

@@ -36,6 +36,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime import WHOLE
 if TYPE_CHECKING:
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.bf16_pack import PackedInput
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.decode import Step
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.dense_mx import DenseMX
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import WholeLayer
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.mx_input import MXInput
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.mx_up import MXUp
@@ -91,6 +92,7 @@ _NOT_OVERRIDABLE = frozenset(
         "final_join",
         "terminal",
         "dense_first",
+        "dense_mx",
         "share_off",
         "inline_top",
         "packed_input",
@@ -526,6 +528,9 @@ class PendingExit(NamedTuple):
                 ):
                     raise RuntimeError("Kimi dense lookup changed during capture")
                 rows[0][run.ROW_FIELDS.index("w_in")] = panel.data_ptr()
+                mx = getattr(self.head, "dense_mx", None)
+                if mx is not None:
+                    joined = mx.redirect(joined, rows)
             self.issue(joined, rows, dense_lookup=panel is not None)
         else:
             rows = self.rows
@@ -576,6 +581,7 @@ class KdaRun:
         self.w2_scales: W2Scales | None = None
         self.exit_key = None
         self.dense_exit = None
+        self.dense_mx: DenseMX | None = None
         self.exit_layer = None
         self.exit_scratch = None
         self.table = owner.tables.take()

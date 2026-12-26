@@ -587,8 +587,16 @@ class RunBuild:
     gate_norm: int = 0
     # Prefix the packed 1–2 run and DSA 3 projection with dense layer zero.
     dense_first: bool = False
+    # Lookup entry only. 1 packs KDA1/2 input, 2 also packs SGU and latent down.
+    dense_mx: int = field(default=0, kw_only=True)
 
     def __post_init__(self):
+        if (
+            type(self.dense_mx) is not int
+            or self.dense_mx not in (0, 1, 2)
+            or (self.dense_mx and not use_dense_grid(self))
+        ):
+            raise ValueError("Dense MX requires the lookup grid")
         if self.pack_column != -1 and not (
             self.packed_input and 0 <= self.pack_column < 128
         ):
@@ -706,7 +714,8 @@ class RunBuild:
             self.route_grid
             and not self.w2_scale
             and (
-                not self.dense_first or replace(self, route_grid=0) != _dense_experts()
+                not self.dense_first
+                or replace(self, route_grid=0, dense_mx=0) != _dense_experts()
             )
         ):
             raise ValueError("KDA route_grid requires packed W2 or the dense entry")
@@ -2199,6 +2208,7 @@ def dma_pos(lane, q, lines):
 
 @traced
 def dma_prime(c, key, w_in, dst):
+    entry_mx = getattr(key, "dense_mx", 0)  # DensePairBuild is exact
     lane, wave, bid = c["lane"], c["wave"], c["bid"]
     if bid >= NA:
         # The last CTA can have one live group. All following CTAs
@@ -2209,7 +2219,9 @@ def dma_prime(c, key, w_in, dst):
         for j in range_constexpr(2):
             rg = fx.min(g + j, kda.GEMV_TASKS - 1)
             for q in range_constexpr(4):
-                if const_expr(key.mx_input):
+                # With lookup there is no entry DMA. Only dense down ->
+                # layer 1, and layer 1 MoE -> layer 2 issue DMA.
+                if const_expr(key.mx_input or entry_mx):
                     tile = rg * 56 + 8 * (5 + q // 2) + wave
                     offset = (
                         kda.GEMV_TASKS * 56 * 848 * 4
@@ -2992,7 +3004,7 @@ def k1_body(c, c2, cp, key, li, lookup=False):
             stamp(on, tls, tid, 1)
             kda.stage_gates(c, bid)
             stamp(on, tls, tid, 2)
-            kda.stage_mix(c, bid)
+            kda.stage_mix(c, bid, None, key.dense_mx != 0)
             stamp(on, tls, tid, 3)
             if li > 0:
                 rearm_final(cp, bid)
@@ -3206,7 +3218,7 @@ def k2_body(c, key):
             stamp(on, tls, tid, 2)
             kda.stage_gates(c, bid)
             stamp(on, tls, tid, 8)
-            kda.stage_mix(c, bid)
+            kda.stage_mix(c, bid, None, key.dense_mx == 2)
             if const_expr(sent and (key.opt & k2.OPT_SENT)):
                 k2a.rearm_ar(c, bid)
         stamp(on, tls, tid, 9)
@@ -3939,7 +3951,9 @@ def _selector(digest):
 
 
 def build(key: RunBuild, *, dense_lookup: bool = False):
-    if dense_lookup and key != dense_grid_key(_dense_entry()):
+    if key.dense_mx and not dense_lookup:
+        raise ValueError("Dense MX requires the lookup panel")
+    if dense_lookup and replace(key, dense_mx=0) != dense_grid_key(_dense_entry()):
         raise ValueError("Dense lookup requires the checked three-layer grid")
     cache_key = (key, "dense_lookup") if dense_lookup else key
     if cache_key in _BUILDS:
@@ -4271,6 +4285,9 @@ def build(key: RunBuild, *, dense_lookup: bool = False):
         # lies above K1KdaLds and below the following weight DMA.
         assert lds_bytes(K1KdaLds) <= kda.STATE_SLOTS * 4
         assert min(lds_bytes(K1GemvLds), DMA_BASE) >= kda.STATE_END * 4
+    if key.dense_mx:
+        assert lay2["xrow"][1] >= 7168 * 9 and lay1["x"][1] >= 7168 * 9
+        assert lay1["xr1"][1] == lay1["xr2"][1] == 56 * 8 * 8
     if key.mx_gate:
         if not can_mx_gate(key):
             raise ValueError("K2 MXFP8 requires a tiled join and tagged router X")
@@ -4469,6 +4486,7 @@ def build(key: RunBuild, *, dense_lookup: bool = False):
             if key.dense_first
             else ""
         )
+        + (f"_mq{key.dense_mx}" if key.dense_mx else "")
         + ("_ns" if key.stream_states else "")
         + (
             "_tile"
@@ -4584,7 +4602,7 @@ def build(key: RunBuild, *, dense_lookup: bool = False):
             "reorder": key.reorder,
             "group_heads": key.group_heads,
             "packed_input": key.packed_input,
-            "mx_in": key.mx_input,
+            "mx_in": key.mx_input or bool(key.dense_mx),
             "prestate": prestate,
             "gate_norm": key.gate_norm,
             "pack_column": key.pack_column,
@@ -4751,8 +4769,9 @@ def build(key: RunBuild, *, dense_lookup: bool = False):
             c["ug_epi"] = ug_epi
             c["w2_window"] = 5 if w2_five else k2b.DOWN_WIN
             c["pack_down"] = k2.pack_down_enabled(s, key.opt)
-            c["k2tile"] = key.k2tile
-            c["mx_gate"] = key.mx_gate
+            # Only the two nonzero rows call k2_body / early_loads.
+            c["k2tile"] = 2 if key.dense_mx == 2 else key.k2tile
+            c["mx_gate"] = key.mx_gate or key.dense_mx == 2
             c["batch_mx_x"] = use_batched_mx_x(key)
             if key.up_front:
                 c["up_front"] = key.up_front

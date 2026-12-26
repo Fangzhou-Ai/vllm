@@ -374,9 +374,13 @@ class SpecializedDecode:
             ):
                 from .dense_lookup import configure_lookup
 
-                configure_lookup(
-                    self.kernels[8][0], backbone.embed_tokens, tp.cpu_group
-                )
+                lookup_layer = self.kernels[8][0]
+                assert isinstance(lookup_layer, WholeLayer)
+                configure_lookup(lookup_layer, backbone.embed_tokens, tp.cpu_group)
+                if lookup_layer.dense_lookup is not None:
+                    from .dense_mx import configure as configure_dense_mx
+
+                    configure_dense_mx(lookup_layer, tp.cpu_group)
         self.failstop = FailStop(
             runner.health[FAILED : FAILED + 1], runner.rank, tp.world_size, tp.cpu_group
         )
