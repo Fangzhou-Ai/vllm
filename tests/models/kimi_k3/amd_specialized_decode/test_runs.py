@@ -3317,6 +3317,9 @@ def test_o_tile_options(monkeypatch):
             continue
         assert run.can_tile_o(k)
         tiled = replace(k, o_tile=1)
+        assert run.use_band_lnorm(k) == (nb in (4, 8))
+        assert run.use_band_lnorm(tiled)
+        assert not run.use_band_lnorm(replace(tiled, lat_pair=1))
         assert run.entry_key(k) == run.entry_key(tiled)
         assert run.exit_build(k) == run.exit_build(tiled)
         assert run.k1s_layout(k) == run.k1s_layout(tiled)
@@ -3335,6 +3338,7 @@ def test_o_tile_options(monkeypatch):
             dict(k2tile=0),
         ):
             assert not run.can_tile_o(replace(k, **change)), change
+            assert not run.use_band_lnorm(replace(tiled, **change)), change
 
     key = replace(base, nblocks=4, snapshot=0, group_heads=1)
     tiles = SimpleNamespace(first=39)

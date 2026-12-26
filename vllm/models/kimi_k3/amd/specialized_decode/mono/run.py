@@ -1251,10 +1251,14 @@ def use_w2_pacing(key: RunBuild) -> bool:
 def use_band_lnorm(key: RunBuild) -> bool:
     """Have each of the seven UP waves wait only for its own K band."""
     return bool(
-        key.nblocks in (4, 8)
-        and key.lat_pair == 2
+        key.lat_pair == 2
         and can_tile_o(key)
-        and (use_w2_pacing(key) or can_owner_final(key))
+        and (
+            use_w2_pacing(key)
+            or can_owner_final(key)
+            or (key.o_tile and key.nblocks in (3, 5) and use_compact_inter(key))
+            or (key.o_tile and use_inter_prefetch(key))
+        )
     )
 
 
