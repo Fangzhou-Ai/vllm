@@ -3,12 +3,13 @@
 """C1 postprocessing for the guarded Kimi verification path."""
 
 import os
-from functools import partial
 
 import torch
 
 from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.models.kimi_k3.amd.ops.query_handoff import wait_row
+from vllm.models.kimi_k3.amd.specialized_decode.levers import query_ticket
 from vllm.models.kimi_k3.amd.specialized_decode.levers.dflash_pad import (
     PAD_SLOT_ID,
     _prepare_c1_kernel,
@@ -162,6 +163,37 @@ def _post_verify_query_c1(
             inner_sizes, widths, groups, dim_rows, dim_strides,
             BLOCK=BLOCK, COPY=COPY, DIM_FIRST=DIM_FIRST, TILES=TILES, OFFSET=1,
         )  # fmt: skip
+
+
+@triton.jit(do_not_specialize=["generation"])
+def _post_verify_query_c1_acquire(
+    words, generation,
+    idx, computed, last, bins, bin_stride, sampled, sample_stride, count,
+    rejected, starts, all_ids, all_stride, total, seq_lens, accepted, snapshot,
+    state_idx, tables, table_stride: tl.int64, bases, block_strides, elem_sizes,
+    inner_sizes, widths, groups, dim_rows, dim_strides,
+    inputs, positions, padding, q_starts, q_lens, slots, ctx_pos, ctx_slots,
+    sample_idx, sample_pos, idx_map, temp, seeds, target_pos, prefill,
+    input_temp, input_seeds, table, stride, mask_token, block_size,
+    max_tokens, max_len, n_states, n_query,
+    INTERLEAVE: tl.constexpr, PAD: tl.constexpr,
+    BLOCK: tl.constexpr, COPY: tl.constexpr, DIM_FIRST: tl.constexpr,
+    TILES: tl.constexpr,
+):  # fmt: skip
+    _post_verify_query_c1(
+        idx, computed, last, bins, bin_stride, sampled, sample_stride, count,
+        rejected, starts, all_ids, all_stride, total, seq_lens, accepted, snapshot,
+        state_idx, tables, table_stride, bases, block_strides, elem_sizes,
+        inner_sizes, widths, groups, dim_rows, dim_strides, inputs, positions,
+        padding, q_starts, q_lens, slots, ctx_pos, ctx_slots, sample_idx, sample_pos,
+        idx_map, temp, seeds, target_pos, prefill, input_temp, input_seeds, table,
+        stride, mask_token, block_size, max_tokens, max_len, n_states, n_query,
+        INTERLEAVE, PAD, BLOCK, COPY, DIM_FIRST, TILES,
+    )  # fmt: skip
+    # Exactly eight previously idle CTAs on the query plane.
+    state = tl.program_id(1)
+    if (tl.program_id(2) == 0) & (state >= n_query) & (state < n_query + 8):
+        wait_row(words, state - n_query, generation)
 
 
 def _query(runner, batch, idx, sampled, count, starts, lens):
@@ -320,8 +352,12 @@ def _launch(runner, idx, sampled, count, rejected, starts, lens, plan, *, warmup
         extra += (ctx.num_states, n_query)
         options = dict(INTERLEAVE=interleave, PAD=PAD_SLOT_ID)
         grid = (1, max(n_query, ctx.num_states), _TEMPORAL_TILES + 1)
-    launch = partial(kernel.warmup, grid=grid) if warmup else kernel[grid]
-    launch(
+    ticket = None
+    if plan is not None and not warmup:
+        ticket = query_ticket.claim(runner, expected[9], ctx.num_states, n_query)
+        if ticket is not None:
+            kernel = _post_verify_query_c1_acquire
+    args = (
         idx,
         req.num_computed_tokens.gpu,
         req.last_sampled_tokens,
@@ -350,15 +386,31 @@ def _launch(runner, idx, sampled, count, rejected, starts, lens, plan, *, warmup
         ctx.state_dim_row_count,
         ctx.state_dim_row_stride,
         *extra,
+    )
+    options.update(
         BLOCK=ctx.block_size,
         COPY=1024,
         DIM_FIRST=is_conv_state_dim_first(),
         TILES=_TEMPORAL_TILES,
         num_warps=1,
-        **options,
     )
     if warmup:
+        kernel.warmup(*args, **options, grid=grid)
+        if (
+            plan is not None
+            and ctx.num_states >= n_query + 8
+            and query_ticket.enabled()
+            and query_ticket.supported(idx.device)
+        ):
+            # Compile the acquire signature only. No live publication or poll.
+            words = idx.new_empty((8, 64), dtype=torch.int32)
+            _post_verify_query_c1_acquire.warmup(words, 17, *args, **options, grid=grid)
         return
+    if ticket is None:
+        kernel[grid](*args, **options)
+    else:
+        kernel[grid](*ticket.args, *args, **options)
+        rejected._sd_ctx_acquired = ticket
     if plan is not None:
         # DSpark.prepare_propose updates draft-logit ownership only on this
         # route. No query inputs or destinations are modified before propose.

@@ -127,6 +127,11 @@ def _wrap_precompute(stock):
         if self._attn_layers[0].impl.kv_cache_dtype in ("fp8", "fp8_e4m3"):
             scales = [(a._k_scale, a._v_scale) for a in self._attn_layers]
             logger.info_once("Draft context K/V store: scaled E4M3FN")
+        ticket = None
+        if hasattr(context_positions, "_sd_ctx_offer"):
+            from . import query_ticket
+
+            ticket = query_ticket.producer(context_positions, all_kv, scales)
         ctx_kv_store.store_context_kv(
             all_kv,
             context_positions,
@@ -137,6 +142,10 @@ def _wrap_precompute(stock):
             [a.kv_cache for a in self._attn_layers],
             list(context_slot_mapping),
             scales=scales,
+            release=ticket.args if ticket is not None else None,
         )
+        if ticket is not None:
+            # Must remain the final operation on the producer stream.
+            ticket.released = True
 
     return precompute_and_store_context_kv

@@ -138,7 +138,7 @@ def _output_priority(runner, prep) -> None:
     )
 
 
-def can_share_query_event(runner, batch) -> bool:
+def can_share_query_event(runner, batch, *, preparing=None) -> bool:
     """A single C1 verification with the actual context work on the prep stream."""
     from vllm.models.kimi_k3.amd.specialized_decode.levers import sidectx
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
@@ -171,8 +171,11 @@ def can_share_query_event(runner, batch) -> bool:
         or spec.num_speculative_steps != 7
         or not spec.sample_from_anchor
         or side is None
-        or not side.ready
-        or getattr(side, "ready_stream", None) is not p.stream
+        or (
+            (not side.ready or getattr(side, "ready_stream", None) is not p.stream)
+            if preparing is None
+            else preparing is not p.stream
+        )
         or sidectx._VERIFY
         or not lever_on(SIDECTX)
         or not lever_on(SIDEPREP)
@@ -203,7 +206,7 @@ def can_share_query_event(runner, batch) -> bool:
 
 
 def _take_release(p, batch, rejected):
-    # Only a successful query reuse followed by the usual context wait can
+    # Only a successful query reuse followed by the context handoff can
     # reach this point with a release. Consume before checking late fallbacks.
     release = getattr(rejected, "_sd_prep_release", None)
     if release is None:

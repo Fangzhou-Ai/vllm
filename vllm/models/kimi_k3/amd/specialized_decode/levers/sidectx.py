@@ -34,6 +34,8 @@ import torch
 from vllm.logger import init_logger
 from vllm.models.kimi_k3.amd.specialized_decode.levers import SIDECTX, lever_on
 
+from . import query_ticket
+
 logger = init_logger(__name__)
 
 _MARK = "__sd_sidectx__"
@@ -69,6 +71,8 @@ class _Side:
 
         self.stream = torch.cuda.Stream(device=device)
         self.done = torch.cuda.Event()
+        self.pending = None
+        self.mailbox = None
         self.ready_stream = None
         self.publisher: Callable[..., bool] | None = None
         self.ready = False
@@ -157,7 +161,7 @@ def _fc(spec, x: torch.Tensor) -> torch.Tensor:
 def _context_stream(runner, side, main):
     # Only reuse the prep stream after this very target step rejoined main.
     # Its combine and target replay are already queued there. The context
-    # work waits for both, and main waits for side.done before recording
+    # work waits for both, and main joins the store before recording
     # the ready event that lets the next input preparation begin.
     prep = getattr(runner, "_sd_prep", None)
     if (
@@ -247,6 +251,7 @@ def launch(runner) -> None:
         return
     main = torch.cuda.current_stream()
     stream = _context_stream(runner, side, main)
+    ticket = query_ticket.offer(runner, side, ib, main, stream)
     _wait_for_target(runner, ib, main, stream)
     with torch.cuda.stream(stream):
         projected = None
@@ -332,10 +337,17 @@ def launch(runner) -> None:
             ctx_slots = [slots[g] for g in spec._layer_group_idx]
         else:
             ctx_slots = slots[0]
+        positions = side.ctx_pos[:n]
+        if ticket is not None:
+            positions._sd_ctx_offer = ticket
         spec.model.precompute_and_store_context_kv(
-            spec.hidden_states[:n], side.ctx_pos[:n], ctx_slots
+            spec.hidden_states[:n], positions, ctx_slots
         )
-        side.done.record(stream)
+        if ticket is not None and ticket.released:
+            # Defer the record until a late decline. Only replay reads done.
+            side.pending = ticket
+        else:
+            side.done.record(stream)
     side.ready_stream = stream
     side.ready = True
 
@@ -354,6 +366,11 @@ def _wrap_set_attn(stock):
 def _wrap_execute_model(stock):
     @functools.wraps(stock)
     def execute_model(self, *args, **kwargs):
+        # An aborted proposal might not have reached prepare_graph_replay.
+        prev = _side(self.speculator) if self.speculator is not None else None
+        if prev is not None and getattr(prev, "pending", None) is not None:
+            query_ticket.join(prev)
+            prev.ready = False
         out = stock(self, *args, **kwargs)
         # (scheduler_output, intermediate_tensors, dummy_run, ...)
         dummy = kwargs.get("dummy_run", args[2] if len(args) > 2 else False)
@@ -396,6 +413,9 @@ def _wrap_prepare_graph_replay(stock):
     ):
         side = _side(self)
         if side is None or not lever_on(SIDECTX):
+            if getattr(side, "pending", None) is not None:
+                query_ticket.join(side)
+                side.ready = False
             return stock(
                 self,
                 input_batch,
@@ -409,8 +429,16 @@ def _wrap_prepare_graph_replay(stock):
         num_context = self._num_graph_context_tokens(num_graph_reqs)
         if side.ready and not dummy_run and n == num_context:
             side.ready = False
-            torch.cuda.current_stream().wait_event(side.done)
             event = getattr(num_rejected, "_sd_query_release", None)
+            if getattr(side, "pending", None) is not None:
+                can_reuse = (
+                    self._num_rejected is None and not _VERIFY and num_graph_reqs == 1
+                )
+                query_ticket.join(
+                    side, input_batch, num_rejected, event if can_reuse else None
+                )
+            else:
+                torch.cuda.current_stream().wait_event(side.done)
             if event is not None:
                 del num_rejected._sd_query_release
                 if self._num_rejected is None and not _VERIFY:
@@ -421,6 +449,8 @@ def _wrap_prepare_graph_replay(stock):
             if _VERIFY:
                 _verify(self, side, n, aux_hidden_states, num_rejected)
             return None
+        if getattr(side, "pending", None) is not None:
+            query_ticket.join(side)
         side.ready = False
         # Stock order: the stock staging and fallbacks, then the context work
         # the captured graph leaves out.
