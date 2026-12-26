@@ -109,10 +109,14 @@ def test_collective_commit(monkeypatch, route):
         build.side_effect = torch.cuda.OutOfMemoryError()
     if route == "bad":
         build.side_effect = ValueError("wrong bias")
-    monkeypatch.setattr(mt, "eligible", lambda *a: route != "memory")
+    reason = "budget" if route == "memory" else None
+    monkeypatch.setattr(mt, "_decline_reason", lambda *a: reason)
     monkeypatch.setattr(mt, "build", build)
     group = object()
-    mt.install(spec, mono, group, agree, Mock())
+    log = Mock()
+    mt.install(spec, mono, group, agree, log)
+    if route == "memory":
+        assert log.warning.call_args.args[1:] == (3, "budget")
     assert agree.call_count == (1 if route == "memory" else 2)
     if route == "memory":
         build.assert_not_called()
@@ -121,3 +125,32 @@ def test_collective_commit(monkeypatch, route):
         assert agree.call_args.args == (route in ("ok", "peer"), group)
     assert mono.markov_table is (plan if route == "ok" else None)
     assert mono.key_exchange is (plan.exchange if route == "ok" else old)
+
+
+@pytest.mark.parametrize(
+    "free,reserved,after,tries,success",
+    [
+        (3, 281, 85, 1, True),
+        (3, 281, 4, 1, False),
+        (0, 236, 85, 0, False),
+        (75, 195, 75, 0, False),
+        (8, 271, 81, 0, True),
+    ],
+)
+def test_memory_recheck(monkeypatch, free, reserved, after, tries, success):
+    gib = 1 << 30
+    mem = torch.accelerator
+    trim = Mock()
+    info = Mock(side_effect=[(free * gib, 288 * gib), (after * gib, 288 * gib)])
+    pool = Mock(side_effect=[reserved * gib, (reserved + free - after) * gib])
+    monkeypatch.setattr(mem, "get_memory_info", info)
+    monkeypatch.setattr(mem, "memory_allocated", lambda device: 194 * gib)
+    monkeypatch.setattr(mem, "memory_reserved", pool)
+    monkeypatch.setattr(mem, "empty_cache", trim)
+    reason = mt._memory_decline_reason(torch.device("cuda:0"), 0.9)
+    assert trim.call_count == tries
+    assert info.call_count == pool.call_count == 1 + tries
+    if success:
+        assert reason is None
+    else:
+        assert reason and "allocated=" in reason and "reserved=" in reason

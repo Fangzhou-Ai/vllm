@@ -305,7 +305,7 @@ def fits(free, total, allocated, reserved, utilization):
     )
 
 
-def eligible(spec, mono, group):
+def _decline_reason(spec, mono, group) -> str | None:
     from vllm import envs
     from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM
     from vllm.models.kimi_k3.amd.ops import markov_sample
@@ -315,55 +315,103 @@ def eligible(spec, mono, group):
     cache = cfg.cache_config
     device = mono.runner.epoch.device
     rank = mono.runner.rank
-    if (
-        type(spec) is not DSparkSpeculator
-        or type(spec.model) is not Qwen3DSparkForCausalLM
-        or group is None
-        or group.size() != 8
-        or group.rank() != rank
-        or not 0 <= rank < 8
-        or spec.max_num_reqs != 1
-        or spec.num_query_per_req != 7
-        or spec.num_speculative_steps != 7
-        or not spec.sample_from_anchor
-        or spec.use_confidence_head
-        or spec.dp_size != 1
-        or spec.dcp_size != 1
-        or spec.pcp_manager is not None
-        or cfg.model_config.enable_sleep_mode
-        or cfg.lora_config is not None
-        or getattr(cfg, "weight_transfer_config", None) is not None
-        or cfg.model_config.max_model_len > 1048576
-        or cfg.scheduler_config.max_num_batched_tokens > 16384
-        or cache.kv_cache_memory_bytes is not None
-        or cache.num_gpu_blocks_override is not None
-        or envs.VLLM_BATCH_INVARIANT
-        or mono.stack is None
-        or not mono.stack.key.kv_fp8
-        or mono.markov_table is not None
-        or mono.key_exchange[0].numel() != cache_read.FAN_WORDS
-        or markov_sample.why_not(spec, 1) is not None
-        or device.type != "cuda"
-        or not torch.version.hip
-        or torch.cuda.is_current_stream_capturing()
-        or torch.cuda.current_stream().device != device
-        or os.environ.get("COMPILE_ONLY") == "1"
-    ):
-        return False
+    if type(spec) is not DSparkSpeculator:
+        return "speculator type"
+    if type(spec.model) is not Qwen3DSparkForCausalLM:
+        return "draft model type"
+    if group is None:
+        return "group"
+    if group.size() != 8:
+        return "group.size()"
+    if group.rank() != rank:
+        return "group.rank()"
+    if not 0 <= rank < 8:
+        return "rank"
+    if spec.max_num_reqs != 1:
+        return "spec.max_num_reqs"
+    if spec.num_query_per_req != 7:
+        return "spec.num_query_per_req"
+    if spec.num_speculative_steps != 7:
+        return "spec.num_speculative_steps"
+    if not spec.sample_from_anchor:
+        return "spec.sample_from_anchor"
+    if spec.use_confidence_head:
+        return "spec.use_confidence_head"
+    if spec.dp_size != 1:
+        return "spec.dp_size"
+    if spec.dcp_size != 1:
+        return "spec.dcp_size"
+    if spec.pcp_manager is not None:
+        return "spec.pcp_manager"
+    if cfg.model_config.enable_sleep_mode:
+        return "cfg.model_config.enable_sleep_mode"
+    if cfg.lora_config is not None:
+        return "cfg.lora_config"
+    if getattr(cfg, "weight_transfer_config", None) is not None:
+        return "weight transfer"
+    if cfg.model_config.max_model_len > 1048576:
+        return "cfg.model_config.max_model_len"
+    if cfg.scheduler_config.max_num_batched_tokens > 16384:
+        return "cfg.scheduler_config.max_num_batched_tokens"
+    if cache.kv_cache_memory_bytes is not None:
+        return "cache.kv_cache_memory_bytes"
+    if cache.num_gpu_blocks_override is not None:
+        return "cache.num_gpu_blocks_override"
+    if envs.VLLM_BATCH_INVARIANT:
+        return "envs.VLLM_BATCH_INVARIANT"
+    if mono.stack is None:
+        return "mono.stack"
+    if not mono.stack.key.kv_fp8:
+        return "draft KV format"
+    if mono.markov_table is not None:
+        return "mono.markov_table"
+    if mono.key_exchange[0].numel() != cache_read.FAN_WORDS:
+        return "exchange size"
+    reason = markov_sample.why_not(spec, 1)
+    if reason is not None:
+        return reason
+    if device.type != "cuda":
+        return "device.type"
+    if not torch.version.hip:
+        return "ROCm"
+    if torch.cuda.is_current_stream_capturing():
+        return "active graph capture"
+    if torch.cuda.current_stream().device != device:
+        return "current stream device"
+    if os.environ.get("COMPILE_ONLY") == "1":
+        return "compile-only mode"
     props = torch.cuda.get_device_properties(device)
     if (
         props.gcnArchName.split(":")[0] != "gfx950"
         or props.multi_processor_count != 256
         or getattr(props, "max_threads_per_block", 1024) < 512
     ):
-        return False
+        return "GPU architecture or topology"
+    return _memory_decline_reason(device, cache.gpu_memory_utilization)
+
+
+def _memory_decline_reason(device, utilization: float) -> str | None:
     free, total = torch.accelerator.get_memory_info(device)
-    return fits(
-        free,
+    allocated = torch.accelerator.memory_allocated(device)
+    reserved = torch.accelerator.memory_reserved(device)
+    # A cache of idle blocks may cover much of the device during loading.
+    # Only retry when reclaiming it could satisfy both original checks.
+    if free < TABLE_BYTES + (1 << 30) and fits(
+        min(total, free + reserved - allocated),
         total,
-        torch.accelerator.memory_allocated(device),
-        torch.accelerator.memory_reserved(device),
-        cache.gpu_memory_utilization,
+        allocated,
+        allocated,
+        utilization,
+    ):
+        torch.accelerator.empty_cache()
+        free, total = torch.accelerator.get_memory_info(device)
+        allocated = torch.accelerator.memory_allocated(device)
+        reserved = torch.accelerator.memory_reserved(device)
+    if fits(free, total, allocated, reserved, utilization):
+        return None
+    return (
+        f"memory budget in bytes, free={free}, total={total}, allocated={allocated}, "
+        f"reserved={reserved}, utilization={utilization}"
     )
 
 
@@ -451,14 +499,16 @@ def build(w1, w2, rank, exchange):
 
 def install(spec, mono, group, agree, logger):
     """Called once on all eight ranks after voting for the FAN protocol."""
-    reason = "unsupported configuration or insufficient memory"
     try:
-        ready = eligible(spec, mono, group)
+        reason = _decline_reason(spec, mono, group)
     except Exception as exc:
         reason = f"eligibility check failed ({exc})"
-        ready = False
-    if not agree(ready, group):
-        logger.warning("K31_MARKOV_TABLE disabled on TP8: %s", reason)
+    if not agree(reason is None, group):
+        logger.warning(
+            "K31_MARKOV_TABLE disabled on TP8, rank %d reports %s",
+            mono.runner.rank,
+            reason or "a peer declined",
+        )
         return
     candidate = None
     try:
