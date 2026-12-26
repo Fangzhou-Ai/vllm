@@ -4340,6 +4340,7 @@ def test_early_lse_reservation(monkeypatch):
 
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
 
+    monkeypatch.delenv("K31_EARLY_LSE_GROUPS", raising=False)
     monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "early_lse=1")
     with pytest.raises(ValueError, match="early_lse"):
         build_overrides(f.name for f in fields(run.RunBuild))
@@ -4353,6 +4354,14 @@ def test_early_lse_reservation(monkeypatch):
     for value in ("", "0", "1", "4,5", "8,"):
         monkeypatch.setenv("K31_EARLY_LSE", value)
         assert _install(monkeypatch, 3)[0].k1s.nbytes == old
+    monkeypatch.setenv("K31_EARLY_LSE", "")
+    for value in ("", "0", "1", "27,39", "31,", "51,55"):
+        monkeypatch.setenv("K31_EARLY_LSE_GROUPS", value)
+        assert not runs_mod._lse_extra()
+    monkeypatch.setenv("K31_EARLY_LSE_GROUPS", "27,31,51,63")
+    assert runs_mod._lse_extra() == {27, 31, 51, 63}
+    assert _install(monkeypatch, 3)[0].k1s.nbytes == end
+    monkeypatch.delenv("K31_EARLY_LSE_GROUPS")
     monkeypatch.setenv("K31_EARLY_LSE", "4,8")
     assert _install(monkeypatch, 3)[0].k1s.nbytes == end
     zeros = torch.zeros
@@ -4366,21 +4375,43 @@ def test_early_lse_reservation(monkeypatch):
     assert _install(monkeypatch, 3)[0].k1s.nbytes == old
 
 
-@pytest.mark.parametrize("nb,first", [(4, 39), (8, 87)])
+@pytest.mark.parametrize(
+    "nb,first",
+    [
+        (4, 39),
+        (8, 87),
+        (3, 27),
+        (3, 31),
+        (5, 51),
+        (6, 63),
+        (6, 67),
+        (2, 11),
+        (3, 23),
+        (5, 47),
+        (6, 59),
+    ],
+)
 def test_early_lse_vote(monkeypatch, nb, first):
     from dataclasses import replace
 
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
     from vllm.models.kimi_k3.amd.specialized_decode.runtime import peer
 
+    write = int((first + 1) % 12 == 0)
+    sync = int(nb in (4, 8))
     key = replace(
         _raw_moment_base(),
         up_front=2,
-        o_tile=1,
+        o_tile=1 - write,
+        bw=write,
+        write_premix=write,
+        premix_at=0 if write else 848640,
+        write_up_at=848640 + 7 * run.premix.STRIDE if write else 0,
+        final_sync=sync,
         nblocks=nb,
         snapshot=int(nb == 8),
         owner_final=int(nb == 8),
-        group_heads=int(nb == 4),
+        group_heads=int(not write and nb <= 6),
     )
     active = replace(key, early_lse=1)
     assert run.can_early_lse(key)
@@ -4394,27 +4425,36 @@ def test_early_lse_vote(monkeypatch, nb, first):
         with pytest.raises(ValueError, match="early_lse"):
             replace(key, early_lse=bad)
     for change in (
-        dict(o_tile=0),
-        dict(bw=1),
-        dict(up_front=0),
-        dict(nblocks=5),
+        dict(write_premix=0) if write else dict(o_tile=0),
+        dict(bw=1 - write, write_premix=0, write_up_at=0),
+        dict(up_front=0, write_premix=0, write_up_at=0),
+        dict(nblocks=1),
         dict(pack_column=78),
         dict(final_join=True),
-        dict(premix_at=848896),
-        dict(final_sync=0),
+        dict(write_up_at=848896) if write else dict(premix_at=848896),
+        dict(final_sync=1 - sync),
         dict(terminal=True),
         dict(k2tile=0),
     ):
         assert not run.can_early_lse(replace(key, **change)), change
     buf = _aligned_bytes(run.k1s_bytes(active))
-    owner = SimpleNamespace(k1s=buf, premix_at=key.premix_at)
+    owner = SimpleNamespace(k1s=buf, premix_at=848640)
     runner = SimpleNamespace(scratch=buf, early_lse_words=None)
     head = SimpleNamespace(owner=owner, layers=[1, 2, 3])
     votes = []
     calls = []
 
     def admit(start=first):
-        return runs_mod._early_lse(run, runner, head, key, start, {nb}, None)
+        return runs_mod._early_lse(
+            run,
+            runner,
+            head,
+            key,
+            start,
+            {4, 8},
+            None,
+            {first} if first in runs_mod._LSE_EXTRA else frozenset(),
+        )
 
     def vote(ok, cpu):
         votes.append(ok)
@@ -4422,6 +4462,10 @@ def test_early_lse_vote(monkeypatch, nb, first):
 
     monkeypatch.setattr(peer, "tp_agree", vote)
     monkeypatch.setattr(runs_mod, "compile_run", lambda r, k: calls.append(k))
+    if first in runs_mod._LSE_EXTRA:
+        assert runs_mod._early_lse(run, runner, head, key, first, {nb}, None) == key
+        assert votes == [False] and not calls
+        votes.clear()
     assert admit(43) == key
     owner.k1s = buf[:-1]
     assert admit() == key

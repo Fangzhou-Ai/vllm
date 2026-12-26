@@ -1421,19 +1421,39 @@ def _tile_o(run, key, tiles, layers, compiled):
     return key, tiles
 
 
-def _early_lse(run, runner, head, key, first, blocks, cpu):
-    """Take the local tiled option as-is unless every rank admits the retry."""
+# First DSA -> block count. Select new joins by layer so a writer and a
+# tiled non-writer of the same width can roll out independently.
+_LSE_EXTRA = {11: 2, 23: 3, 27: 3, 31: 3, 47: 5, 51: 5, 59: 6, 63: 6, 67: 6}
+
+
+def _lse_extra():
+    return _selected_blocks("K31_EARLY_LSE_GROUPS", _LSE_EXTRA)
+
+
+def _early_lse(run, runner, head, key, first, blocks, cpu, extra=frozenset()):
+    """Retain the local option unless every rank admits the same retry."""
     from .peer import tp_agree
 
     candidate = key
     words = None
     nb = {39: 4, 87: 8}.get(first)
-    if nb in blocks and nb == key.nblocks and run.can_early_lse(key):
+    enabled = nb in blocks
+    if first in _LSE_EXTRA:
+        nb = _LSE_EXTRA[first]
+        enabled = first in extra
+    if (
+        enabled
+        and nb == key.nblocks
+        and key.bw == int((first + 1) % 12 == 0)
+        and run.can_early_lse(key)
+    ):
         try:
-            at = _reserved_at(
-                run, head, replace(key, premix_at=0), runner.scratch.device
-            )
-            if at == key.premix_at:
+            if key.bw:
+                bare = replace(key, write_up_at=0, write_premix=0, up_front=0)
+            else:
+                bare = replace(key, premix_at=0)
+            at = _reserved_at(run, head, bare, runner.scratch.device)
+            if at and at == run.premix_base(key):
                 candidate = replace(key, early_lse=1)
                 buf = head.owner.k1s
                 start = run.EARLY_LSE_AT
@@ -1504,7 +1524,8 @@ def configure_exits(runner, by, cpu, aux):
     up = gate and premix and tp_agree(os.getenv("K31_UP_MXFP8") == "1", cpu)
     o_blocks = _o_tile_blocks(run) if up else frozenset()
     lse_blocks = _selected_blocks("K31_EARLY_LSE", (4, 8)) if up else frozenset()
-    early_lse = up and tp_agree(bool(lse_blocks), cpu)
+    lse_extra = _lse_extra() if up else frozenset()
+    early_lse = up and tp_agree(bool(lse_blocks or lse_extra), cpu)
     lse_groups: list[int] = []
     write_blocks = _write_premix_blocks() if up and write else frozenset()
     write_groups: list[int] = []
@@ -1727,9 +1748,9 @@ def configure_exits(runner, by, cpu, aux):
                     if option.o_tile:
                         o_groups.append(i - 1)
                 # O tiling can fail locally. Enter the vote even on those ranks.
-                if early_lse and i - 1 in (39, 87):
+                if early_lse and (i - 1 in (39, 87) or i - 1 in _LSE_EXTRA):
                     option = _early_lse(
-                        run, runner, head, option, i - 1, lse_blocks, cpu
+                        run, runner, head, option, i - 1, lse_blocks, cpu, lse_extra
                     )
                     if option.early_lse:
                         lse_groups.append(i - 1)
@@ -1784,7 +1805,7 @@ def configure_exits(runner, by, cpu, aux):
     from .final import configure_final
 
     configure_final(runner, by, cpu, aux)
-    if lse_blocks:
+    if lse_blocks or lse_extra:
         logger.info("K31_EARLY_LSE enabled on DSA groups %s", lse_groups)
     if up:
         logger.info(
@@ -2053,7 +2074,11 @@ def install(decode, kinds: dict[int, str]) -> Runs | None:
         at = (k1s + 255) // 256 * 256
         # An unavailable NB8 suffix must not disable the other premix groups.
         extra = (run.MOMENT_BYTES, 0) if os.getenv("K31_UP_MXFP8") == "1" else (0,)
-        if at == 848640 and extra[0] and _selected_blocks("K31_EARLY_LSE", (4, 8)):
+        if (
+            at == 848640
+            and extra[0]
+            and (_selected_blocks("K31_EARLY_LSE", (4, 8)) or _lse_extra())
+        ):
             # Try the enlarged tail first. Preserve both previous fallbacks.
             end = run.EARLY_LSE_AT + run.EARLY_LSE_BYTES
             extra = (end - at - run.PREMIX_BYTES, *extra)

@@ -1462,18 +1462,29 @@ def use_band_lnorm(key: RunBuild) -> bool:
 
 
 def can_early_lse(key: RunBuild) -> bool:
-    """Only the two tiled C1 schedules with 128 pulled splits."""
+    """C1 schedules with 128 pulled splits and an isolated receipt area."""
+    if key.bw:
+        return bool(
+            key.nblocks in (2, 3, 5, 6)
+            and key.write_premix
+            and key.pack_column == -1
+            and not (key.final_join or key.dense_first or key.snapshot)
+            and key.inline_top
+            and key.share_off
+            and can_write_premix(key)
+            and use_exit_regs(key)
+        )
     return bool(
         key.o_tile
         and key.premix_at == 848640
-        and key.nblocks in (4, 8)
-        and key.group_heads == int(key.nblocks == 4)
+        and key.nblocks in (3, 4, 5, 6, 8)
+        and key.group_heads == int(key.nblocks <= 6)
         and not (key.final_join or key.terminal or key.dense_first)
         and not (key.write_up_at or key.write_premix)
         and can_tile_o(key)
         and use_band_lnorm(key)
-        and mx_schedule(key) == key.nblocks
-        and use_compact_inter(key)
+        and mx_schedule(key) == (key.nblocks if key.nblocks in (4, 8) else 0)
+        and (use_compact_inter(key) or use_inter_prefetch(key))
         and use_exit_regs(key)
     )
 
@@ -4205,7 +4216,7 @@ def build(key: RunBuild, *, dense_lookup: bool = False):
         assert xl_words >= (WAVES - 1) * 64
         assert DMA_BASE >= (WAVES - 1) * 64 * 4
     if key.early_lse and not can_early_lse(key):
-        raise ValueError("early_lse requires the tiled NB4 or NB8 C1 join")
+        raise ValueError("early_lse requires a supported C1 join")
     if key.o_tile and not can_tile_o(key):
         raise ValueError("Tiled O requires a regular unshifted eight-row MX join")
     if key.up_front:
@@ -4337,7 +4348,9 @@ def build(key: RunBuild, *, dense_lookup: bool = False):
         + ("_dw" if use_w2_swap(key) else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (
-            f"_P2j{key.premix_at // 256:x}"
+            ("_lP2" if use_early_logits(key) else "_mP2")
+            if key.early_lse and key.bw
+            else f"_P2j{key.premix_at // 256:x}"
             if key.early_lse
             else f"_wt2j{key.premix_at // 256:x}"
             if use_late_w13_tail(key)
