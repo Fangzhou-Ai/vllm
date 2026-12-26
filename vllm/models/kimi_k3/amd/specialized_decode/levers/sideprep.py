@@ -138,6 +138,89 @@ def _output_priority(runner, prep) -> None:
     )
 
 
+def can_share_query_event(runner, batch) -> bool:
+    """A single C1 verification with the actual context work on the prep stream."""
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import sidectx
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+    p = _prep_of(runner)
+    spec = runner.speculator
+    side = getattr(spec, "_sd_side", None)
+    if (
+        p is None
+        or p.stream is None
+        or not p.rejoin
+        or not p.on_main
+        or p.active
+        or p.have_ready
+        or p.kept is None
+        or p.kept.input_batch is not batch
+        or p.kept.num_spec_tokens_to_schedule != 7
+        or type(spec) is not DSparkSpeculator
+        or spec._num_rejected is not None
+        or not getattr(runner.model_state, "_align_mode", False)
+        or runner.model_state.recoverssm is not None
+        or (spec.supports_mm_inputs and runner.model_state.supports_mm_inputs)
+        or spec.acceptance_estimator is not None
+        or spec.draft_logits is None
+        or spec.draft_logits.row_mapping is not None
+        or len(spec.draft_kv_cache_group_ids) != 1
+        or spec.block_tables is not p.bt
+        or spec.max_num_reqs != 1
+        or spec.num_query_per_req != 7
+        or spec.num_speculative_steps != 7
+        or not spec.sample_from_anchor
+        or side is None
+        or not side.ready
+        or getattr(side, "ready_stream", None) is not p.stream
+        or sidectx._VERIFY
+        or not lever_on(SIDECTX)
+        or not lever_on(SIDEPREP)
+        or os.getenv("K31_DFLASH_PAD") != "1"
+        or not torch.version.hip
+        or torch.cuda.is_current_stream_capturing()
+        or runner.max_num_reqs != 1
+        or runner.parallel_config.tensor_parallel_size != 8
+        or runner.dp_size != 1
+        or runner.dcp_size != 1
+        or runner.pp_handler is not None
+        or runner.pcp_manager is not None
+        or runner.adaptive_verification is not None
+        or runner.batch_sharder is not None
+        or runner.check_ep_fault
+        or runner.aux_output_connector is not None
+    ):
+        return False
+    main = runner.main_stream
+    out = runner.output_copy_stream
+    return (
+        torch.cuda.current_stream() == main == p.forward
+        and out not in (main, p.stream)
+        and main != p.stream
+        and main.device == out.device == p.stream.device
+        and out.priority == p.stream.priority < main.priority
+    )
+
+
+def _take_release(p, batch, rejected):
+    # Only a successful query reuse followed by the usual context wait can
+    # reach this point with a release. Consume before checking late fallbacks.
+    release = getattr(rejected, "_sd_prep_release", None)
+    if release is None:
+        return None
+    del rejected._sd_prep_release
+    event, stream = release
+    if (
+        stream is p.stream
+        and p.kept is not None
+        and p.kept.input_batch is batch
+        and p.forward == torch.cuda.current_stream()
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        return event, stream, p.forward
+    return None
+
+
 class _Prep:
     def __init__(self, runner):
         bt = runner.block_tables
@@ -147,6 +230,7 @@ class _Prep:
         self.ready = torch.cuda.Event()  # drafter inputs consumed (before replay)
         self.done = torch.cuda.Event()  # drafter (and its eager tail) done
         self.have_ready = False
+        self.output_release = None
         self.ready_reqs = ()
         self.active = False
         self.serial = False
@@ -240,6 +324,12 @@ def install() -> None:
             wrapped = make(stock)
             setattr(wrapped, _MARK, True)
             setattr(owner, name, wrapped)
+    if os.getenv("K31_QUERY_EVENT") == "1":
+        sample = GPUModelRunner.sample_tokens
+        if not getattr(sample, _MARK, False):
+            wrapped = _wrap_query_step(sample)
+            setattr(wrapped, _MARK, True)
+            GPUModelRunner.sample_tokens = wrapped  # type: ignore[method-assign]
     if not getattr(mr.combine_sampled_and_draft_tokens, _MARK, False):
         mr.combine_sampled_and_draft_tokens = _wrap_combine(
             mr.combine_sampled_and_draft_tokens
@@ -251,18 +341,40 @@ def _prep_of(runner):
     return p if p else None
 
 
+def _drop_release(p):
+    if getattr(p, "output_release", None) is not None:
+        p.output_release = None
+        p.have_ready = False
+
+
+def _wrap_query_step(stock):
+    @functools.wraps(stock)
+    def sample_tokens(self, *args, **kwargs):
+        try:
+            return stock(self, *args, **kwargs)
+        except BaseException:
+            # A draft graph can fail after _prepare_graph_replay.
+            _drop_release(_prep_of(self))
+            raise
+
+    return sample_tokens
+
+
 def _wrap_execute_model(stock):
     @functools.wraps(stock)
     def execute_model(self, *args, **kwargs):
         global _RUNNER
         dummy = kwargs.get("dummy_run", args[2] if len(args) > 2 else False)
         if not lever_on(SIDEPREP) or dummy or self.speculator is None:
+            _drop_release(_prep_of(self))
             return stock(self, *args, **kwargs)
         _RUNNER = self
         p = _get(self)
         if p is None or not p.have_ready:
             return stock(self, *args, **kwargs)
         p.have_ready = False
+        release = getattr(p, "output_release", None)
+        p.output_release = None
         so = kwargs.get("scheduler_output", args[0] if args else None)
         if not _pure_decode(so, self.speculator, p.ready_reqs):
             # A new / finished / resumed request, a prefill chunk, a batch
@@ -270,13 +382,17 @@ def _wrap_execute_model(stock):
             # run beside the drafter. Stock order.
             return stock(self, *args, **kwargs)
         main = torch.cuda.current_stream()
+        if release is not None and (release[1] is not p.stream or release[2] != main):
+            # The shared wait relies on context being ordered on this
+            # specific prep stream. A changed stream uses serial prep.
+            return stock(self, *args, **kwargs)
         if _PROBE:
             _probe(p)
         p.forward = main if p.rejoin else None
         p.on_main = False
         if not p.rejoin:
             p.done.record(main)
-        p.stream.wait_event(p.ready)
+        p.stream.wait_event(p.ready if release is None else release[0])
         p.active, p.serial, p.pending, p.staged = True, False, None, False
         try:
             with torch.cuda.stream(p.stream):
@@ -544,7 +660,12 @@ def _wrap_prepare_graph_replay(stock):
             dummy = kwargs.get("dummy_run", args[5] if len(args) > 5 else False)
             ids = tuple(getattr(batch, "req_ids", ()) or ())
             if not dummy and len(ids) == 1:
-                p.ready.record(torch.cuda.current_stream())
+                rejected = args[4] if len(args) > 4 else kwargs.get("num_rejected")
+                p.output_release = _take_release(p, batch, rejected)
+                if p.output_release is None:
+                    p.ready.record(torch.cuda.current_stream())
+                else:
+                    logger.info_once("K31_QUERY_EVENT shared the C1 output release")
                 p.have_ready = True
                 p.ready_reqs = ids
             else:

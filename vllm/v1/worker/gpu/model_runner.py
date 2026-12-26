@@ -209,8 +209,8 @@ def _cap_allocator_headroom() -> None:
     if gib <= 0 or not current_platform.is_rocm():
         return
     torch.accelerator.synchronize()
-    free, total = torch.cuda.mem_get_info()
-    reserved = torch.cuda.memory_reserved()
+    free, total = torch.accelerator.get_memory_info()
+    reserved = torch.accelerator.memory_reserved()
     nontorch = total - free - reserved
     cap = total - nontorch - gib * (1 << 30)
     allocated = torch.accelerator.memory_allocated()
@@ -2368,10 +2368,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         # Postprocess results and update request states.
-        # NOTE: This is intentionally done after creating the AsyncOutput,
-        # ensuring that `copy_event` is recorded before calling postprocess.
-        # This sequencing may slightly reduce latency as async D2H copy does not
-        # need to wait for the postprocess to finish.
+        # By default the async D2H copy is already in flight. An opted-in
+        # sampler can instead share its release with draft preparation.
         self.postprocess_sampled(
             input_batch.idx_mapping,
             sampler_output.sampled_token_ids,
@@ -2387,6 +2385,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator.prepare_propose(
                     input_batch, num_sampled, num_rejected, self.sampler
                 )
+                async_output.on_draft_prepared()
             spec_hidden_states = get_drafter_hidden_states(
                 self.model, draft_hidden_states
             )

@@ -368,6 +368,11 @@ def _sample_identity(self, hidden_states, input_batch, grammar_output):
                 if os.getenv("K31_VERIFY_POST", "0") == "1":
                     if os.getenv("K31_VERIFY_QUERY", "0") == "1":
                         checked.num_rejected._sd_query_batch = input_batch
+                        if head is not None and os.getenv("K31_QUERY_EVENT") == "1":
+                            from . import sideprep
+
+                            if sideprep.can_share_query_event(self, input_batch):
+                                checked._copy_after_draft_prep = True
                     checked.num_rejected._sd_verify_post = (
                         input_batch.idx_mapping,
                         checked.sampled_token_ids,

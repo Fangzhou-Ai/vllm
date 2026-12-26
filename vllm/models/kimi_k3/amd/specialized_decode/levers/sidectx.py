@@ -68,6 +68,7 @@ class _Side:
 
         self.stream = torch.cuda.Stream(device=device)
         self.done = torch.cuda.Event()
+        self.ready_stream = None
         self.ready = False
         self.ag = ll_allreduce.get_side_ag()
         ib = spec.input_buffers
@@ -311,6 +312,7 @@ def launch(runner) -> None:
             spec.hidden_states[:n], side.ctx_pos[:n], ctx_slots
         )
         side.done.record(stream)
+    side.ready_stream = stream
     side.ready = True
 
 
@@ -384,6 +386,11 @@ def _wrap_prepare_graph_replay(stock):
         if side.ready and not dummy_run and n == num_context:
             side.ready = False
             torch.cuda.current_stream().wait_event(side.done)
+            event = getattr(num_rejected, "_sd_query_release", None)
+            if event is not None:
+                del num_rejected._sd_query_release
+                if self._num_rejected is None and not _VERIFY:
+                    num_rejected._sd_prep_release = (event, side.ready_stream)
             if self._num_rejected is not None:
                 num_reqs = input_batch.num_reqs
                 self._num_rejected[:num_reqs].copy_(num_rejected[:num_reqs])

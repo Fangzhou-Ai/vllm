@@ -89,6 +89,13 @@ def _same_prepare(expected, args):
 def wrap_prepare(stock):
     @functools.wraps(stock)
     def prepare(*args, **kwargs):
+        rejected = args[11] if len(args) > 11 else kwargs.get("num_rejected")
+        event = getattr(rejected, "_draft_output_recorded", None)
+        if rejected is not None and event is not None:
+            del rejected._draft_output_recorded
+        # Invalidate even a previous success if this row is prepared again.
+        if rejected is not None and hasattr(rejected, "_sd_query_release"):
+            del rejected._sd_query_release
         ready = _take_query(args, kwargs)
         if (
             not is_active()
@@ -118,6 +125,9 @@ def wrap_prepare(stock):
         ):
             return stock(*args)
         if ready:
+            if event is not None:
+                # No reads from the target input buffers were queued here.
+                rejected._sd_query_release = event
             return
         block = 256
         _prepare_c1_kernel[(1, 1 + triton.cdiv(max_tokens - 7, block))](
