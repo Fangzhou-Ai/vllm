@@ -83,6 +83,7 @@ def _candidate(runner, by, aux):
         route_grid=0,
         w2_group=0,
         premix_at=0,
+        early_lse=0,
         mx_input=0,
         mx_gate=0,
         up_front=0,

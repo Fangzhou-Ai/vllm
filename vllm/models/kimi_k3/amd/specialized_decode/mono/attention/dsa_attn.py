@@ -265,7 +265,7 @@ def _slice(c, key: DsaAttnBuild, v, early=None):
     # are masked as usual.
     n_scan = ((r_len + 255) // 256) if key.has_invalid else fx.Int32(0)
     zero = _raw(fx.Int32(0).ir_value())
-    for sc_c, sc_st in range(0, n_scan, 1, init=[zero, zero]):
+    for sc_c, sc_st in range(0, n_scan, 1, init=[zero, zero]):  # type: ignore[call-overload]  # FlyDSL loop
         lastp = fx.Int32(sc_st[0])
         p0 = fx.Int32(sc_c) * 256 + lane * 4
         vv = Vec(src.load(r_beg + p0, vec_size=4))
@@ -294,9 +294,42 @@ def cta(c, key: DsaAttnBuild, v):
         if _readfirstlane(fx.Int32(c["tid"]) // 64) < 4:
             _body(c, key, v)
         elif const_expr(key.pull):
-            pull.stage_kv(c, v, sum(BARRIERS.values()))
+            if const_expr("early_lse" in c["args"]):
+                # The P barrier also publishes the four denominators and maximum.
+                pull.stage_kv(c, v, 3)
+                early_normalizer(c, v)
+            else:
+                pull.stage_kv(c, v, sum(BARRIERS.values()))
         else:
             _shadow(c, key, v)
+
+
+@traced
+def early_normalizer(c, v):
+    """Wave 4 publishes LSE while waves 0..3 perform PV."""
+    a = c["args"]
+    tid = fx.Int32(c["tid"])
+    base = _readfirstlane(fx.ptrtoint(c["lds"]))
+    if (tid >= 256) & (tid < 268):
+        h = tid - 256
+        qi, sj = fx.Int32(v) // 16, fx.Int32(v) % 16
+        lv = _lds_load(T.f32, 4, base + pull._SIDE + 16 * h, 16)
+        m_fin = fx.Float32(_lds_load(T.f32, 1, base + pull._SIDE + 256 + 4 * h, 4)[0])
+        l_tot = (
+            fx.Float32(lv[0])
+            + fx.Float32(lv[1])
+            + fx.Float32(lv[2])
+            + fx.Float32(lv[3])
+        )
+        has_l = l_tot > fx.Float32(0.0)
+        lse2 = (
+            m_fin + fx.Float32(fx.log2(has_l.select(l_tot, fx.Float32(1.0)))) - _P_SHIFT
+        )
+        lse = has_l.select(lse2 * _LN2, fx.Float32(float("-inf")))
+        bits = lse.bitcast(fx.Int32)
+        a["lse_put"](a["lse_region"], 128 + (qi * 12 + h) * 16 + sj, bits)
+        lse_t = GTensor(a["part_lse"], dtype=T.i32, shape=(-1,), cache_modifier=CM_DEV)
+        bo.buffer_store(bits, lse_t.rsrc, (sj * 8 + qi) * 12 + h, cache_modifier=CM_DEV)
 
 
 @traced
@@ -309,7 +342,7 @@ def _shadow(c, key: DsaAttnBuild, v):
     for _ in range_constexpr(BARRIERS["pre"]):
         rocdl.s_barrier()
     zero = _raw(fx.Int32(0).ir_value())
-    for _tile, st in range(0, nt, 1, init=[zero]):
+    for _tile, st in range(0, nt, 1, init=[zero]):  # type: ignore[call-overload]  # FlyDSL loop
         for _ in range_constexpr(BARRIERS["tile"]):
             rocdl.s_barrier()
         _fin = yield [fx.Int32(st[0])]
@@ -403,6 +436,13 @@ def _body(c, key: DsaAttnBuild, v):
     hq = h_safe if const_expr(G == 1) else gi * H + h_safe
     q_row = (qi * stride_q + hq * stride_qh) // 2  # i32 units (bf16 pairs)
     if const_expr(key.pull):
+        if const_expr("early_lse" in a):
+            # Four query waves clear this *whole* 12 KiB output exactly once,
+            # including empty slices, before the earliest new LSE release.
+            clear = Vec.filled(4, -1, fx.Int32)
+            for i in range_constexpr(3):
+                at = (sj * 8 + qi) * 3072 + i * 1024 + tid * 4
+                bo.buffer_store(clear, o_t.rsrc, at, cache_modifier=CM_DEV)
         pull.stage_q(c, w, lane, q_row, h_ok)
     elif const_expr(key.ibatch & 4):
         qr = pre["qr"]  # quantized behind the first tile's DMA
@@ -547,6 +587,8 @@ def _body(c, key: DsaAttnBuild, v):
     t1 = (nt > 1).select(fx.Int32(_TILE), fx.Int32(0))
     if const_expr(key.pull):
         # Move the one tile barrier ahead of the shared Q and side reads.
+        if const_expr("early_lse" in a):
+            rocdl.s_waitcnt(vmcnt=0)
         _bar(bars, "tile")
         q8, qs, q8l, qsl, qr = pull.read_q(base, lane)
         side0, ixq0 = pull.read_side(base, w, t, g)
@@ -581,7 +623,7 @@ def _body(c, key: DsaAttnBuild, v):
     init += [_raw(Vec(x).ir_value()) for x in side0]
     init += [_raw(fx.Int32(x).ir_value()) for x in ixq0]
     ns = 10  # loop-state slots before the index/side-data ones
-    for tile, st in range(0, nt, 1, init=init):
+    for tile, st in range(0, nt, 1, init=init):  # type: ignore[call-overload]  # FlyDSL loop
         m_old = fx.Float32(st[0])
         l_old = fx.Float32(st[1])
         o = [Vec(st[2 + i]) for i in range(8)]
@@ -597,7 +639,7 @@ def _body(c, key: DsaAttnBuild, v):
             rocdl.s_waitcnt(vmcnt=0)
             _bar(bars, "tile")
         t2 = nxt(tb, 2)
-        if const_expr(look):
+        if const_expr(look):  # noqa: SIM108 - FlyDSL compile-time branch
             ixq_nn = ld_q_idx(t2)
         else:
             ixq_nn = ixq_n
@@ -689,6 +731,21 @@ def _body(c, key: DsaAttnBuild, v):
             for i in range(8)
         ]
 
+        if const_expr("early_lse" in a):
+            # The maximum barrier is after the last side reads. Each old
+            # side row is now dead. One lane per head, with unique slots.
+            assert key.pull and key.splits == 16 and H == 12
+            den = _xsum(fx.Float32(l_new))
+            if g == 0:
+                dst = base + pull._SIDE + (4 * t + w) * 4
+                _lds_store(Vec.from_elements([den], fx.Float32), T.f32, dst, 4)
+                if w == 0:
+                    _lds_store(
+                        Vec.from_elements([m_new], fx.Float32),
+                        T.f32,
+                        base + pull._SIDE + 256 + t * 4,
+                        4,
+                    )
         _p_store_f16(pl, svs, p_wr, poff, p_wave_bytes)
         rocdl.s_waitcnt(lgkmcnt=0)
         _bar(bars, "tile")
@@ -716,12 +773,15 @@ def _body(c, key: DsaAttnBuild, v):
     assert bars == {k: n for k, n in BARRIERS.items() if n and k != "end"}, bars
 
     # ---- epilogue: l over the 4 waves, normalize, store the partial for h < H
-    rocdl.s_waitcnt(vmcnt=0)
-    l_w = _xsum(fx.Float32(fin[1]))
-    _lds_store(Vec.from_elements([l_w], fx.Float32), T.f32, mx_wr, 4)
-    rocdl.s_waitcnt(lgkmcnt=0)
-    _bar(bars, "end")
-    lv = _lds_load(T.f32, 4, mx_rd, 16)
+    if const_expr("early_lse" in a):
+        lv = _lds_load(T.f32, 4, base + pull._SIDE + 16 * t, 16)
+    else:
+        rocdl.s_waitcnt(vmcnt=0)
+        l_w = _xsum(fx.Float32(fin[1]))
+        _lds_store(Vec.from_elements([l_w], fx.Float32), T.f32, mx_wr, 4)
+        rocdl.s_waitcnt(lgkmcnt=0)
+        _bar(bars, "end")
+        lv = _lds_load(T.f32, 4, mx_rd, 16)
     l_tot = (
         fx.Float32(lv[0]) + fx.Float32(lv[1]) + fx.Float32(lv[2]) + fx.Float32(lv[3])
     )
@@ -770,24 +830,29 @@ def _body(c, key: DsaAttnBuild, v):
 
             _guarded(h_ok, _st)
 
-    # Natural-log LSE of softmax_scale * q.k over the unmasked keys; -inf when
-    # there is none.
-    m_fin = fx.Float32(fin[0])
-    lse2 = m_fin + fx.Float32(fx.log2(has_l.select(l_tot, fx.Float32(1.0)))) - _P_SHIFT
-    lse = has_l.select(lse2 * _LN2, fx.Float32(float("-inf")))
-    lane0 = h_ok.select(w + g, fx.Int32(1)) == 0
+    if const_expr("early_lse" in a):
+        assert bars == {"tile": 3}, bars
+    else:
+        # Natural-log LSE of softmax_scale * q.k over the unmasked keys; -inf when
+        # there is none.
+        m_fin = fx.Float32(fin[0])
+        lse2 = (
+            m_fin + fx.Float32(fx.log2(has_l.select(l_tot, fx.Float32(1.0)))) - _P_SHIFT
+        )
+        lse = has_l.select(lse2 * _LN2, fx.Float32(float("-inf")))
+        lane0 = h_ok.select(w + g, fx.Int32(1)) == 0
 
-    lse_bits = lse.bitcast(fx.Int32)
+        lse_bits = lse.bitcast(fx.Int32)
 
-    def _st_lse(_v=lse_bits, _off=pr * H + t):
-        if const_expr(cm):
-            # GTensor's scalar store drops the cache modifier
-            bo.buffer_store(_v, lse_t.rsrc, _off, cache_modifier=cm)
-        else:
-            lse_t.store(_off, _v)
+        def _st_lse(_v=lse_bits, _off=pr * H + t):
+            if const_expr(cm):
+                # GTensor's scalar store drops the cache modifier
+                bo.buffer_store(_v, lse_t.rsrc, _off, cache_modifier=cm)
+            else:
+                lse_t.store(_off, _v)
 
-    _guarded(lane0, _st_lse)
-    assert bars == {k: n for k, n in BARRIERS.items() if n}, bars
+        _guarded(lane0, _st_lse)
+        assert bars == {k: n for k, n in BARRIERS.items() if n}, bars
 
 
 # ---------------------------------------------------------------- kernel

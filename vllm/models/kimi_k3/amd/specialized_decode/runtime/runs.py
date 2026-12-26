@@ -81,6 +81,7 @@ _NOT_OVERRIDABLE = frozenset(
         "route_grid",
         "w2_group",
         "premix_at",
+        "early_lse",
         "mx_input",
         "mx_gate",
         "up_front",
@@ -1420,6 +1421,39 @@ def _tile_o(run, key, tiles, layers, compiled):
     return key, tiles
 
 
+def _early_lse(run, runner, head, key, first, blocks, cpu):
+    """Take the local tiled option as-is unless every rank admits the retry."""
+    from .peer import tp_agree
+
+    candidate = key
+    words = None
+    nb = {39: 4, 87: 8}.get(first)
+    if nb in blocks and nb == key.nblocks and run.can_early_lse(key):
+        try:
+            at = _reserved_at(
+                run, head, replace(key, premix_at=0), runner.scratch.device
+            )
+            if at == key.premix_at:
+                candidate = replace(key, early_lse=1)
+                buf = head.owner.k1s
+                start = run.EARLY_LSE_AT
+                if buf.ndim == 1 and buf.nbytes >= run.k1s_bytes(candidate):
+                    tail = buf.narrow(0, start, run.EARLY_LSE_BYTES).view(torch.int32)
+                    # A runner owns one allocation. Never attach a second buffer
+                    # to an epoch whose embedding can only clear the first.
+                    existing = getattr(runner, "early_lse_words", None)
+                    if existing is None or existing.data_ptr() == tail.data_ptr():
+                        compile_run(run, candidate)
+                        words = tail
+        except Exception as exc:
+            logger.warning("Kimi early LSE unavailable at layer %d (%s)", first, exc)
+    if tp_agree(words is not None, cpu):
+        assert words is not None
+        runner.early_lse_words = words
+        return candidate
+    return key
+
+
 def configure_exits(runner, by, cpu, aux):
     """Append one scored DSA projection to each compatible group."""
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
@@ -1469,6 +1503,9 @@ def configure_exits(runner, by, cpu, aux):
     gate = mx and tp_agree(os.getenv("K31_K2_MXFP8") == "1", cpu)
     up = gate and premix and tp_agree(os.getenv("K31_UP_MXFP8") == "1", cpu)
     o_blocks = _o_tile_blocks(run) if up else frozenset()
+    lse_blocks = _selected_blocks("K31_EARLY_LSE", (4, 8)) if up else frozenset()
+    early_lse = up and tp_agree(bool(lse_blocks), cpu)
+    lse_groups: list[int] = []
     write_blocks = _write_premix_blocks() if up and write else frozenset()
     write_groups: list[int] = []
     o_groups: list[int] = []
@@ -1689,6 +1726,13 @@ def configure_exits(runner, by, cpu, aux):
                     )
                     if option.o_tile:
                         o_groups.append(i - 1)
+                # O tiling can fail locally. Enter the vote even on those ranks.
+                if early_lse and i - 1 in (39, 87):
+                    option = _early_lse(
+                        run, runner, head, option, i - 1, lse_blocks, cpu
+                    )
+                    if option.early_lse:
+                        lse_groups.append(i - 1)
                 head.w13_scales = scales if option.ug_scale else None
                 if head.w13_scales is not None:
                     # A graph can retain descriptor addresses after recapture.
@@ -1740,6 +1784,8 @@ def configure_exits(runner, by, cpu, aux):
     from .final import configure_final
 
     configure_final(runner, by, cpu, aux)
+    if lse_blocks:
+        logger.info("K31_EARLY_LSE enabled on DSA groups %s", lse_groups)
     if up:
         logger.info(
             "K31_UP_MXFP8=1 added %.3f GiB per rank for (DSA, mode) %s",
@@ -2007,6 +2053,10 @@ def install(decode, kinds: dict[int, str]) -> Runs | None:
         at = (k1s + 255) // 256 * 256
         # An unavailable NB8 suffix must not disable the other premix groups.
         extra = (run.MOMENT_BYTES, 0) if os.getenv("K31_UP_MXFP8") == "1" else (0,)
+        if at == 848640 and extra[0] and _selected_blocks("K31_EARLY_LSE", (4, 8)):
+            # Try the enlarged tail first. Preserve both previous fallbacks.
+            end = run.EARLY_LSE_AT + run.EARLY_LSE_BYTES
+            extra = (end - at - run.PREMIX_BYTES, *extra)
         for size in extra:
             try:
                 runs.k1s = torch.zeros(

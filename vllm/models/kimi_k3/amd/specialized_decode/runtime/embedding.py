@@ -17,6 +17,8 @@ def _embed_begin(
     BLOCK: tl.constexpr,
     projection=None,
     out=None,
+    receipts=None,
+    NWORDS: tl.constexpr = 0,
 ):
     pid = tl.program_id(0)
     if pid == 0:
@@ -27,6 +29,12 @@ def _embed_begin(
     tl.device_assert(valid, "Kimi C1 embedding index outside vocabulary")
     token = tl.where(valid, token, 0)
     lane = tl.arange(0, BLOCK)
+    # Only 13 of 224 workgroups clear the 1,664 pairs. The next launch
+    # orders the entire clear ahead of both nonzero layer-slot tags.
+    if receipts is not None:
+        tl.static_assert(NWORDS % BLOCK == 0 and NWORDS <= 8 * 7168)
+        if pid < NWORDS // BLOCK:
+            tl.store(receipts + pid * BLOCK + lane, 0)
     col = pid % (7168 // BLOCK) * BLOCK + lane
     vector = tl.load(table + token * 7168 + col)
     tl.store(dst + pid * BLOCK + lane, vector)
@@ -35,21 +43,39 @@ def _embed_begin(
         tl.store(out + row * 6288 + col, projected, mask=col < 6288)
 
 
-def embed_begin(ids, table, epoch):
+def embed_begin(ids, table, epoch, receipts=None):
     block = 256
     dst = table.new_empty((8, 7168))
     _embed_begin[(8 * 7168 // block,)](
-        ids, table, dst, epoch, table.shape[0], block, num_warps=1
+        ids,
+        table,
+        dst,
+        epoch,
+        table.shape[0],
+        block,
+        receipts=receipts,
+        NWORDS=0 if receipts is None else receipts.numel(),
+        num_warps=1,
     )
     return dst
 
 
-def embed_panel(ids, table, epoch, projection):
+def embed_panel(ids, table, epoch, projection, receipts=None):
     # This graph owns both outputs. The table is immutable across captures.
     dst = table.new_empty((8, 7168))
     panel = projection.new_empty((8, 6288))
     _embed_begin[(224,)](
-        ids, table, dst, epoch, table.shape[0], 256, projection, panel, num_warps=1
+        ids,
+        table,
+        dst,
+        epoch,
+        table.shape[0],
+        256,
+        projection,
+        panel,
+        receipts=receipts,
+        NWORDS=0 if receipts is None else receipts.numel(),
+        num_warps=1,
     )
     return dst, panel
 
@@ -87,4 +113,6 @@ def try_embed(ids, embedding, runner):
     table = target_table(ids, embedding, runner)
     if table is None:
         return None
-    return embed_begin(ids, table, runner.epoch)
+    return embed_begin(
+        ids, table, runner.epoch, getattr(runner, "early_lse_words", None)
+    )

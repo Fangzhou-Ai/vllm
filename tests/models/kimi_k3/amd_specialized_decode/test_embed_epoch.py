@@ -61,3 +61,58 @@ def test_embed_begin_replay():
             assert torch.equal(out, torch.nn.functional.embedding(ids, table))
             assert epoch.item() == (2**31 - 1 + i + 2**31) % (2**32) - 2**31
     stream.synchronize()
+
+
+def test_clear_early_lse_after_skipped_epoch():
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.runner import MonoRunner
+
+    buf = torch.full((3328 + 2,), -1, dtype=torch.int32)
+    runner = SimpleNamespace(
+        epoch=torch.zeros(1, dtype=torch.int32),
+        early_lse_words=buf[1:-1],
+        akr_k1=None,
+        akr_k2=None,
+    )
+    for first in (39, 87):
+        # This entry missed an entire generation wrap. The old tag is
+        # indistinguishable from the new one before the forward starts.
+        runner.epoch.fill_((1 << 22) - 1)
+        buf[1:-1].fill_(129 + first)
+        MonoRunner.step_begin(runner)
+        assert runner.epoch.item() == 1 << 22
+        assert buf[0] == buf[-1] == -1
+        assert not buf[1:-1].count_nonzero()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not torch.version.hip, reason="ROCm"
+)
+@pytest.mark.parametrize("panel", [False, True])
+def test_embedding_clears_early_lse(panel):
+    table = torch.randn((16, 7168), device="cuda", dtype=torch.bfloat16)
+    projection = table[:, :6288].contiguous()
+    ids = torch.arange(8, device="cuda", dtype=torch.int32)
+    epoch = torch.zeros((1,), device="cuda", dtype=torch.int32)
+    buf = torch.full((3328 + 128,), -1, dtype=torch.int32, device="cuda")
+    tail = buf[64:-64]
+
+    def call():
+        if panel:
+            return embedding.embed_panel(ids, table, epoch, projection, tail)[0]
+        return embedding.embed_begin(ids, table, epoch, tail)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        call()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out = call()
+        for slot in (39, 87):
+            tail.fill_(129 + slot)
+            epoch.fill_((1 << 22) - 1)
+            graph.replay()
+            assert torch.equal(out, table[:8]) and epoch.item() == 1 << 22
+            assert not tail.count_nonzero()
+            assert (buf[:64] == -1).all() and (buf[-64:] == -1).all()
+    stream.synchronize()

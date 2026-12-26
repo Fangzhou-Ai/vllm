@@ -565,6 +565,8 @@ class RunBuild:
     w2_group: int = field(default=0, kw_only=True)
     # Byte offset into this rank's K1 scratch, chosen by the installer.
     premix_at: int = field(default=0, kw_only=True)
+    # Runtime only. Publish split log normalizers before the PV drain.
+    early_lse: int = field(default=0, kw_only=True)
     # Optional additional MXFP8 bank in the packed K1 descriptor.
     mx_input: int = field(default=0, kw_only=True)
     # Private tiled K2 descriptors with an MXFP8 suffix.
@@ -658,6 +660,8 @@ class RunBuild:
             raise ValueError("KDA owner_final must be 0 or 1")
         if type(self.o_tile) is not int or self.o_tile not in (0, 1):
             raise ValueError("KDA o_tile must be 0 or 1")
+        if type(self.early_lse) is not int or self.early_lse not in (0, 1):
+            raise ValueError("KDA early_lse must be 0 or 1")
         if self.route_grid not in (0, 1):
             raise ValueError("KDA route_grid requires 0 or 1 with packed W2")
         if self.w2_group not in (0, 1) or (
@@ -923,6 +927,11 @@ AR_START = NA * 8 * 2 * 8
 AR_STRIDE = 8 * 8 * 8
 PREMIX_BYTES = 8 * premix.STRIDE
 MOMENT_BYTES = 7 * premix.MOMENT_BYTES
+# Both entries use the same K1 allocation. ARDY can arrive after PART
+# has been reused. Reserve 128 completion pairs then 12 LSE pairs per
+# split, outside even the NB8 moments, with one spare alignment unit.
+EARLY_LSE_AT = 848640 + PREMIX_BYTES + MOMENT_BYTES + 256
+EARLY_LSE_BYTES = 128 * (1 + 12) * 8
 
 
 def can_ar_ahead(key: RunBuild, *, write: bool = False) -> bool:
@@ -1452,6 +1461,23 @@ def use_band_lnorm(key: RunBuild) -> bool:
     )
 
 
+def can_early_lse(key: RunBuild) -> bool:
+    """Only the two tiled C1 schedules with 128 pulled splits."""
+    return bool(
+        key.o_tile
+        and key.premix_at == 848640
+        and key.nblocks in (4, 8)
+        and key.group_heads == int(key.nblocks == 4)
+        and not (key.final_join or key.terminal or key.dense_first)
+        and not (key.write_up_at or key.write_premix)
+        and can_tile_o(key)
+        and use_band_lnorm(key)
+        and mx_schedule(key) == key.nblocks
+        and use_compact_inter(key)
+        and use_exit_regs(key)
+    )
+
+
 def can_write_premix(key: RunBuild, *, first: int | None = None) -> bool:
     """Admit the seven writing groups, including their rank-local column shifts."""
     return bool(
@@ -1612,6 +1638,10 @@ def k1s_layout(key: RunBuild) -> dict:
         if key.write_premix:
             lay["write_premix"] = (premix_base(key), 7 * premix.STRIDE)
         lay["write_up"] = (key.write_up_at, premix.STRIDE)
+    if key.early_lse:
+        if not can_early_lse(key) or max(o + n for o, n in lay.values()) > EARLY_LSE_AT:
+            raise ValueError("Invalid early_lse scratch layout")
+        lay["early_lse"] = (EARLY_LSE_AT, EARLY_LSE_BYTES)
     return lay
 
 
@@ -3718,13 +3748,20 @@ def dsa_entry(env, key):
     mb = Mailbox(
         env["tagbase"] + (128 + slot), env["health"], env["alarm"], region_ids(REGIONS)
     )
-    # Reuse 128 tagged pairs at the start of K1 scratch. These are
+    # In the ordinary path reuse 128 tagged pairs at PART. These are
     # unused until the next row consumes FINAL, which depends on the
     # full core and all ARDY producers. Their address is block-count
     # independent, including across a block-write seam.
     part, capacity = k1s_layout(key)["part"]
     assert capacity >= 128 * 8
-    ardy = sreg(env["k1s"], part, "ardy")
+    if const_expr(key.early_lse):
+        assert attn.heads == 12 and attn.splits == 16 and attn.pull
+        assert attn.groups == 1 and not attn.standalone and not attn.part_fp32
+        assert k2.m1b_ctok(dk) == 2 and k2.m1b.CB == 8
+        assert (WAVES, THREADS, BLOCKS) == (8, 512, 256)
+        ardy = sreg(env["k1s"], EARLY_LSE_AT, "ardy")
+    else:
+        ardy = sreg(env["k1s"], part, "ardy")
     ct = sreg(env["k1s"], k1s_layout(key)["ct"][0], "ct")
 
     def p(i):
@@ -3786,6 +3823,10 @@ def dsa_entry(env, key):
         }
         if const_expr(bool(key.inline_top)):
             dargs["inline_tag"] = uniform(sel_tag)
+        if const_expr(key.early_lse):
+            dargs["early_lse"] = key.early_lse
+            dargs["lse_put"] = mb.put
+            dargs["lse_region"] = ardy
         k2.dsa_stage(
             {"put": mb.put, "ardy": ardy}, attn, bid - cta0, tid, env["dlds"], dargs
         )
@@ -3819,6 +3860,9 @@ def dsa_entry(env, key):
                 "gate": p(5),
             },
         }
+        if const_expr(key.early_lse):
+            m["early_lse"] = key.early_lse
+            m["lse_region"] = ardy
         k2.m1b.combine_tasks(m, NA)
 
 
@@ -4160,6 +4204,8 @@ def build(key: RunBuild, *, dense_lookup: bool = False):
         assert WAVES == TP_ == k2b.TP == 8 and THREADS == WAVES * 64
         assert xl_words >= (WAVES - 1) * 64
         assert DMA_BASE >= (WAVES - 1) * 64 * 4
+    if key.early_lse and not can_early_lse(key):
+        raise ValueError("early_lse requires the tiled NB4 or NB8 C1 join")
     if key.o_tile and not can_tile_o(key):
         raise ValueError("Tiled O requires a regular unshifted eight-row MX join")
     if key.up_front:
@@ -4291,7 +4337,9 @@ def build(key: RunBuild, *, dense_lookup: bool = False):
         + ("_dw" if use_w2_swap(key) else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (
-            f"_wt2j{key.premix_at // 256:x}"
+            f"_P2j{key.premix_at // 256:x}"
+            if key.early_lse
+            else f"_wt2j{key.premix_at // 256:x}"
             if use_late_w13_tail(key)
             else f"_rs2j{key.premix_at // 256:x}"
             if use_raw_moments(key)
@@ -5170,7 +5218,7 @@ def run_launch(
     assert not key.exit_pre or nlayers < MAX_LAYERS
     assert not key.exit_pre or key.join or nlayers == 2 + key.dense_first
     assert k2.SENT_READY and k2.TAG_READY, "the runner's peer / tag regions"
-    if use_raw_moments(key) and (
+    if (key.early_lse or use_raw_moments(key)) and (
         nlayers != 4
         or k1s.dtype != torch.uint8
         or k1s.device != scratch.device
@@ -5178,6 +5226,8 @@ def run_launch(
         or k1s.data_ptr() % 256
         or k1s.nbytes < k1s_bytes(key)
     ):
+        if key.early_lse:
+            raise ValueError("Invalid early LSE scratch or layer count")
         raise ValueError("Invalid AttnRes moment scratch or layer count")
     assert k1s.numel() * k1s.element_size() >= k1s_bytes(key)
     f = build(key, dense_lookup=True) if dense_lookup else build(key)

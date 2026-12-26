@@ -4333,3 +4333,114 @@ def test_dense_grid_agreement(monkeypatch, fallback):
     else:
         assert seen == ([base] if fallback in ("off", "mixed") else [grid, base])
         assert head.dense_exit == base
+
+
+def test_early_lse_reservation(monkeypatch):
+    from dataclasses import fields
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "early_lse=1")
+    with pytest.raises(ValueError, match="early_lse"):
+        build_overrides(f.name for f in fields(run.RunBuild))
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "")
+    monkeypatch.setenv("K31_AR_PREMIX", "1")
+    monkeypatch.setenv("K31_UP_MXFP8", "1")
+    monkeypatch.setattr(run, "k1s_bytes", lambda k: 848640)
+    end = run.EARLY_LSE_AT + run.EARLY_LSE_BYTES
+    assert end == 3009536
+    old = 848640 + run.PREMIX_BYTES + run.MOMENT_BYTES
+    for value in ("", "0", "1", "4,5", "8,"):
+        monkeypatch.setenv("K31_EARLY_LSE", value)
+        assert _install(monkeypatch, 3)[0].k1s.nbytes == old
+    monkeypatch.setenv("K31_EARLY_LSE", "4,8")
+    assert _install(monkeypatch, 3)[0].k1s.nbytes == end
+    zeros = torch.zeros
+
+    def no_room(*args, **kwargs):
+        if len(args) == 1 and isinstance(args[0], int) and args[0] == end:
+            raise torch.OutOfMemoryError("optional tail")
+        return zeros(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "zeros", no_room)
+    assert _install(monkeypatch, 3)[0].k1s.nbytes == old
+
+
+@pytest.mark.parametrize("nb,first", [(4, 39), (8, 87)])
+def test_early_lse_vote(monkeypatch, nb, first):
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import peer
+
+    key = replace(
+        _raw_moment_base(),
+        up_front=2,
+        o_tile=1,
+        nblocks=nb,
+        snapshot=int(nb == 8),
+        owner_final=int(nb == 8),
+        group_heads=int(nb == 4),
+    )
+    active = replace(key, early_lse=1)
+    assert run.can_early_lse(key)
+    assert run.k1s_layout(active) == {
+        **run.k1s_layout(key),
+        "early_lse": (2996224, 1664 * 8),
+    }
+    assert run.entry_key(active) == run.entry_key(key)
+    assert run.exit_build(active) == run.exit_build(key)
+    for bad in (-1, 2, True):
+        with pytest.raises(ValueError, match="early_lse"):
+            replace(key, early_lse=bad)
+    for change in (
+        dict(o_tile=0),
+        dict(bw=1),
+        dict(up_front=0),
+        dict(nblocks=5),
+        dict(pack_column=78),
+        dict(final_join=True),
+        dict(premix_at=848896),
+        dict(final_sync=0),
+        dict(terminal=True),
+        dict(k2tile=0),
+    ):
+        assert not run.can_early_lse(replace(key, **change)), change
+    buf = _aligned_bytes(run.k1s_bytes(active))
+    owner = SimpleNamespace(k1s=buf, premix_at=key.premix_at)
+    runner = SimpleNamespace(scratch=buf, early_lse_words=None)
+    head = SimpleNamespace(owner=owner, layers=[1, 2, 3])
+    votes = []
+    calls = []
+
+    def admit(start=first):
+        return runs_mod._early_lse(run, runner, head, key, start, {nb}, None)
+
+    def vote(ok, cpu):
+        votes.append(ok)
+        return False
+
+    monkeypatch.setattr(peer, "tp_agree", vote)
+    monkeypatch.setattr(runs_mod, "compile_run", lambda r, k: calls.append(k))
+    assert admit(43) == key
+    owner.k1s = buf[:-1]
+    assert admit() == key
+    owner.k1s = buf
+    assert admit() == key
+    assert votes == [False, False, True]
+    assert calls == [active] and runner.early_lse_words is None
+    monkeypatch.setattr(peer, "tp_agree", lambda ok, cpu: ok)
+
+    def fail(*args):
+        raise RuntimeError("compile failed")
+
+    monkeypatch.setattr(runs_mod, "compile_run", fail)
+    assert admit() == key and runner.early_lse_words is None
+    monkeypatch.setattr(runs_mod, "compile_run", lambda r, k: calls.append(k))
+    assert admit() == active
+    words = getattr(runner, "early_lse_words", None)
+    assert isinstance(words, torch.Tensor)
+    assert words.data_ptr() == buf.data_ptr() + run.EARLY_LSE_AT
+    assert words.numel() == 3328 and words.dtype == torch.int32
+    owner.k1s = _aligned_bytes(buf.numel())
+    assert admit() == key and runner.early_lse_words is words

@@ -44,6 +44,9 @@ class DenseLookup(NamedTuple):
         inputs = (emb, first.layer.input_layernorm.weight, first.paired_dense[2].data)
         if tuple(map(_identity, inputs)) != self.sources:
             return None
+        receipts = getattr(first.runner, "early_lse_words", None)
+        if receipts is not None:
+            return embed_panel(ids, emb, first.runner.epoch, self.table, receipts)
         return embed_panel(ids, emb, first.runner.epoch, self.table)
 
 

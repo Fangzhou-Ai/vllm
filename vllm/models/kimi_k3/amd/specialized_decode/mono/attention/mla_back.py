@@ -72,6 +72,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.mx import (
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     CM_DEV,
     CM_SYS,
+    ballot,
     bf16_pair,
     bf_hi,
     bf_lo,
@@ -284,6 +285,50 @@ def ardy_poll(c, t0, h, per, sp0):
             c["poll"]([(c["ardy"], (sp0 + tid) * (NH // ht) + h // ht, 1)])
 
 
+def _partial_packet(desc, src, stride):
+    # Four splits for this token and part. Read exactly one vector per split.
+    words: list = []
+    for j in range(4):
+        v = fx.Vector(
+            bo.buffer_load(
+                desc,
+                src,
+                vec_width=4,
+                dtype=T.i32,
+                soffset_bytes=j * stride,
+                cache_modifier=CM_DEV,
+            )
+        )
+        words.extend((v[0], v[1], v[2], v[3]))
+    return fx.Vector.from_elements(words, fx.Int32)
+
+
+def _missing_word(packet):
+    missing = packet[0] == fx.Int32(-1)
+    for k in range(1, 16):
+        missing = missing | (packet[k] == fx.Int32(-1))
+    return ballot(missing) != fx.Int64(0)
+
+
+@traced
+def _split_packet(c, src, t, part):
+    desc = rsrc(c["args"]["o"])
+    # The LSE follows a complete sentinel fill of each panel. Payload
+    # words are naturally aligned. Vectors can arrive out of order, so
+    # ballot every word in every lane before accepting either raw read.
+    packet = _partial_packet(desc, src, 393216)
+    if _missing_word(packet):
+        rocdl.s_sleep(1)
+        packet = _partial_packet(desc, src, 393216)
+    if _missing_word(packet):
+        # All four ARDY words are required before any raw reload.
+        # No assumption on the bits of real negative NaNs after acquisition.
+        c["poll"]([(c["ardy"], t * 16 + part + 4 * j, 1) for j in range(4)])
+        rocdl.sched_barrier(0)
+        packet = _partial_packet(desc, src, 393216)
+    return packet
+
+
 @traced
 def combine_splits(c, t0, h):
     """``stage_combine`` at DCP1 over M1c's partials: token t's request's splits
@@ -300,21 +345,33 @@ def combine_splits(c, t0, h):
         # the producer in this launch (M1c: its VGPRs at the limit): the wave
         # index scalar
         wv = uniform(wv)
-        ardy_poll(c, t0, h, per, sp0)
-        gpu.barrier()
+        if const_expr("early_lse" not in c):
+            ardy_poll(c, t0, h, per, sp0)
+            gpu.barrier()
+        else:
+            # Both token owners will acquire all sixteen LSE headers.
+            # Their existing block barrier precedes every speculative vector.
+            assert per == 16 and tc == 2 and s == q == 8 and CB == 8
     if wv < tc:
         t = fx.min(t0 + wv, s - 1)
         lse = []
         for k in range_constexpr((per + 63) // 64):
             i = lane + 64 * k
-            v = fx.Int32(
-                bo.buffer_load(
-                    rsrc(a["lse"]),
-                    ((sp0 + fx.min(i, per - 1)) * s + t) * NH + h,
-                    vec_width=1,
-                    dtype=T.i32,
-                )
-            ).bitcast(fx.Float32)
+            if const_expr("early_lse" in c):
+                vbits = fx.Int32(0)
+                if i < 16:
+                    off = 128 + (t * 12 + h) * 16 + i
+                    vbits = c["poll"]([(c["lse_region"], off, 1)])[0][0]
+                v = vbits.bitcast(fx.Float32)
+            else:
+                v = fx.Int32(
+                    bo.buffer_load(
+                        rsrc(a["lse"]),
+                        ((sp0 + fx.min(i, per - 1)) * s + t) * NH + h,
+                        vec_width=1,
+                        dtype=T.i32,
+                    )
+                ).bitcast(fx.Float32)
             lse.append((i < per).select(sane(v), fx.Float32(float("-inf"))))
         m = lse[0]
         for k in range_constexpr(1, len(lse)):
@@ -350,7 +407,11 @@ def combine_splits(c, t0, h):
         )
 
     def batch(acc, j0, nb):
-        if const_expr(f32):
+        if const_expr("early_lse" in c):
+            assert nb == 4 and nj == 4 and not f32 and stride == 393216
+            packet = _split_packet(c, src, t, part)
+            os_ = [[packet[j * 4 + k] for k in range(4)] for j in range(4)]
+        elif const_expr(f32):
             os_ = [[load(j0 + j, src), load(j0 + j, src + 4)] for j in range(nb)]
         else:
             os_ = [load(j0 + j, src) for j in range(nb)]
@@ -369,7 +430,9 @@ def combine_splits(c, t0, h):
                     acc[2 * k + 1] = acc[2 * k + 1] + bf_hi(o[k]) * wt
         return acc
 
-    if const_expr("ardy" in c and c["src"] != "dsa"):
+    if const_expr("early_lse" in c):
+        acc = batch(acc, 0, 4)
+    elif const_expr("ardy" in c and c["src"] != "dsa"):
         # with M1c: unrolled, a load a batch (a loop, or wider batches, spill
         # M1c's Q fragment in its loop)
         for j0 in range_constexpr(nj):

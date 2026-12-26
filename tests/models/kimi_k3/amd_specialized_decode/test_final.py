@@ -208,6 +208,7 @@ def test_final_join_clears_premix_offset(monkeypatch):
         up_front=2,
         owner_final=1,
         o_tile=1,
+        early_lse=1,
     )
     candidate = final._candidate(r, by, AUX)
     assert candidate is not None and candidate.key.premix_at == 0
@@ -217,6 +218,7 @@ def test_final_join_clears_premix_offset(monkeypatch):
     assert candidate.key.up_front == 0 and head.exit_key.up_front == 2
     assert candidate.key.o_tile == 0 and head.exit_key.o_tile == 1
     assert candidate.key.owner_final == 0 and head.exit_key.owner_final == 1
+    assert candidate.key.early_lse == 0 and head.exit_key.early_lse == 1
 
 
 def test_final_join_requires_rank_agreement(monkeypatch):

@@ -5,7 +5,8 @@
 group's peer memory.
 
 Mailbox tags carry the epoch the model bumps once a forward (``step_begin``,
-which a CUDA graph captures), so no buffer is zeroed between steps.
+which a CUDA graph captures). Optional early LSE uses a dedicated tail
+cleared at step start so even a skipped join cannot alias a wrapped epoch.
 
 The peer buffer's first ``PEER_HEAD`` bytes hold the output rank's flags, a
 word a rank (``alarm``): a rank whose wait gives up sets its word there before it
@@ -67,6 +68,7 @@ class MonoRunner:
         )
         layer.TAG_READY = True
         self.epoch = torch.zeros(1, dtype=torch.int32, device=device)
+        self.early_lse_words: torch.Tensor | None = None
         self.health = torch.zeros(HEALTH_WORDS, dtype=torch.int32, device=device)
 
         tp = get_tp_group()
@@ -164,6 +166,10 @@ class MonoRunner:
     def step_begin(self) -> None:
         """Once a forward, before its first mono launch (a graph captures it)."""
         self.epoch.add_(1)
+        # Discard stale headers even if this graph skipped an entry for a
+        # whole tag period. The two fused epoch starters do this in-kernel.
+        if self.early_lse_words is not None:
+            self.early_lse_words.zero_()
         if self.akr_k1 is not None or self.akr_k2 is not None:
             from vllm.models.kimi_k3.amd import akr_k1k2
 
@@ -201,7 +207,9 @@ class K2Timeline:
             self.LAYERS, BLOCKS, layer.TL_POINTS, dtype=torch.int64, device=device
         )
         self.device, self.rank, self.path = device, rank, path
-        self.thread = None
+        import threading
+
+        self.thread: threading.Thread | None = None
 
     @classmethod
     def from_env(cls, device: torch.device, rank: int) -> "K2Timeline | None":
