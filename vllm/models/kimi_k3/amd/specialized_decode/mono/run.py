@@ -591,12 +591,13 @@ class RunBuild:
     # Prefix the packed 1–2 run and DSA 3 projection with dense layer zero.
     dense_first: bool = False
     # Lookup entry only. 1 packs KDA1/2 input, 2 also packs SGU and latent down.
+    # Mode 3 adds layer-zero gate/up using the same MX operands and scales.
     dense_mx: int = field(default=0, kw_only=True)
 
     def __post_init__(self):
         if (
             type(self.dense_mx) is not int
-            or self.dense_mx not in (0, 1, 2)
+            or self.dense_mx not in (0, 1, 2, 3)
             or (self.dense_mx and not use_dense_grid(self))
         ):
             raise ValueError("Dense MX requires the lookup grid")
@@ -2944,23 +2945,43 @@ def dense_k2(c, key, env, scratch):
     z["reset"], z["tag_x"] = True, False
     z["red2"] = env["k1_vals"]
     z["h"] = sreg(scratch, k2.tag_layout()["xt"][0], "h")
+    mx_gu = key.dense_mx == 3
     stage_oproj_run(z, bid, False, z["rtl"])
     if bid < NA:
         sld = k2a.slice_loads(z, bid)
         k2a.stage_reduce(z, bid)
         k2a.stage_slice_pre(z, bid, sld)
         kda.stage_gates(z, bid)
-        kda.stage_mix(z, bid)
+        if const_expr(mx_gu):
+            mix = dict(z)
+            mix["mx_in"] = True
+            mix["native_x"] = True
+            kda.stage_mix(mix, bid, None, True)
+        else:
+            kda.stage_mix(z, bid)
         k2a.rearm_ar(z, bid)
     z["w_gu"] = a["w_sgu"]
-    gates = dense.loads(z, z["w_gu"], bid, HIDDEN)
-    kda.wait_x(z)
-    gemv.rows_to_lds_first(
-        tid, z["xbuf"], HIDDEN, 8, z["xl"], HIDDEN + gemv.LDS_PAD, CM_DEV
-    )
-    dense.gate_up(z, bid, gates)
-    if bid >= 248:
-        dense.gate_up(z, bid + 8, dense.loads(z, z["w_gu"], bid + 8, HIDDEN))
+    if const_expr(mx_gu):
+        # Fetch both projections while the 56 mix CTAs publish X. One
+        # XRDY acquire covers the seven register operands and their scales.
+        gates = dense.mx_loads(z, bid)
+        ups = dense.mx_loads(z, bid + dense.N)
+        kda.wait_x(z)
+        x = dense.mx_input(z)
+        dense.mx_gate_up(z, bid, x, gates, ups)
+        if bid >= 248:
+            second = dense.mx_loads(z, bid + 8)
+            both = dense.mx_loads(z, bid + 8 + dense.N)
+            dense.mx_gate_up(z, bid + 8, x, second, both)
+    else:
+        gates = dense.loads(z, z["w_gu"], bid, HIDDEN)
+        kda.wait_x(z)
+        gemv.rows_to_lds_first(
+            tid, z["xbuf"], HIDDEN, 8, z["xl"], HIDDEN + gemv.LDS_PAD, CM_DEV
+        )
+        dense.gate_up(z, bid, gates)
+        if bid >= 248:
+            dense.gate_up(z, bid + 8, dense.loads(z, z["w_gu"], bid + 8, HIDDEN))
 
     # gate_up releases red2 at byte zero of MainLds. Stage down there,
     # leaving the range after RouteLds + DMA_BASE to the next projection.
@@ -3253,7 +3274,7 @@ def k2_body(c, key):
             stamp(on, tls, tid, 2)
             kda.stage_gates(c, bid)
             stamp(on, tls, tid, 8)
-            kda.stage_mix(c, bid, None, key.dense_mx == 2)
+            kda.stage_mix(c, bid, None, key.dense_mx >= 2)
             if const_expr(sent and (key.opt & k2.OPT_SENT)):
                 k2a.rearm_ar(c, bid)
         stamp(on, tls, tid, 9)
@@ -4843,8 +4864,8 @@ def build(key: RunBuild, *, dense_lookup: bool = False):
             c["w2_window"] = 5 if w2_five else k2b.DOWN_WIN
             c["pack_down"] = k2.pack_down_enabled(s, key.opt)
             # Only the two nonzero rows call k2_body / early_loads.
-            c["k2tile"] = 2 if key.dense_mx == 2 else key.k2tile
-            c["mx_gate"] = key.mx_gate or key.dense_mx == 2
+            c["k2tile"] = 2 if key.dense_mx >= 2 else key.k2tile
+            c["mx_gate"] = key.mx_gate or key.dense_mx >= 2
             c["batch_mx_x"] = use_batched_mx_x(key)
             if key.up_front:
                 c["up_front"] = key.up_front

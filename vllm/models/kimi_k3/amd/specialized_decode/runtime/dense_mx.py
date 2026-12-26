@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Optional MXFP8 descriptors for the two KDA rows after the layer zero lookup."""
+"""Optional MXFP8 descriptors for the layer-zero lookup and its two KDA rows."""
 
 import os
 from dataclasses import replace
@@ -27,20 +27,35 @@ class DenseMX(NamedTuple):
     key: "RunBuild"
     inputs: list[mx_input.MXInput]
     tiles: tuple
+    gate_up: tuple[tiled._K2Ref, tiled._K2Ref] | None = None
 
     def redirect(self, joined, rows):
         """Validate the private copy created by DenseEntry.prepend at capture."""
         from vllm.models.kimi_k3.amd.specialized_decode.mono import run
 
         at = run.ROW_FIELDS.index
-        names = ("w_gate", "w_ld", "w_sgu") if self.key.dense_mx == 2 else ()
+        names = ("w_gate", "w_ld", "w_sgu") if self.key.dense_mx >= 2 else ()
         if (
             joined is not self.base
             or len(rows) != 4
             or len(self.inputs) != 2
             or len(self.tiles) != 2
+            or (self.gate_up is not None) != (self.key.dense_mx == 3)
         ):
             raise RuntimeError("Dense MX lookup descriptor changed")
+        if self.gate_up is not None:
+            src, dst = self.gate_up
+            device = self.inputs[0].row.source.device
+            first = rows[0]
+            if (
+                len(first) != run.ROW_WORDS
+                or first[at("slot")]
+                or first[at("bw")]
+                or first[at("skip_k1")]
+                or first[at("w_sgu")] != src.check(device)
+            ):
+                raise RuntimeError("Dense MX layer-zero row changed")
+            first[at("w_sgu")] = dst.check(device)
         for slot, (block, tiles) in enumerate(zip(self.inputs, self.tiles), 1):
             row = rows[slot]
             data = block.for_weight(block.row.source)
@@ -63,7 +78,7 @@ class DenseMX(NamedTuple):
 def _stage(kernel, old, rank, device, valid, mode):
     block = mx_input._append(old, kernel.input_weight(), -1, device, valid)
     tiles = {}
-    if mode == 2:
+    if mode >= 2:
         mlp = kernel.layer.mlp
         weights = {
             "w_gate": mlp.gate.weight,
@@ -114,9 +129,17 @@ def _prepare(first, mode):
             for k, row in zip(head.layers, old)
         )
     )
+    gate_up = None
+    if mode == 3:
+        if not first.first or first.width != 8 or first.dense_tail is None:
+            raise ValueError("Expected the layer-zero dense tail")
+        # DenseEntry.prepend uses this already tiled matrix. Retain it for
+        # dense_pair and unjoined fallback. Redirect only the private row.
+        source = tiled._K2Ref.retain(first.dense_tail[1]["w_gu"], (8448, 7168), device)
+        gate_up = source, tiled._mx_tile("dense_gu", source, device, valid)
     if not valid.item():
         raise ValueError("Non-finite dense MX weight")
-    return DenseMX(base, key, list(blocks), tiles)
+    return DenseMX(base, key, list(blocks), tiles, gate_up)
 
 
 def configure(first, cpu):
@@ -126,9 +149,11 @@ def configure(first, cpu):
         mode = 2
     elif tp_agree(request == "1", cpu):
         mode = 1
+    elif tp_agree(request == "3", cpu):
+        mode = 3
     else:
         if request != "0":
-            logger.warning("K31_DENSE_MX needs a common TP8 setting of 1 or 2")
+            logger.warning("K31_DENSE_MX needs a common TP8 setting of 1, 2 or 3")
         return
     candidate = None
     try:
@@ -139,6 +164,10 @@ def configure(first, cpu):
         assert candidate is not None
         first.dense_head.packed_inputs = candidate.inputs
         first.dense_head.dense_mx = candidate
-        logger.info("K31_DENSE_MX=%d admitted for KDA layers 1 and 2", mode)
+        logger.info(
+            "K31_DENSE_MX=%d admitted for KDA layers 1 and 2%s",
+            mode,
+            " and layer 0 gate/up" if mode == 3 else "",
+        )
     else:
         logger.warning("K31_DENSE_MX disabled on all ranks")

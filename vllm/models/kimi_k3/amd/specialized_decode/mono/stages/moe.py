@@ -490,14 +490,14 @@ def early_shape(kind):
     }[kind]
 
 
-def early_mx_loads(c, kind, i, q, w):
+def early_mx_loads(c, kind, i, q, w, *, gu_rows=1536):
     # A retained original tiled BF16 prefix is followed by a rank-local
     # E4M3 matrix and power-of-two scale groups. No pointer goes beyond
     # the matrix even on the last four idle waves of the latent split.
     klen, parts = early_shape(kind)
     per, n = gemv.chunks(klen)
     lane, wave = c["lane"], c["wave"]
-    rows = 1536 if kind == 2 else 448
+    rows = gu_rows if kind == 2 else 448
     assert (per, n, parts) == ((7, 56, 1) if kind == 2 else (4, 28, 2))
     desc = rsrc(w)
     prefix = rows * 7168 // 2

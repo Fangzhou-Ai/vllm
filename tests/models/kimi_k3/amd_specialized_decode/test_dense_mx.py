@@ -23,7 +23,7 @@ def _grid():
     return run.dense_grid_key(run._dense_entry())
 
 
-@pytest.mark.parametrize("mode", [1, 2])
+@pytest.mark.parametrize("mode", [1, 2, 3])
 def test_admission(mode):
     base = _grid()
     key = replace(base, dense_mx=mode)
@@ -34,7 +34,7 @@ def test_admission(mode):
     with pytest.raises(ValueError, match="lookup panel"):
         run.build(key)
     for change in (
-        dict(dense_mx=3),
+        dict(dense_mx=4),
         dict(dense_mx=True),
         dict(dense_first=False),
         dict(route_grid=0),
@@ -90,7 +90,7 @@ def test_rollback(monkeypatch, failure):
     first = _first(monkeypatch)
     head = first.dense_head
     old = head.packed_inputs
-    monkeypatch.setenv("K31_DENSE_MX", {"off": "0", "invalid": "3"}.get(failure, "2"))
+    monkeypatch.setenv("K31_DENSE_MX", {"off": "0", "invalid": "4"}.get(failure, "2"))
     if failure == "mixed":
         monkeypatch.setattr(dense_mx, "tp_agree", lambda ok, cpu: False)
     if failure == "peer":
@@ -119,11 +119,44 @@ def test_rollback(monkeypatch, failure):
     assert cast(Mock, runs.compile_run).called == (failure in ("peer", "build", "nan"))
 
 
+@pytest.mark.parametrize("failure", ["missing", "shape", "nan", "peer"])
+def test_dense_zero_rollback(monkeypatch, failure):
+    first = _first(monkeypatch)
+    monkeypatch.setenv("K31_DENSE_MX", "3")
+    monkeypatch.setattr(dense_mx, "_stage", lambda *args: (object(), {}))
+    shape = (8448, 7168) if failure != "shape" else (1536, 7168)
+    weight = torch.empty(shape, dtype=torch.bfloat16)
+    first.dense_tail = None if failure == "missing" else (None, {"w_gu": weight})
+    first.first, first.width = True, 8
+    old = first.dense_head.packed_inputs
+    votes = []
+    packed = []
+
+    def agree(ok, cpu):
+        votes.append(ok)
+        return ok and (failure != "peer" or len(votes) < 4)
+
+    def pack(name, source, device, valid):
+        packed.append(name)
+        assert source.tensor is weight
+        valid.fill_(failure != "nan")
+        return object()
+
+    monkeypatch.setattr(dense_mx, "tp_agree", agree)
+    monkeypatch.setattr(dense_mx.tiled, "_mx_tile", pack)
+    dense_mx.configure(first, None)
+    assert votes == [False, False, True, failure == "peer"]
+    assert packed == (["dense_gu"] if failure in ("nan", "peer") else [])
+    assert first.dense_head.packed_inputs is old and first.dense_head.dense_mx is None
+    if first.dense_tail is not None:
+        assert first.dense_tail[1]["w_gu"] is weight
+
+
 def _weight(n):
     return torch.full((n, 7168), 0.25, dtype=torch.bfloat16, device="cpu")
 
 
-@pytest.mark.parametrize("mode", [1, 2])
+@pytest.mark.parametrize("mode", [1, 2, 3])
 def test_lookup_rows(monkeypatch, mode):
     first = _first(monkeypatch)
     head = first.dense_head
@@ -134,7 +167,10 @@ def test_lookup_rows(monkeypatch, mode):
     head.packed_inputs = [old, old]
     for layer in head.layers:
         layer.input_weight = lambda: weight
-    if mode == 2:
+    if mode == 3:
+        first.first, first.width = True, 8
+        first.dense_tail = (None, {"w_gu": _weight(8448)})
+    if mode >= 2:
         mlp = SimpleNamespace(
             gate=SimpleNamespace(weight=_weight(896)),
             routed_expert_down_proj=SimpleNamespace(weight=_weight(3584)),
@@ -159,17 +195,40 @@ def test_lookup_rows(monkeypatch, mode):
         rows[slot][at("slot")] = slot
         for name, (src, dst) in mx.tiles[slot - 1].items():
             rows[slot][at(name)] = src.address
+    if mode == 3:
+        src, dst = mx.gate_up
+        assert src.tensor is first.dense_tail[1]["w_gu"]
+        assert dst.shape == (8448, 7168 + 3712) and dst.address % 256 == 0
+        assert torch.equal(
+            dst.tensor.view(-1)[: src.tensor.numel()], src.tensor.view(-1)
+        )
+        rows[0][at("w_sgu")] = src.address
+        for name in ("w_sgu", "bw", "slot", "skip_k1"):
+            bad = [r.copy() for r in rows]
+            bad[0][at(name)] += 1
+            with pytest.raises(RuntimeError, match="layer-zero"):
+                mx.redirect(head.dense_exit, bad)
+    else:
+        assert mx.gate_up is None
     private = [r.copy() for r in rows]
     assert mx.redirect(head.dense_exit, private) is mx.key
-    expected = {"w_gate", "w_ld", "w_sgu"} if mode == 2 else set()
+    expected = {"w_gate", "w_ld", "w_sgu"} if mode >= 2 else set()
     for i, row in enumerate(rows):
         changed = {f for f in run.ROW_FIELDS if row[at(f)] != private[i][at(f)]}
-        assert changed == (expected if i in (1, 2) else set())
+        if i == 0 and mode == 3:
+            assert changed == {"w_sgu"}
+            assert private[0][at("w_sgu")] == mx.gate_up[1].address
+        else:
+            assert changed == (expected if i in (1, 2) else set())
     for name in ["w_in", "slot", "skip_k1", "bw", *sorted(expected)]:
         bad = [r.copy() for r in rows]
         bad[1][at(name)] += 1
         with pytest.raises(RuntimeError, match="changed"):
             mx.redirect(head.dense_exit, bad)
+    if mode == 3:
+        mx.gate_up[1].tensor[0, 0] = 0
+        with pytest.raises(RuntimeError, match="changed"):
+            mx.redirect(head.dense_exit, [r.copy() for r in rows])
     if mode == 2:
         mx.tiles[0]["w_sgu"][1].tensor[0, 0] = 0
         with pytest.raises(RuntimeError, match="changed"):

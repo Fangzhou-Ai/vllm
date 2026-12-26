@@ -8,12 +8,14 @@ from functools import lru_cache
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
+from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import gpu, range_constexpr, rocdl
-from flydsl.expr.typing import Int32, Int64
+from flydsl.expr.typing import Int32, Int64, T
 
 from vllm.models.kimi_k3.amd.specialized_decode.mono import layer
 from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import back, kda
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.debug import region_ids
+from vllm.models.kimi_k3.amd.specialized_decode.mono.common.mx import FP8, mfma_scaled
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     CM_DEV,
     bf16_pair,
@@ -21,6 +23,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     lds_bytes,
     load_ptr64,
     row_sum,
+    rsrc,
     traced,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
@@ -99,6 +102,60 @@ def gate_up(c, g, gates):
     rocdl.sched_barrier(0)
     ups = first + up_loads(c, g, 4, 7)
     fx.ptr_store(product(c, K, ups), other + tid * 4)
+    _publish_gate_up(c, g)
+
+
+def mx_loads(c, g):
+    return moe.early_mx_loads(c, 2, g, 0, c["w_gu"], gu_rows=2 * D)
+
+
+def mx_input(c):
+    """Read the eight-token MX panel once, including CTAs with two tiles."""
+    lane, wave = c["lane"], c["wave"]
+    desc = rsrc(c["xbuf"])
+    row = (lane // 16) * S + lane % S
+    xs = []
+    for i in range(7):
+        chunk = wave + 8 * i
+        code = fx.Int32(
+            bo.buffer_load(
+                desc,
+                S * K // 4 + chunk * 32 + row,
+                vec_width=1,
+                dtype=T.i32,
+                cache_modifier=CM_DEV,
+            )
+        )
+        data = [
+            moe.uf_vector(desc, chunk * 256 + row * 4 + 128 * h, CM_DEV)
+            for h in range(2)
+        ]
+        xs.append((code, moe.mx_operands(data)))
+    rocdl.sched_barrier(0)
+    return xs
+
+
+@traced
+def mx_gate_up(c, g, x, gate, up):
+    tid = c["tid"]
+    ga = fx.Vector.filled(4, 0.0, fx.Float32)
+    ua = fx.Vector.filled(4, 0.0, fx.Float32)
+    for i in range_constexpr(7):
+        sc, b = x[i]
+        ga = mfma_scaled(
+            moe.mx_operands(gate[1][i]), b, ga, gate[0][i // 4], sc, FP8, FP8, i % 4, 0
+        )
+        ua = mfma_scaled(
+            moe.mx_operands(up[1][i]), b, ua, up[0][i // 4], sc, FP8, FP8, i % 4, 0
+        )
+    fx.ptr_store(ga, c["red"] + tid * 4)
+    fx.ptr_store(ua, c["red2"] + tid * 4)
+    _publish_gate_up(c, g)
+
+
+@traced
+def _publish_gate_up(c, g):
+    tid, red, other = c["tid"], c["red"], c["red2"]
     gpu.barrier()
     if tid < S * 8:
         t, r = tid // 8, (tid % 8) * 2

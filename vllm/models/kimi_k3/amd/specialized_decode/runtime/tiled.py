@@ -130,7 +130,9 @@ MX_GROUP_BYTES = 4 * (448 + 1536) * _MX_EXTRA
 def _mx_tile(name, tile, device, valid):
     """Construct one complete slab without mutating the BF16 fallback."""
     tile.check(device)
-    rows, cols = _MX_SHAPES[name]
+    # The optional layer-zero slab uses the shared gate layout, outside
+    # the ordinary K2Tiles.with_mx set of latent and shared projections.
+    rows, cols = (8448, 7168) if name == "dense_gu" else _MX_SHAPES[name]
     if tile.shape != (rows, cols):
         raise ValueError("Expected rank-local K2 tiles")
     groups = rows // 16
