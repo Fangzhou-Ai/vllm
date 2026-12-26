@@ -121,7 +121,7 @@ def _heads():
 
 @pytest.mark.parametrize(
     "bits,tilt,tag",
-    ((4, 0, 4), (5, 0, 5), (6, 0, 6), (0, 12, 7), (0, 16, 8), (0, 32, 2)),
+    ((4, 0, 4), (5, 0, 5), (6, 0, 6), (0, 12, 7), (0, 16, 8), (0, 32, 2), (0, 34, 3)),
 )
 def test_route_mantissa_atomic_install(monkeypatch, bits, tilt, tag):
     by = _heads()
@@ -233,10 +233,10 @@ def test_route_tilt_guard(monkeypatch):
     monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "route_tilt=12")
     with pytest.raises(ValueError, match="route_tilt"):
         runs.build_overrides(f)
-    for invalid in (1, 5, 7, 8, True, 12.0, 15, 17, 31, 32.0, 33, -1):
+    for invalid in (1, 5, 7, 8, True, 12.0, 15, 17, 31, 32.0, 33, 34.0, 35, -1):
         with pytest.raises(ValueError, match="route_tilt"):
             replace(key, route_tilt=invalid)
-    for tilt in (12, 16, 32):
+    for tilt in (12, 16, 32, 34):
         with pytest.raises(ValueError, match="cannot be combined"):
             replace(key, route_mantissa=4, route_tilt=tilt)
         with pytest.raises(ValueError, match="route_tilt"):
@@ -250,6 +250,7 @@ def test_route_tilt_guard(monkeypatch):
         ("0", "8", 0),
         ("0", "16", 12),
         ("0", "32", 12),
+        ("0", "34", 12),
         ("0", "12", 4),
         ("0", "12", 0),
     ),

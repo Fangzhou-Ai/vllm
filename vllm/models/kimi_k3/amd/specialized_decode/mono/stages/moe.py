@@ -1114,6 +1114,35 @@ def route_grid_pair(wave, lane):
     return wave * (E // TP) + lane * 2
 
 
+def _grid_prior_sg(got, j):
+    u = f32_of(got[0][j])
+    v = f32_of(got[4][j])
+    w = f32_of(got[8][j])
+    x = f32_of(got[12][j])
+    for part in range_constexpr(1, 4):
+        u = u + f32_of(got[part][j])
+        v = v + f32_of(got[4 + part][j])
+        w = w + f32_of(got[8 + part][j])
+        x = x + f32_of(got[12 + part][j])
+    u = (u == u).select(u, v)
+    w = (w == w).select(w, x)
+    left = (v > u).select(v, u)
+    right = (x > w).select(x, w)
+    left = (left == left).select(left, right)
+    lg = (right > left).select(right, left)
+    sg = hw_rcp(fx.Float32(1.0) + hw_exp2(lg * fx.Float32(-LOG2E)))
+    return sg
+
+
+def _grid_reuse_sg(t, sg, prior, bias):
+    sc = sg + bias
+    delta = (prior > sg).select(prior - sg, fx.Float32(0.0))
+    base = sc + sg * fx.Float32(1.0 / 32.0)
+    boosted = base + delta * fx.Float32(23.0 / 64.0)
+    ranked = (t > 0).select(boosted, sc)
+    return _okey((ranked == ranked).select(ranked, fx.Float32(-3.0e38)))
+
+
 def _grid_prior_pair(got, j, bias):
     left = f32_of(got[0][j])
     right = f32_of(got[4][j])
@@ -1231,7 +1260,38 @@ def route_grid(c, t):
     ]
     bits = c.get("route_mantissa", 0)
     tilt = c.get("route_tilt", 0)
-    if const_expr(tilt == 32):
+    if const_expr(tilt == 34):
+        # Clamp at zero, never reference another request or future proposal.
+        prev1 = (t > 0).select(t - 1, t * 0)
+        prev2 = (t > 1).select(t - 2, t * 0)
+        prev3 = (t > 2).select(t - 3, t * 0)
+        prev4 = (t > 3).select(t - 4, t * 0)
+        previous = [
+            (c["rlogp_own"], rlogp_pair(wave, part, c["S"], prev1, r), 2)
+            for part in range(4)
+        ]
+        older = [
+            (c["rlogp_own"], rlogp_pair(wave, part, c["S"], prev2, r), 2)
+            for part in range(4)
+        ]
+        third = [
+            (c["rlogp_own"], rlogp_pair(wave, part, c["S"], prev3, r), 2)
+            for part in range(4)
+        ]
+        fourth = [
+            (c["rlogp_own"], rlogp_pair(wave, part, c["S"], prev4, r), 2)
+            for part in range(4)
+        ]
+        packet = c["poll"](specs + previous + older + third + fourth, batch=12)
+        got = packet[:4]
+        _, s0 = _grid_values(got, 0, bias[0])
+        _, s1 = _grid_values(got, 1, bias[1])
+        a0 = _grid_prior_sg(packet[4:], 0)
+        a1 = _grid_prior_sg(packet[4:], 1)
+        # Rank with causal priors but mix only the unmodified current sigmoids.
+        k0 = _grid_reuse_sg(t, s0, a0, bias[0])
+        k1 = _grid_reuse_sg(t, s1, a1, bias[1])
+    elif const_expr(tilt == 32):
         # Identity via two copies of the current row when t < 2.
         prev1 = (t > 1).select(t - 1, t)
         prev2 = (t > 1).select(t - 2, t)
