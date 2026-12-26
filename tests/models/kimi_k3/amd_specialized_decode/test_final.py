@@ -340,6 +340,88 @@ def _terminal_fixture(monkeypatch):
     return runner, by
 
 
+def test_terminal_expert_schedule(monkeypatch):
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    runner, by = _terminal_fixture(monkeypatch)
+    head = by[88]
+    plain = final._candidate(runner, by, AUX)
+    ordinary = final._terminal(plain)
+    head.exit_key = replace(
+        head.exit_key,
+        lat_pair=2,
+        route_vote=1,
+        route_radix=1,
+        ug_issue=2,
+        ug_first_row=1,
+        w2_fold=1,
+        ar_coalesce=1,
+        k1_stream=1,
+        k1_perm=1,
+        early_union=1,
+        tag_tree=1,
+        ug_epi=1,
+        w2_five=1,
+        ug_scale=1,
+        w2_scale=1,
+    )
+    assert not run.use_terminal_k2(head.exit_key)
+    assert run.use_k1_perm(head.exit_key) and run.can_pack_w2(head.exit_key)
+    plan = final._candidate(runner, by, AUX)
+    last = final._terminal(plan)
+    for fast, slow in ((plan.key, plain.key), (last.key, ordinary.key)):
+        assert run.entry_key(fast) == run.entry_key(slow)
+        assert run.k1s_layout(fast) == run.k1s_layout(slow)
+        for enabled in (
+            run.use_terminal_k2,
+            run.use_lat_pair,
+            run.use_route_vote,
+            run.use_route_radix,
+            run.use_tag_tree,
+            run.use_early_union,
+            run.use_ug_first_row,
+            run.use_ug_issue,
+            run.use_ug_epi,
+            run.use_w2_fold,
+            run.use_w2_five,
+        ):
+            assert enabled(fast) and not enabled(slow), enabled.__name__
+        for disabled in (
+            run.can_ar_ahead,
+            run.use_ar_coalesce,
+            run.use_k1_stream,
+            run.use_k1_perm,
+            run.can_pack_w13,
+            run.can_pack_w2,
+            run.use_ug_stream,
+        ):
+            assert not disabled(fast), disabled.__name__
+        for change in (
+            dict(terminal=False, final_join=False),
+            dict(terminal=True, final_join=True),
+            dict(inline_top=""),
+            dict(exit_regs=1 - fast.exit_regs),
+            dict(nblocks=7),
+            dict(snapshot=1),
+            dict(bw=1),
+            dict(lat_pair=1),
+            dict(route_vote=0),
+            dict(ug_issue=1),
+            dict(tag_tree=0),
+            dict(w2_fold=0),
+            dict(w2_five=0),
+            dict(sd_pair=0),
+            dict(lean=7),
+            dict(ug_scale=1),
+            dict(pack_column=117),
+            dict(timeline=True),
+            dict(opt=fast.opt ^ run.k2.OPT_ROUTE_BOUND),
+        ):
+            bad = replace(fast, **change)
+            assert not run.use_terminal_k2(bad), change
+            assert not run.use_lat_pair(bad) and not run.use_route_vote(bad), change
+
+
 def test_terminal_layout(monkeypatch):
     from vllm.models.kimi_k3.amd.specialized_decode.mono import run
 

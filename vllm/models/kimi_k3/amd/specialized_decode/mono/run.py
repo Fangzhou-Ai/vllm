@@ -760,9 +760,61 @@ def use_w2_fold(key: RunBuild) -> bool:
     )
 
 
+def use_terminal_k2(key: RunBuild) -> bool:
+    """Reuse the eight-row expert schedule on the single DSA 91 or 92 row."""
+    if key.final_join == key.terminal:
+        return False
+    if key.final_join:
+        if not use_exit_regs(key) or key.share_off % 256:
+            return False
+    elif not can_terminal(key):
+        return False
+
+    # The installer copies the preceding join's options but uses the original
+    # expert descriptors. Match the whole schedule on both ends of LATR. The
+    # inline selector, shared allocation and exit scale are runtime inputs.
+    return key == RunBuild(
+        tokens=8,
+        qlen=8,
+        nblocks=8,
+        state_len=10,
+        stream_states=True,
+        opt=k2.K2_OPT | k2.K2_OPT_MORE | k2.K2_OPT_EXPERIMENTAL,
+        kfast=3,
+        ugp=6,
+        handoff=1,
+        dma_in=1,
+        join=2,
+        reorder=1,
+        route_wave=1,
+        packed_input=True,
+        gate_norm=1,
+        sd_pair=1,
+        inline_top=key.inline_top,
+        final_join=key.final_join,
+        terminal=key.terminal,
+        exit_regs=int(key.final_join),
+        share_off=key.share_off,
+        exit_pre=key.exit_pre,
+        lat_pair=2,
+        route_vote=1,
+        route_radix=1,
+        ug_issue=2,
+        ug_first_row=1,
+        w2_fold=1,
+        ar_coalesce=1,
+        k1_stream=1,
+        k1_perm=1,
+        early_union=1,
+        tag_tree=1,
+        ug_epi=1,
+        w2_five=1,
+    )
+
+
 def use_lat_pair(key: RunBuild) -> bool:
     """Both producers and consumers must use the four-word LATR path."""
-    return bool(
+    return use_terminal_k2(key) or bool(
         key.lat_pair
         and key.ar_ahead
         and key.lines
@@ -775,6 +827,7 @@ def use_ar_coalesce(key: RunBuild) -> bool:
     """Keep the compact transpose local to the C1 K1 and K2 handoffs."""
     return bool(
         key.ar_coalesce
+        and key.ar_ahead
         and key.ugp == 6
         and key.lat_pair == 2
         and use_lat_pair(key)
@@ -815,8 +868,8 @@ def can_ar_ahead(key: RunBuild, *, write: bool = False) -> bool:
 
 
 def use_route_vote(key: RunBuild) -> bool:
-    """The final DSA, dense prefix and unjoined layers retain the original vote."""
-    return bool(
+    """Keep the original router vote outside the validated K2 schedules."""
+    return use_terminal_k2(key) or bool(
         key.route_vote
         and key.ar_ahead
         and key.opt & k2.OPT_ROUTE_BOUND
@@ -870,12 +923,14 @@ def use_k1_perm(key: RunBuild) -> bool:
 
 def use_early_union(key: RunBuild) -> bool:
     """Poll ahead only on the streamed, first-token W13 join."""
-    return bool(key.early_union and use_k1_stream(key) and use_ug_first_row(key))
+    return use_terminal_k2(key) or bool(
+        key.early_union and use_k1_stream(key) and use_ug_first_row(key)
+    )
 
 
 def use_tag_tree(key: RunBuild) -> bool:
     """Only scored, packed C1 joins with the first-row W13 and W2 fold."""
-    return bool(
+    return use_terminal_k2(key) or bool(
         key.tag_tree
         and can_pack_input(key)
         and use_ar_coalesce(key)
@@ -924,7 +979,7 @@ def use_w2_five(key: RunBuild) -> bool:
 
 def can_pack_w13(key: RunBuild) -> bool:
     """Only the scored, streamed join with both W13 and W2 options set."""
-    return bool(key.ug_epi and use_w2_five(key))
+    return bool(key.ar_ahead and key.ug_epi and use_w2_five(key))
 
 
 def can_pack_w2(key: RunBuild) -> bool:
