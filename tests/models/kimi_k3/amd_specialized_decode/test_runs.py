@@ -4081,3 +4081,109 @@ def test_mx_up_writing_reservation(first, nb, shift_rank, shift, monkeypatch):
     owner.k1s = buf
     owner.premix_at = 0
     assert choose(key) is None
+
+
+def test_dense_grid_schedule():
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    base = run._dense_entry()
+    grid = run.dense_grid_key(base)
+    assert grid is not None
+    assert run.can_start_exit(grid)
+    assert run.k1s_layout(grid) == run.k1s_layout(base)
+    assert run.k1_key(grid) == run.k1_key(base)
+    assert run.k2_key(grid) == run.k2_key(base)
+    assert run.exit_build(grid) == run.exit_build(base)
+    assert run.attn_vals_words(grid) == 4 * 896
+    assert run.attn_vals_words(base) == 2048
+    assert grid.lat_pair == 1 and grid.ug_issue == 2
+    assert not any((grid.w2_scale, grid.ug_scale, grid.w2_group, grid.ar_ahead))
+    for active in (
+        run.use_dense_grid,
+        run.can_route_grid,
+        run.use_sd_pair,
+        run.use_lat_pair,
+        run.use_route_vote,
+        run.use_route_radix,
+        run.use_ug_issue,
+        run.use_ug_first_row,
+        run.use_early_union,
+        run.use_ug_epi,
+        run.use_w2_fold,
+        run.use_w2_five,
+        run.use_tag_tree,
+    ):
+        assert active(grid) and not active(base)
+    for k in (base, grid):
+        assert not run.can_pack_w13(k) and not run.can_pack_w2(k)
+        assert not run.use_ug_stream(k) and not run.use_k1_stream(k)
+        assert not run.use_terminal_k2(k)
+    for change in (
+        dict(dense_first=False),
+        dict(exit_pre=0),
+        dict(pack_column=2),
+        dict(pre=2),
+        dict(m_eps=1e-4),
+        dict(group_heads=0),
+    ):
+        assert run.dense_grid_key(replace(base, **change)) is None
+        with pytest.raises(ValueError):
+            replace(grid, **change)
+    for change in (
+        dict(ug_issue=1),
+        dict(early_union=0),
+        dict(w2_fold=0),
+        dict(tag_tree=0),
+        dict(lat_pair=2),
+        dict(route_radix=0),
+    ):
+        with pytest.raises(ValueError):
+            replace(grid, **change)
+
+
+@pytest.mark.parametrize("fallback", ["off", "mixed", "local", "remote", "none"])
+def test_dense_grid_agreement(monkeypatch, fallback):
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import peer
+
+    base = run._dense_entry()
+    grid = run.dense_grid_key(base)
+    pair = SimpleNamespace(
+        out_eps=base.out_eps,
+        onorm_eps=base.onorm_eps,
+        mlp_eps=base.m_eps,
+        mlp_out_eps=base.m_out_eps,
+    )
+    first = SimpleNamespace(paired_dense=(pair,))
+    head = SimpleNamespace(exit_key=replace(base, dense_first=False))
+    seen = []
+    votes = []
+
+    def agree(value, cpu):
+        votes.append(value)
+        if fallback == "mixed" and len(votes) == 2:
+            return False
+        if fallback == "remote" and len(votes) == 3:
+            return False
+        return value
+
+    def compile_run(module, key):
+        seen.append(key)
+        if fallback == "local" and key == grid:
+            raise RuntimeError("grid unavailable")
+
+    monkeypatch.setenv("K31_DENSE_JOIN", "1")
+    monkeypatch.setenv("K31_ROUTE_GRID", "0" if fallback == "off" else "1")
+    monkeypatch.setattr(peer, "tp_agree", agree)
+    monkeypatch.setattr(runs_mod, "compile_run", compile_run)
+    runs_mod._dense_join(first, head, set(), None)
+    assert first.dense_head is head
+    if fallback == "none":
+        assert seen == [grid] and head.dense_exit == grid
+    else:
+        assert seen == ([base] if fallback in ("off", "mixed") else [grid, base])
+        assert head.dense_exit == base

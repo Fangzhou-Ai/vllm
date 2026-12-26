@@ -499,7 +499,15 @@ class PendingExit(NamedTuple):
         row = fields + [0] * (run.ROW_WORDS - len(fields))
         if isinstance(self.incoming, DenseEntry):
             joined = self.head.dense_exit
-            if joined != replace(key, dense_first=True):
+            expected = replace(key, dense_first=True)
+            if joined is not None and run.use_dense_grid(joined):
+                grid = run.dense_grid_key(expected)
+                if grid is None:
+                    raise RuntimeError(
+                        "Kimi dense router schedule changed during capture"
+                    )
+                expected = grid
+            if joined is None or joined != expected:
                 raise RuntimeError("Kimi dense exit changed during capture")
             self.issue(joined, self.incoming.prepend(self.rows, row))
         else:
@@ -1168,16 +1176,25 @@ def _dense_join(first, head, aux, cpu):
     if not tp_agree(candidate is not None, cpu):
         return
     assert candidate is not None
-    try:
-        compile_run(run, candidate)
-        ready = True
-    except Exception as exc:
-        logger.warning("K31_DENSE_JOIN compilation failed (%s)", exc)
-        ready = False
-    if tp_agree(ready, cpu):
-        first.dense_head = head
-        head.dense_exit = candidate
-        logger.info("K31_DENSE_JOIN enabled through DSA 3 projection")
+    grid = run.dense_grid_key(candidate) if os.getenv("K31_ROUTE_GRID") == "1" else None
+    options = [candidate]
+    # The grid changes the number of peer router partials. Every rank
+    # must compile the same variant before any rank captures it.
+    if tp_agree(grid is not None, cpu):
+        assert grid is not None
+        options.insert(0, grid)
+    for option in options:
+        try:
+            compile_run(run, option)
+            ready = True
+        except Exception as exc:
+            logger.warning("K31_DENSE_JOIN compilation failed (%s)", exc)
+            ready = False
+        if tp_agree(ready, cpu):
+            first.dense_head = head
+            head.dense_exit = option
+            logger.info("K31_DENSE_JOIN enabled through DSA 3 projection")
+            return
 
 
 def _w2_mode(w13_mode, cpu):

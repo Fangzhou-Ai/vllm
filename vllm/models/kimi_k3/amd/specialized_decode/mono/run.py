@@ -43,7 +43,7 @@ thread's range test" form compiles to one memory round trip a chunk.
 """
 
 import hashlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -656,7 +656,7 @@ class RunBuild:
             raise ValueError("KDA owner_final must be 0 or 1")
         if type(self.o_tile) is not int or self.o_tile not in (0, 1):
             raise ValueError("KDA o_tile must be 0 or 1")
-        if self.route_grid not in (0, 1) or (self.route_grid and not self.w2_scale):
+        if self.route_grid not in (0, 1):
             raise ValueError("KDA route_grid requires 0 or 1 with packed W2")
         if self.w2_group not in (0, 1) or (
             self.w2_group and (self.ug_scale, self.w2_scale) != (1, 1)
@@ -690,6 +690,66 @@ class RunBuild:
             # with the lean load steps (the combination measured and checked at
             # 2 .. 16 rows: jobs es4, ln3, bx7a / b / c), else today's layout
             object.__setattr__(self, "xpad", 15 if self.lean & 15 == 15 else 0)
+        if (
+            self.route_grid
+            and not self.w2_scale
+            and (
+                not self.dense_first or replace(self, route_grid=0) != _dense_experts()
+            )
+        ):
+            raise ValueError("KDA route_grid requires packed W2 or the dense entry")
+
+
+def _dense_entry() -> RunBuild:
+    return RunBuild(
+        tokens=8,
+        qlen=8,
+        nblocks=1,
+        state_len=10,
+        stream_states=True,
+        opt=k2.K2_OPT | k2.K2_OPT_MORE | k2.K2_OPT_EXPERIMENTAL,
+        kfast=3,
+        ugp=6,
+        handoff=1,
+        dma_in=1,
+        reorder=1,
+        group_heads=1,
+        packed_input=True,
+        route_wave=1,
+        gate_norm=1,
+        dense_first=True,
+        exit_pre=dsa_pre.IVN**-0.5 * dsa_pre.IKD**-0.5,
+    )
+
+
+def _dense_experts() -> RunBuild:
+    # The dense entry uses the original expert scales and unrotated LATR.
+    return replace(
+        _dense_entry(),
+        sd_pair=1,
+        lat_pair=1,
+        route_vote=1,
+        route_radix=1,
+        ug_issue=2,
+        ug_first_row=1,
+        early_union=1,
+        tag_tree=1,
+        ug_epi=1,
+        w2_fold=1,
+        w2_five=1,
+    )
+
+
+def dense_grid_key(key: RunBuild) -> RunBuild | None:
+    """Only the checked dense layer and two KDA layers feeding DSA 3."""
+    if not key.dense_first or key != _dense_entry():
+        return None
+    return replace(_dense_experts(), route_grid=1)
+
+
+def use_dense_grid(key: RunBuild) -> bool:
+    # RunBuild validates every field of the unscaled grid schedule.
+    return bool(key.dense_first and key.route_grid and not key.w2_scale)
 
 
 ABI = KernelAbi(
@@ -733,7 +793,7 @@ def can_pack_input(key: RunBuild) -> bool:
 def use_sd_pair(key: RunBuild) -> bool:
     """Enable only after the packed input and inline pull join are installed."""
     need = k2.OPT_SDOWN_FIRST | k2.OPT_FIN_ONE | k2.OPT_SENT_FINAL | OPT_SD_NODRAIN
-    return bool(
+    return use_dense_grid(key) or bool(
         key.sd_pair
         and key.join == 2
         and key.inline_top
@@ -750,7 +810,7 @@ def use_sd_pair(key: RunBuild) -> bool:
 
 def use_w2_fold(key: RunBuild) -> bool:
     """Both sides of the fold must use the eight-row packed down stream."""
-    return bool(
+    return use_dense_grid(key) or bool(
         key.w2_fold
         and key.ugp == 6
         and key.lat_pair == 2
@@ -814,12 +874,16 @@ def use_terminal_k2(key: RunBuild) -> bool:
 
 def use_lat_pair(key: RunBuild) -> bool:
     """Both producers and consumers must use the four-word LATR path."""
-    return use_terminal_k2(key) or bool(
-        key.lat_pair
-        and key.ar_ahead
-        and key.lines
-        and not key.tiled
-        and can_ar_ahead(key, write=bool(key.bw))
+    return (
+        use_dense_grid(key)
+        or use_terminal_k2(key)
+        or bool(
+            key.lat_pair
+            and key.ar_ahead
+            and key.lines
+            and not key.tiled
+            and can_ar_ahead(key, write=bool(key.bw))
+        )
     )
 
 
@@ -869,17 +933,21 @@ def can_ar_ahead(key: RunBuild, *, write: bool = False) -> bool:
 
 def use_route_vote(key: RunBuild) -> bool:
     """Keep the original router vote outside the validated K2 schedules."""
-    return use_terminal_k2(key) or bool(
-        key.route_vote
-        and key.ar_ahead
-        and key.opt & k2.OPT_ROUTE_BOUND
-        and can_ar_ahead(key, write=bool(key.bw))
+    return (
+        use_dense_grid(key)
+        or use_terminal_k2(key)
+        or bool(
+            key.route_vote
+            and key.ar_ahead
+            and key.opt & k2.OPT_ROUTE_BOUND
+            and can_ar_ahead(key, write=bool(key.bw))
+        )
     )
 
 
 def use_ug_issue(key: RunBuild) -> bool:
     """Use the W13 pipeline only with the non-clamping eight-row task loop."""
-    return bool(
+    return use_dense_grid(key) or bool(
         key.ug_issue
         and key.ugp == 6
         and lean_of(key) & 8
@@ -891,7 +959,7 @@ def use_ug_issue(key: RunBuild) -> bool:
 
 def use_ug_first_row(key: RunBuild) -> bool:
     """Only the packed, non-clamping eight-row W13 loop has this schedule."""
-    return bool(
+    return use_dense_grid(key) or bool(
         key.ug_first_row
         and key.ugp == 6
         and lean_of(key) & 8
@@ -923,20 +991,26 @@ def use_k1_perm(key: RunBuild) -> bool:
 
 def use_early_union(key: RunBuild) -> bool:
     """Poll ahead only on the streamed, first-token W13 join."""
-    return use_terminal_k2(key) or bool(
-        key.early_union and use_k1_stream(key) and use_ug_first_row(key)
+    return (
+        use_dense_grid(key)
+        or use_terminal_k2(key)
+        or bool(key.early_union and use_k1_stream(key) and use_ug_first_row(key))
     )
 
 
 def use_tag_tree(key: RunBuild) -> bool:
     """Only scored, packed C1 joins with the first-row W13 and W2 fold."""
-    return use_terminal_k2(key) or bool(
-        key.tag_tree
-        and can_pack_input(key)
-        and use_ar_coalesce(key)
-        and key.ug_issue == 2
-        and use_ug_first_row(key)
-        and use_w2_fold(key)
+    return (
+        use_dense_grid(key)
+        or use_terminal_k2(key)
+        or bool(
+            key.tag_tree
+            and can_pack_input(key)
+            and use_ar_coalesce(key)
+            and key.ug_issue == 2
+            and use_ug_first_row(key)
+            and use_w2_fold(key)
+        )
     )
 
 
@@ -1013,6 +1087,12 @@ def can_overlap_final(key: RunBuild) -> bool:
 
 def can_route_grid(key: RunBuild) -> bool:
     """The overflow path needs all four router partials from every rank."""
+    if use_dense_grid(key):
+        return bool(
+            can_start_exit(key)
+            and key.opt & k2.OPT_RLOG_PARTS
+            and key.tokens <= k2.SENT_ROWS
+        )
     if key.nblocks in (1, 2) or key.bw or (key.nblocks == 5 and key.pack_column != -1):
         # The short joins have space in StageLds for a larger typed view.
         # A shifted K1 input column has no effect on the router layout.
