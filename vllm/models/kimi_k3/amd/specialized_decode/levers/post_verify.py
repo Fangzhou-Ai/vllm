@@ -402,9 +402,12 @@ def _launch(runner, idx, sampled, count, rejected, starts, lens, plan, *, warmup
             and query_ticket.enabled()
             and query_ticket.supported(idx.device)
         ):
-            # Compile the acquire signature only. No live publication or poll.
+            # Compile both signatures. No live publication or poll.
+            from vllm.models.kimi_k3.amd.specialized_decode.levers import ctxkv
+
             words = idx.new_empty((8, 64), dtype=torch.int32)
             _post_verify_query_c1_acquire.warmup(words, 17, *args, **options, grid=grid)
+            ctxkv.warmup_release(runner.speculator, words)
         return
     if ticket is None:
         kernel[grid](*args, **options)

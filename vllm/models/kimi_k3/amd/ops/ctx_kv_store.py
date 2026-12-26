@@ -255,6 +255,7 @@ def store_context_kv(
     *,
     scales: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     release: tuple[torch.Tensor, int] | None = None,
+    warmup: bool = False,
 ) -> None:
     """``all_kv``: ``[num_ctx, L, 2, nkv, hd]`` with contiguous rows (token-major
     GEMM output); ``k_norm_weights``: ``[L, hd]``; ``cos_sin_cache``:
@@ -285,7 +286,13 @@ def store_context_kv(
         ):
             raise ValueError("Invalid C1 context handoff")
     kernel = _ctx_kv_store_kernel if release is None else _ctx_kv_store_kernel_release
-    kernel[(num_ctx,)](
+    if warmup:
+        from functools import partial
+
+        launch = partial(kernel.warmup, grid=(num_ctx,))
+    else:
+        launch = kernel[(num_ctx,)]
+    launch(
         *(release or ()),
         all_kv,
         all_kv.stride(0),
