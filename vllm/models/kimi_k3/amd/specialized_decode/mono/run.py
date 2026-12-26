@@ -1483,6 +1483,22 @@ def can_early_lse(key: RunBuild) -> bool:
             and can_write_premix(key)
             and use_exit_regs(key)
         )
+    if key.nblocks == 2:
+        # DSA 15 and 19 use untiled O. Keep their paired PV stores, compact
+        # INTER and band normalization independent of the other widths.
+        return bool(
+            key.premix_at == 848640
+            and key.pack_column == -1
+            and key.inline_top
+            and key.group_heads
+            and key.k2tile == 2
+            and use_exit_regs(key)
+            and not (key.o_tile or key.write_up_at or key.write_premix)
+            and not (key.terminal or key.final_join or key.dense_first)
+            and use_band_lnorm(key)
+            and use_compact_inter(key)
+            and use_paired_pv(key)
+        )
     return bool(
         key.o_tile
         and key.premix_at == 848640

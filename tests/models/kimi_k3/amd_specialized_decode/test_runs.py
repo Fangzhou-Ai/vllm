@@ -4392,9 +4392,13 @@ def test_early_lse_reservation(monkeypatch):
         monkeypatch.setenv("K31_EARLY_LSE", value)
         assert _install(monkeypatch, 3)[0].k1s.nbytes == old
     monkeypatch.setenv("K31_EARLY_LSE", "")
-    for value in ("", "0", "1", "27,39", "31,", "51,55"):
+    for value in ("", "0", "1", "3", "7,15", "27,39", "31,", "51,55"):
         monkeypatch.setenv("K31_EARLY_LSE_GROUPS", value)
         assert not runs_mod._lse_extra()
+    for first in (15, 19):
+        monkeypatch.setenv("K31_EARLY_LSE_GROUPS", str(first))
+        assert runs_mod._lse_extra() == {first}
+        assert _install(monkeypatch, 3)[0].k1s.nbytes == end
     monkeypatch.setenv("K31_EARLY_LSE_GROUPS", "27,31,51,63")
     assert runs_mod._lse_extra() == {27, 31, 51, 63}
     assert _install(monkeypatch, 3)[0].k1s.nbytes == end
@@ -4423,6 +4427,8 @@ def test_early_lse_reservation(monkeypatch):
         (6, 63),
         (6, 67),
         (2, 11),
+        (2, 15),
+        (2, 19),
         (3, 23),
         (5, 47),
         (6, 59),
@@ -4439,7 +4445,7 @@ def test_early_lse_vote(monkeypatch, nb, first):
     key = replace(
         _raw_moment_base(),
         up_front=2,
-        o_tile=1 - write,
+        o_tile=int(not write and nb != 2),
         bw=write,
         write_premix=write,
         premix_at=0 if write else 848640,
@@ -4452,6 +4458,11 @@ def test_early_lse_vote(monkeypatch, nb, first):
     )
     active = replace(key, early_lse=1)
     assert run.can_early_lse(key)
+    if nb == 2 and not write:
+        assert not key.o_tile and run.use_paired_pv(active)
+        assert run.use_band_lnorm(active) and run.use_compact_inter(active)
+        for change in (dict(snapshot=1), dict(owner_final=1), dict(inline_top="")):
+            assert not run.can_early_lse(replace(key, **change)), change
     assert run.k1s_layout(active) == {
         **run.k1s_layout(key),
         "early_lse": (2996224, 1664 * 8),
@@ -4462,7 +4473,7 @@ def test_early_lse_vote(monkeypatch, nb, first):
         with pytest.raises(ValueError, match="early_lse"):
             replace(key, early_lse=bad)
     for change in (
-        dict(write_premix=0) if write else dict(o_tile=0),
+        dict(write_premix=0) if write else dict(o_tile=1 - key.o_tile),
         dict(bw=1 - write, write_premix=0, write_up_at=0),
         dict(up_front=0, write_premix=0, write_up_at=0),
         dict(nblocks=1),
@@ -4499,6 +4510,13 @@ def test_early_lse_vote(monkeypatch, nb, first):
 
     monkeypatch.setattr(peer, "tp_agree", vote)
     monkeypatch.setattr(runs_mod, "compile_run", lambda r, k: calls.append(k))
+    if nb == 2:
+        # A request for one NB2 group cannot enable a different group.
+        other = {11, 15, 19} - {first}
+        same = runs_mod._early_lse(run, runner, head, key, first, set(), None, other)
+        assert same == key
+        assert votes == [False] and not calls
+        votes.clear()
     if first in runs_mod._LSE_EXTRA:
         assert runs_mod._early_lse(run, runner, head, key, first, {nb}, None) == key
         assert votes == [False] and not calls

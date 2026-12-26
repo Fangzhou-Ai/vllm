@@ -1428,8 +1428,20 @@ def _tile_o(run, key, tiles, layers, compiled):
 
 
 # First DSA -> block count. Select new joins by layer so a writer and a
-# tiled non-writer of the same width can roll out independently.
-_LSE_EXTRA = {11: 2, 23: 3, 27: 3, 31: 3, 47: 5, 51: 5, 59: 6, 63: 6, 67: 6}
+# non-writer of the same width can roll out independently.
+_LSE_EXTRA = {
+    11: 2,
+    15: 2,
+    19: 2,
+    23: 3,
+    27: 3,
+    31: 3,
+    47: 5,
+    51: 5,
+    59: 6,
+    63: 6,
+    67: 6,
+}
 
 
 def _lse_extra():
