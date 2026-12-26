@@ -1283,7 +1283,7 @@ def ahead_logit(ss, dt, eps):
 
 
 @traced
-def ahead_static(a, red, ahead, put, t, lane, wave, nb, origin=0):
+def ahead_static(a, red, ahead, put, t, lane, wave, nb, origin=0, appended=False):
     if wave < 7:
         cols = [ar8_col(wave, lane, it) for it in range(2)]
         norm = [ar8_raw(a["ares_nw"], col) for col in cols]
@@ -1293,7 +1293,7 @@ def ahead_static(a, red, ahead, put, t, lane, wave, nb, origin=0):
                 ar8_raw(
                     a["blocks"],
                     t * a["blk_sm"] + (s + origin) * a["blk_sr"] + col,
-                    CM_DEV if origin else 0,
+                    CM_DEV if origin or (appended and s == nb - 1) else 0,
                 )
                 for col in cols
             ]

@@ -85,6 +85,7 @@ _NOT_OVERRIDABLE = frozenset(
         "mx_gate",
         "up_front",
         "write_up_at",
+        "write_premix",
         "ar_ahead",
         "final_join",
         "terminal",
@@ -1325,18 +1326,27 @@ def _mx_up_key(run, head, key, first, device):
     at = _reserved_at(run, head, key, device)
     if not at or at + run.PREMIX_BYTES >= 1 << 31:
         return None
-    # No premix on a write. Reuse only the last 256 KiB for this launch.
+    # Slot seven is reserved for UP. The first seven can host premix.
     panel = at + 7 * run.premix.STRIDE
     candidate = replace(key, up_front=2, write_up_at=panel)
     return candidate if run.can_mx_write_up(candidate) else None
 
 
-def _mx_up_options(run, key, first, cpu):
-    """Use the MX UP vote to choose a common FINAL protocol before compiling."""
+def _mx_up_options(run, key, first, cpu, write_blocks=frozenset()):
+    """Choose a common MX UP schedule before compiling any rank."""
     from .peer import tp_min
 
     level = int(key is not None)
-    if key is not None and first == 87 and run.can_owner_final(key):
+    if key is not None and (
+        (first == 87 and run.can_owner_final(key))
+        or (
+            write_blocks
+            and key.nblocks in write_blocks
+            and run.can_write_premix(key, first=first)
+        )
+    ):
+        # The layer ID is common to all ranks. Only DSA 87 can use owner
+        # FINAL. Writing groups reuse this vote for their premix schedule.
         level = 2
     agreed = tp_min(level, cpu)
     if not agreed:
@@ -1344,20 +1354,30 @@ def _mx_up_options(run, key, first, cpu):
     assert key is not None
     # A compile or packing failure on any rank keeps the original MX UP option.
     if agreed == 2:
-        return [replace(key, owner_final=1), key]
+        if first == 87:
+            return [replace(key, owner_final=1), key]
+        return [replace(key, write_premix=1), key]
     return [key]
 
 
-def _o_tile_blocks(run) -> frozenset[int]:
-    """Opt in by regular block count, for example K31_O_TILE=4."""
-    value = os.getenv("K31_O_TILE", "")
+def _selected_blocks(name: str, allowed) -> frozenset[int]:
+    """An invalid or empty list disables the whole option."""
+    value = os.getenv(name, "")
     if value in ("", "0"):
         return frozenset()
     blocks = value.split(",")
-    if not set(blocks).issubset(map(str, run.O_TILE_BLOCKS)):
-        logger.warning("Ignoring unsupported K31_O_TILE=%r", value)
+    if not set(blocks).issubset(map(str, allowed)):
+        logger.warning("Ignoring unsupported %s=%r", name, value)
         return frozenset()
     return frozenset(map(int, blocks))
+
+
+def _o_tile_blocks(run) -> frozenset[int]:
+    return _selected_blocks("K31_O_TILE", run.O_TILE_BLOCKS)
+
+
+def _write_premix_blocks() -> frozenset[int]:
+    return _selected_blocks("K31_WRITE_PREMIX", range(2, 9))
 
 
 def _tile_o(run, key, tiles, layers, compiled):
@@ -1434,6 +1454,8 @@ def configure_exits(runner, by, cpu, aux):
     gate = mx and tp_agree(os.getenv("K31_K2_MXFP8") == "1", cpu)
     up = gate and premix and tp_agree(os.getenv("K31_UP_MXFP8") == "1", cpu)
     o_blocks = _o_tile_blocks(run) if up else frozenset()
+    write_blocks = _write_premix_blocks() if up and write else frozenset()
+    write_groups: list[int] = []
     o_groups: list[int] = []
     up_groups: list[tuple[int, int]] = []
     up_bytes = 0
@@ -1592,7 +1614,7 @@ def configure_exits(runner, by, cpu, aux):
                     up_key = _mx_up_key(
                         run, head, options[0], i - 1, runner.scratch.device
                     )
-                    options[:0] = _mx_up_options(run, up_key, i - 1, cpu)
+                    options[:0] = _mx_up_options(run, up_key, i - 1, cpu, write_blocks)
         for option in options:
             if option not in compiled:
                 try:
@@ -1665,6 +1687,8 @@ def configure_exits(runner, by, cpu, aux):
                     down_packed.append(i - 1)
                 if premix and option.premix_at:
                     premixed.append(i - 1)
+                if write_blocks and option.write_premix:
+                    write_groups.append(i - 1)
                 if option.final_sync:
                     overlapped.append(i - 1)
                 if option.w2_group:
@@ -1723,6 +1747,12 @@ def configure_exits(runner, by, cpu, aux):
             logger.info("K31_K1_MXFP8=1 block-write groups %s", mx_writes)
     if premix:
         logger.info("K31_AR_PREMIX=1 enabled on DSA groups %s", premixed)
+    if write_blocks:
+        logger.info(
+            "K31_WRITE_PREMIX=%s enabled on DSA groups %s",
+            ",".join(map(str, sorted(write_blocks))),
+            write_groups,
+        )
     if mode:
         logger.info(
             "K31_W13_SCALE=%d retained %.3f GiB per rank for DSA groups %s",

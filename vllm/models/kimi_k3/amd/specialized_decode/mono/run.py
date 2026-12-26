@@ -572,6 +572,8 @@ class RunBuild:
     up_front: int = field(default=0, kw_only=True)
     # Private byte offset of the four UP/SD panels on block-writing joins.
     write_up_at: int = field(default=0, kw_only=True)
+    # TP-agreed reuse of the first seven slots when the block bank grows.
+    write_premix: int = field(default=0, kw_only=True)
     # Restrict the W13 epilogue to complete active 32-lane token groups.
     ug_epi: int = field(default=0, kw_only=True)
     # Keep up to five W2 experts in flight per wave on the same C1 join.
@@ -672,6 +674,12 @@ class RunBuild:
             self.write_up_at and (self.bw != 1 or self.premix_at or self.up_front != 2)
         ):
             raise ValueError("write_up_at requires a writing MX up join")
+        if (
+            type(self.write_premix) is not int
+            or self.write_premix not in (0, 1)
+            or (self.write_premix and not self.write_up_at)
+        ):
+            raise ValueError("write_premix requires 0 or 1 with a writing MX up join")
         if self.ug_epi not in (0, 1):
             raise ValueError("KDA ug_epi must be 0 or 1")
         if self.w2_five not in (0, 1):
@@ -1239,6 +1247,12 @@ def mx_schedule(key: RunBuild) -> int:
     return key.nblocks
 
 
+def premix_schedule(key: RunBuild) -> int:
+    # W4 polls cross terms, W5 handles the prefix logit, and W6 computes
+    # the shared scale. Only reuse the polling part of the NB4 schedule.
+    return 4 if key.write_premix else mx_schedule(key)
+
+
 def can_mx_up(key: RunBuild) -> bool:
     """The MX projection reuses the eighth, unused 256 KiB premix slot."""
     return bool(
@@ -1279,7 +1293,7 @@ def can_tile_o(key: RunBuild) -> bool:
 
 
 def can_mx_write_up(key: RunBuild) -> bool:
-    """Keep the append and full FINAL drain. Only the eighth slot is used."""
+    """Keep the append and full FINAL drain. UP uses the eighth slot."""
     return bool(
         key.bw == 1
         and key.up_front == 2
@@ -1394,8 +1408,7 @@ def use_w2_pacing(key: RunBuild) -> bool:
 def use_band_lnorm(key: RunBuild) -> bool:
     """Have each of the seven UP waves wait only for its own K band."""
     if key.bw:
-        # The writer appends a block and drains FINAL. It uses slot seven
-        # of the same allocation without the premix producers in slots 0-6.
+        # The first seven slots are reserved even when premix is disabled.
         return bool(
             key.lat_pair == 2
             and key.tokens == key.qlen == 8
@@ -1425,6 +1438,23 @@ def use_band_lnorm(key: RunBuild) -> bool:
             or (key.o_tile and use_inter_prefetch(key))
         )
     )
+
+
+def can_write_premix(key: RunBuild, *, first: int | None = None) -> bool:
+    """Admit the seven writing groups, including their rank-local column shifts."""
+    return bool(
+        key.bw == 1
+        and not key.terminal
+        and use_band_lnorm(key)
+        and can_mx_gate(key, first=first)
+    )
+
+
+def premix_base(key: RunBuild) -> int:
+    """FP32 basis offsets share one reservation with the four UP panels."""
+    if key.write_premix:
+        return key.write_up_at - 7 * premix.STRIDE
+    return key.premix_at
 
 
 def use_inter_prefetch(key: RunBuild) -> bool:
@@ -1560,6 +1590,8 @@ def k1s_layout(key: RunBuild) -> dict:
             or key.write_up_at + premix.STRIDE >= 1 << 31
         ):
             raise ValueError("Invalid writing MX up scratch offset")
+        if key.write_premix:
+            lay["write_premix"] = (premix_base(key), 7 * premix.STRIDE)
         lay["write_up"] = (key.write_up_at, premix.STRIDE)
     return lay
 
@@ -2827,10 +2859,10 @@ def k1_body(c, c2, cp, key, li):
         # launches there is no such constraint.
         # the slice's loads first: in flight under the hand-off's poll
         if const_expr(key.ar_ahead):
-            if const_expr(key.premix_at != 0):
+            if const_expr(premix_base(key) != 0):
                 ld = premix.loads(c, bid)
                 reduce_keep(cp, bid, hand, None)
-                premix.finish(c, bid, ld, mx_schedule(key))
+                premix.finish(c, bid, ld, premix_schedule(key))
             else:
                 ld = kda.ahead_loads(c, bid)
                 reduce_keep(cp, bid, hand, None)
@@ -3006,10 +3038,10 @@ def k2_body(c, key):
         stage_oproj_run(c, bid + BLOCKS - NA, on, rtl)
         stamp(on, tls, tid, 18)
         if const_expr(key.ar_ahead):
-            if const_expr(key.premix_at != 0):
+            if const_expr(premix_base(key) != 0):
                 ld = premix.loads(c, bid)
                 k2a.stage_reduce(c, bid)
-                premix.finish(c, bid, ld, mx_schedule(key))
+                premix.finish(c, bid, ld, premix_schedule(key))
             else:
                 ld = kda.ahead_loads(c, bid)
                 k2a.stage_reduce(c, bid)
@@ -3501,8 +3533,9 @@ def ahead_field(env, seam, name):
 def ahead_entry(env, key, bid, tid, appended=False):
     # One CTA per seam and token. K2 uses slot + 128, the exit its
     # actual DSA layer. Publish using the precise tag of the later poll.
-    # Entry covers seams 0..7, sources 0..NB-bw-1. On a writing join,
-    # the later helper covers seams 2..7, only for the appended block.
+    # With writing premix, entry covers seams 0 and 1 on the old bank.
+    # The post-K1 helper computes seams 2..7 once on the complete bank.
+    # With plain logits, that helper adds only the new block to those seams.
     seam = (bid - 56) // 8
     a = {
         name: ahead_field(env, seam, name)
@@ -3515,12 +3548,11 @@ def ahead_entry(env, key, bid, tid, appended=False):
         env["tagbase"] + slot, env["health"], env["alarm"], region_ids(REGIONS)
     )
     ahead = sreg(env["k1s"], AR_START + seam * AR_STRIDE, "part")
-    n = 1 if appended else key.nblocks - key.bw
-    origin = key.nblocks - 1 if appended else 0
-    if const_expr(key.premix_at != 0):
+    n = (key.nblocks if key.write_premix else 1) if appended else key.nblocks - key.bw
+    if const_expr(premix_base(key) != 0):
         # The eighth seam feeds the scored DSA exit, which reads plain logits.
         if seam < 7:
-            ptr = env["k1s"] + fx.Int64(key.premix_at + seam * premix.STRIDE)
+            ptr = env["k1s"] + fx.Int64(premix_base(key) + seam * premix.STRIDE)
             premix.prepare(
                 a,
                 env["red"],
@@ -3536,12 +3568,23 @@ def ahead_entry(env, key, bid, tid, appended=False):
                 if use_raw_moments(key)
                 else None,
                 seam,
+                appended,
             )
         else:
             kda.ahead_static(
-                a, env["red"], ahead, mb.put, bid % 8, tid % 64, tid // 64, n
+                a,
+                env["red"],
+                ahead,
+                mb.put,
+                bid % 8,
+                tid % 64,
+                tid // 64,
+                n,
+                0,
+                appended,
             )
     else:
+        origin = key.nblocks - 1 if appended else 0
         kda.ahead_static(
             a, env["red"], ahead, mb.put, bid % 8, tid % 64, tid // 64, n, origin
         )
@@ -3592,7 +3635,7 @@ def dsa_entry(env, key):
     if const_expr(key.ar_ahead):  # noqa: SIM102 - compile-time guard
         # No DSA merge or split task uses this range. The selector has
         # returned and its LDS is free. Resume the usual O schedule below.
-        if (bid >= 56) & (bid < 120):
+        if (bid >= 56) & (bid < (72 if key.write_premix else 120)):
             ahead_entry(env, key, bid, tid)
     if const_expr(key.final_join):  # noqa: SIM102
         if (bid >= 56) & (bid < 112):
@@ -4037,6 +4080,11 @@ def build(key: RunBuild):
         if not can_mx_input(key):
             raise ValueError("KDA MXFP8 input requires a compatible packed K1 join")
         assert (s, WAVES, kda.GEMV_TASKS, kda.PER_WAVE) == (8, 8, 393, 7)
+    if key.write_premix:
+        if not can_write_premix(key):
+            raise ValueError("Writing premix requires the banded MX UP join")
+        assert not use_raw_moments(key) and not use_compact_inter(key)
+        assert lds_bytes(RedF) >= 1546 * 4
     if key.premix_at:
         if not can_premix(key):
             raise ValueError("AttnRes premix requires an eligible non-writing exit")
@@ -4134,6 +4182,8 @@ def build(key: RunBuild):
             if use_inter_prefetch(key)
             else f"_u{key.up_front}j{key.premix_at // 256:x}"
             if key.up_front and not key.bw
+            else "_mp2"
+            if key.write_premix
             else "_wu2"
             if key.write_up_at
             else "_zw2"
@@ -4328,9 +4378,9 @@ def build(key: RunBuild):
             c1["rotate"] = use_lat_pair(key) and key.lat_pair == 2
             c1["ar_write"] = key.bw
             c1["ar_coalesce"] = ar_coalesce
-            if key.premix_at:
+            if premix_base(key):
                 c1["basis"] = k1s + fx.Int64(
-                    key.premix_at + fx.max(2 * li - 1, 0) * premix.STRIDE
+                    premix_base(key) + fx.max(2 * li - 1, 0) * premix.STRIDE
                 )
                 c1["cross"] = sreg(c1["basis"], premix.ROW_BYTES, "part")
                 if use_raw_moments(key):
@@ -4557,9 +4607,9 @@ def build(key: RunBuild):
             if key.ar_ahead:
                 c["ar_write"] = key.bw
                 c["ar_coalesce"] = ar_coalesce
-                if key.premix_at:
+                if premix_base(key):
                     c["basis"] = k1s + fx.Int64(
-                        key.premix_at + (2 * li) * premix.STRIDE
+                        premix_base(key) + (2 * li) * premix.STRIDE
                     )
                     c["cross"] = sreg(c["basis"], premix.ROW_BYTES, "part")
                     if use_raw_moments(key):
@@ -4606,8 +4656,8 @@ def build(key: RunBuild):
 
         if const_expr(key.ar_ahead and key.bw):  # noqa: SIM102
             # CTAs 96..143 have polled all 56 XRDY flags in native_input
-            # and synchronized all waves. stage_mix publishes XRDY after a
-            # vmcnt(0) and CTA barrier, covering the CM_DEV block stores.
+            # and synchronized all waves. Both mix paths publish XRDY after
+            # a vmcnt(0) and CTA barrier covering the CM_DEV block stores.
             # The 96 recurrence CTAs are independent of this scratch.
             if (li == 1) & (bid >= 96) & (bid < 144):
                 ahead_entry(env, key, bid - 24, tid, True)

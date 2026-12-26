@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Compute the static part of AttnRes while other CTAs run the DSA entry.
+"""Compute static AttnRes at DSA entry or after the first K1 block write.
 
 For each token let A be the FP32 sum of immutable blocks weighted by
 exp(logit - static_max), and D the sum of those weights. The prefix P
@@ -155,6 +155,7 @@ def prepare(
     compact_inter=False,
     moments=None,
     seam=None,
+    appended=False,
 ):
     if const_expr(moments is not None):  # noqa: SIM102 - compile-time guard
         # Eight token CTAs clear disjoint stripes. The store drain and
@@ -188,7 +189,11 @@ def prepare(
         query = [ar8_raw(a["ares_qk"], col) for col in cols]
         vals = [
             [
-                ar8_raw(a["blocks"], t * a["blk_sm"] + src * a["blk_sr"] + col)
+                ar8_raw(
+                    a["blocks"],
+                    t * a["blk_sm"] + src * a["blk_sr"] + col,
+                    CM_DEV if appended and src == nb - 1 else 0,
+                )
                 for col in cols
             ]
             for src in range(nb)
@@ -309,6 +314,10 @@ def finish(c, task, ld, split_blocks=0):
     t, cc = tid // 32, (tid % 32) * 4
     col = task * 128 + cc
     snap = c.get("snapshot")
+    rs = c.get("reset_rt")
+    block_store = bool(
+        c.get("ar_write", 0) and "bw" in c and not c.get("skip_block", False)
+    )
     mx_in = c.get("mx_in", False)
     mx_gate = c.get("mx_gate", 0)
     panel = c.get("moments")
@@ -324,9 +333,20 @@ def finish(c, task, ld, split_blocks=0):
         pre, w, q = [f4(ahead_pair(ld, j)) for j in range(2, 5)]
         delta = [fx.ptr_load(c["delta_lds"] + t * 128 + cc + j) for j in range(4)]
         v = [bf16r(pre[j] + delta[j]) for j in range(4)]
+        if const_expr(rs is not None):
+            # The K2 after the append starts a fresh prefix from its BF16 delta.
+            v = [(rs != 0).select(delta[j], v[j]) for j in range(4)]
         packed = bf4_words(v)
         vv = fx.Vector.from_elements(v, fx.Float32)
         bo.buffer_store(packed, rsrc(a["prefix"]), (t * HIDDEN + col) // 2)
+        if const_expr(block_store):  # noqa: SIM102
+            if c["bw"] != 0:
+                bo.buffer_store(
+                    packed,
+                    rsrc(a["blocks"]),
+                    (t * a["blk_sm"] + (c["NB"] - 1) * a["blk_sr"] + col) // 2,
+                    cache_modifier=CM_DEV,
+                )
         if const_expr(snap is not None):  # noqa: SIM102 - compile-time guard
             if snap:
                 bo.buffer_store(packed, rsrc(a["delta"]), (t * HIDDEN + col) // 2)

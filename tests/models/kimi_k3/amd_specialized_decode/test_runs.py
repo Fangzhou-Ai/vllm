@@ -4042,6 +4042,23 @@ def test_mx_up_writing_reservation(first, nb, shift_rank, shift, monkeypatch):
         assert up is not None and up.up_front == 2 and not up.premix_at
         assert run.can_mx_write_up(up)
         assert run.use_band_lnorm(up)
+        assert run.can_write_premix(up, first=first)
+        assert not run.can_write_premix(up, first=first + 12)
+        options = runs_mod._mx_up_options
+        assert options(run, up, first, None) == [up]
+        assert options(run, up, first + 12, None, {nb}) == [up]
+        assert options(run, up, first, None, {2 if nb != 2 else 3}) == [up]
+        mix = replace(up, write_premix=1)
+        assert run.mx_schedule(mix) == run.premix_schedule(up) == 0
+        assert run.premix_schedule(mix) == 4
+        assert options(run, up, first, None, {nb}) == [mix, up]
+        assert run.entry_key(mix) == run.entry_key(up)
+        assert run.exit_build(mix) == run.exit_build(up)
+        assert run.premix_base(up) == 0 and run.premix_base(mix) == at
+        assert run.k1s_bytes(mix) == run.k1s_bytes(up)
+        reserved = run.k1s_layout(mix)
+        assert reserved.pop("write_premix") == (at, up.write_up_at - at)
+        assert reserved == run.k1s_layout(up)
         for change in (
             dict(lat_pair=1),
             dict(write_up_at=up.write_up_at + 256),
@@ -4052,6 +4069,7 @@ def test_mx_up_writing_reservation(first, nb, shift_rank, shift, monkeypatch):
             dict(owner_final=1),
         ):
             assert not run.use_band_lnorm(replace(up, **change)), change
+            assert not run.can_write_premix(replace(up, **change)), change
         assert not run.can_mx_up(up) and not run.can_premix(up)
         assert run.k2_key(up) == run.k2_key(k)
         assert run.exit_build(up) == run.exit_build(k)
@@ -4081,6 +4099,50 @@ def test_mx_up_writing_reservation(first, nb, shift_rank, shift, monkeypatch):
     owner.k1s = buf
     owner.premix_at = 0
     assert choose(key) is None
+
+
+def test_write_premix_selection(monkeypatch):
+    from dataclasses import fields, replace
+
+    key = _w2_scale_base()
+    monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", "write_premix=1")
+    with pytest.raises(ValueError, match="write_premix"):
+        build_overrides(f.name for f in fields(key))
+    for bad in (-1, True, 1, 2):
+        with pytest.raises(ValueError, match="write_premix"):
+            replace(key, write_premix=bad)
+    monkeypatch.delenv("K31_WRITE_PREMIX", raising=False)
+    assert not runs_mod._write_premix_blocks()
+    for value in ("", "0", "1", "2,9", "2,,3", "3, 4", "all"):
+        monkeypatch.setenv("K31_WRITE_PREMIX", value)
+        assert not runs_mod._write_premix_blocks()
+    monkeypatch.setenv("K31_WRITE_PREMIX", "2,3,5")
+    assert runs_mod._write_premix_blocks() == {2, 3, 5}
+
+
+def test_write_premix_collective_fallback(monkeypatch):
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import peer
+
+    key = replace(
+        _raw_moment_base(),
+        bw=1,
+        final_sync=0,
+        pack_column=122,
+        premix_at=0,
+        up_front=2,
+        write_up_at=848640 + 7 * run.premix.STRIDE,
+    )
+    options = runs_mod._mx_up_options
+    assert options(run, key, 83, None, {8}) == [replace(key, write_premix=1), key]
+    assert options(run, key, 87, None, {8}) == [key]
+    # A peer disabled the option or lacks the full reservation.
+    monkeypatch.setattr(peer, "tp_min", lambda level, cpu: min(level, 1))
+    assert options(run, key, 83, None, {8}) == [key]
+    monkeypatch.setattr(peer, "tp_min", lambda level, cpu: 0)
+    assert options(run, key, 83, None, {8}) == []
 
 
 def test_dense_grid_served_build(monkeypatch):
