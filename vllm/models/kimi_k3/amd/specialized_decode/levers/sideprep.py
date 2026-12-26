@@ -30,7 +30,11 @@ import os
 import torch
 
 from vllm.logger import init_logger
-from vllm.models.kimi_k3.amd.specialized_decode.levers import SIDEPREP, lever_on
+from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+    SIDECTX,
+    SIDEPREP,
+    lever_on,
+)
 
 logger = init_logger(__name__)
 
@@ -69,6 +73,69 @@ def _prep_stream(runner):
             )
             return stream
     return torch.cuda.Stream(device=dev)
+
+
+def _output_priority(runner, prep) -> None:
+    """Choose the output-copy stream once before the first real execution.
+
+    Keep its own stream and all AsyncOutput events. A separate logical
+    stream at the default priority can share the forward HIP queue.
+    """
+    if (
+        os.getenv("K31_OUTPUT_COPY_PRIORITY") != "1"
+        or os.getenv("K31_PREP_PRIORITY") != "1"
+        or os.getenv("K31_SHARED_PREP_STREAM") != "1"
+        or not prep.rejoin
+        or not lever_on(SIDECTX)
+        or not torch.version.hip
+        or getattr(runner.speculator, "_sd_side", None) is None
+        or runner.batch_sharder is not None
+        or runner.adaptive_verification is not None
+        or runner.parallel_config.data_parallel_size != 1
+        or runner.parallel_config.tensor_parallel_size != 8
+        or runner.parallel_config.pipeline_parallel_size != 1
+        or runner.dcp_size != 1
+        or runner.max_num_reqs != 1
+        or runner.speculator.max_num_reqs != 1
+        or runner.speculator.dp_size != 1
+        or runner.speculator.num_query_per_req != 7
+        or runner.speculator.num_speculative_steps != 7
+        or runner.speculative_config is None
+        or not runner.speculative_config.use_dspark()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    main = torch.cuda.current_stream(device=runner.device)
+    old = runner.output_copy_stream
+    priority = prep.stream.priority
+    if (
+        vars(runner).get("main_stream", main) != main
+        or priority == main.priority
+        or old.priority != main.priority
+        or old.device != main.device
+        or prep.stream.device != main.device
+    ):
+        return
+    try:
+        stream = torch.cuda.Stream(device=runner.device, priority=priority)
+    except RuntimeError:
+        logger.warning("K31_OUTPUT_COPY_PRIORITY unavailable, keeping output stream")
+        return
+    if (
+        stream.priority != priority
+        or stream.device != main.device
+        or stream in (main, old, prep.stream, runner.speculator._sd_side.stream)
+    ):
+        return
+    # Order even a previous warmup copy before the handover. This stream
+    # stays owned by the runner for all requests, including prefill.
+    stream.wait_stream(old)
+    runner.output_copy_stream = stream
+    logger.info(
+        "K31_OUTPUT_COPY_PRIORITY=1 forward priority %d, output priority %d",
+        main.priority,
+        priority,
+    )
 
 
 class _Prep:
@@ -130,6 +197,7 @@ def _get(runner):
             logger.info("Side-stream prep off: drafter KV groups are not the last ones")
             runner._sd_prep = False
             return None
+        _output_priority(runner, p)
         runner._sd_prep = p
         _patch_block_tables(runner.block_tables, p)
         if p.rejoin:
@@ -148,11 +216,12 @@ def install_late() -> None:
     """After sidectx (its replay wrapper waits for the side context work)."""
     from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
-    stock = DFlashSpeculator.__dict__.get("_prepare_graph_replay")
+    method = "_prepare_graph_replay"
+    stock = DFlashSpeculator.__dict__.get(method)
     if stock is not None and not getattr(stock, _MARK, False):
         wrapped = _wrap_prepare_graph_replay(stock)
         setattr(wrapped, _MARK, True)
-        DFlashSpeculator._prepare_graph_replay = wrapped
+        setattr(DFlashSpeculator, method, wrapped)
 
 
 def install() -> None:

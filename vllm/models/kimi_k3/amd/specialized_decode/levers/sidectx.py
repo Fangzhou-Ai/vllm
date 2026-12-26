@@ -170,6 +170,53 @@ def _context_stream(runner, side, main):
     return side.stream
 
 
+def _wait_for_target(runner, ib, main, stream) -> None:
+    """Share only a new health-copy event ordered after this target replay."""
+    if os.getenv("K31_HEALTH_EVENT") == "1" and getattr(ib, "_sd_head_token", None):
+        from vllm.models.kimi_k3.amd.specialized_decode.levers import target_head
+        from vllm.models.kimi_k3.amd.specialized_decode.levers.runner import IDENTITY
+        from vllm.models.kimi_k3.amd.specialized_decode.runtime.guards import FailStop
+
+        # _context_stream selects the prep stream only for this rejoined
+        # one-request replay. The dedicated context stream keeps its wait.
+        prep = getattr(runner, "_sd_prep", None)
+        head = target_head.for_batch(runner.cudagraph_manager, ib)
+        if (
+            head is not None
+            and head.context is not None
+            and head.model is runner.model
+            and head.linear is getattr(runner.model_state, "language_model", None)
+            and stream is getattr(prep, "stream", None)
+            and stream is not None
+            and stream != main
+            and main == torch.cuda.current_stream()
+            and stream.device == main.device
+            and runner.max_num_reqs == 1
+            and runner.batch_sharder is None
+            and runner.speculative_config is not None
+            and runner.speculative_config.use_dspark()
+            and getattr(ib, IDENTITY, False)
+            and ib.num_reqs == ib.num_reqs_after_padding == 1
+            and ib.num_tokens == ib.num_tokens_after_padding == 8
+            and ib.num_draft_tokens == 7
+            and not ib.has_prefill
+            and not ib.has_structured_output_reqs
+        ):
+            decode = getattr(head.linear, "specialized_decode", None)
+            monitor = getattr(decode, "failstop", None)
+            if (
+                type(monitor) is FailStop
+                and monitor.world == 8
+                and monitor.failed.device == main.device
+            ):
+                event = monitor.stage_health_sample()
+                if event is not None:
+                    stream.wait_event(event)
+                    logger.info_once("K31_HEALTH_EVENT shared the target health fence")
+                    return
+    stream.wait_stream(main)
+
+
 def launch(runner) -> None:
     """After the target forward is queued: the drafter's context work for this
     step on the side stream (or nothing; ``_prepare_graph_replay`` then does
@@ -190,7 +237,7 @@ def launch(runner) -> None:
         return
     main = torch.cuda.current_stream()
     stream = _context_stream(runner, side, main)
-    stream.wait_stream(main)
+    _wait_for_target(runner, ib, main, stream)
     with torch.cuda.stream(stream):
         projected = None
         if n == 8 and getattr(ib, "_sd_head_token", None) is not None:

@@ -195,3 +195,126 @@ def test_prep_priority(monkeypatch, case):
         "high": ["main", 0],
         "unavailable": ["main", -1, None],
     }.get(case, [None])
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "normal",
+        "high",
+        "disabled",
+        "no_prep_priority",
+        "no_share",
+        "no_rejoin",
+        "no_context",
+        "no_side",
+        "sharded",
+        "adaptive",
+        "target_dp",
+        "old_device",
+        "context_alias",
+        "non_hip",
+        "tp",
+        "pp",
+        "dcp",
+        "batch",
+        "draft_batch",
+        "dp",
+        "width",
+        "steps",
+        "no_spec",
+        "not_dspark",
+        "capturing",
+        "other_main",
+        "prep_fallback",
+        "old_priority",
+        "unavailable",
+        "clamped",
+        "alias",
+    ],
+)
+def test_output_priority(monkeypatch, case):
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import sideprep as sp
+
+    calls = []
+    main_priority = -1 if case == "high" else 0
+    desired = -1 if main_priority == 0 else 0
+
+    class Stream:
+        def __init__(self, priority):
+            self.priority = priority
+            self.device = "gpu"
+
+        def wait_stream(self, other):
+            assert runner.output_copy_stream is old
+            calls.append((self, other))
+
+    main = Stream(main_priority)
+    old = Stream(desired if case == "old_priority" else main_priority)
+    side = Stream(main_priority if case == "prep_fallback" else desired)
+    prep = SimpleNamespace(rejoin=case != "no_rejoin", stream=side)
+    out = Stream(main_priority if case == "clamped" else desired)
+    if case == "old_device":
+        old.device = "other"
+    context = SimpleNamespace(stream=out if case == "context_alias" else Stream(0))
+    runner = SimpleNamespace(
+        device=object(),
+        output_copy_stream=old,
+        batch_sharder=object() if case == "sharded" else None,
+        adaptive_verification=object() if case == "adaptive" else None,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=2 if case == "target_dp" else 1,
+            tensor_parallel_size=4 if case == "tp" else 8,
+            pipeline_parallel_size=2 if case == "pp" else 1,
+        ),
+        dcp_size=2 if case == "dcp" else 1,
+        max_num_reqs=2 if case == "batch" else 1,
+        speculator=SimpleNamespace(
+            _sd_side=None if case == "no_side" else context,
+            max_num_reqs=2 if case == "draft_batch" else 1,
+            dp_size=2 if case == "dp" else 1,
+            num_query_per_req=6 if case == "width" else 7,
+            num_speculative_steps=6 if case == "steps" else 7,
+        ),
+        speculative_config=(
+            None
+            if case == "no_spec"
+            else SimpleNamespace(use_dspark=lambda: case != "not_dspark")
+        ),
+    )
+    if case == "other_main":
+        runner.main_stream = Stream(main_priority)
+
+    def allocate(device, priority):
+        assert device is runner.device
+        calls.append(priority)
+        if case == "unavailable":
+            raise RuntimeError("priority unavailable")
+        return side if case == "alias" else out
+
+    cuda = SimpleNamespace(
+        current_stream=lambda device: main,
+        Stream=allocate,
+        is_current_stream_capturing=lambda: case == "capturing",
+    )
+    version = SimpleNamespace(hip=None if case == "non_hip" else "rocm")
+    monkeypatch.setattr(sp, "torch", SimpleNamespace(cuda=cuda, version=version))
+    monkeypatch.setattr(sp, "lever_on", lambda lever: case != "no_context")
+    for key, off in [
+        ("K31_OUTPUT_COPY_PRIORITY", "disabled"),
+        ("K31_PREP_PRIORITY", "no_prep_priority"),
+        ("K31_SHARED_PREP_STREAM", "no_share"),
+    ]:
+        monkeypatch.setenv(key, "0" if case == off else "1")
+    sp._output_priority(runner, prep)
+    if case in ("normal", "high"):
+        assert runner.output_copy_stream is out
+        assert calls == [desired, (out, old)]
+        assert prep.stream is side
+    else:
+        assert runner.output_copy_stream is old
+        assert calls == (
+            [desired]
+            if case in ("unavailable", "clamped", "alias", "context_alias")
+            else []
+        )

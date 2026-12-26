@@ -369,23 +369,23 @@ class SpecializedDecode:
         mla = f"M1 (M1c in K2 at widths {m1c})" if m1c else "M1"
         if not m1 and dsa:
             dk = self.kernels[dsa[0]][ffn[0]]
-            k = dk.key  # type: ignore[union-attr]
-            if k is None:
+            split_key = dk.key  # type: ignore[union-attr]
+            if split_key is None:
                 mla = (
                     f"DSA at DCP{runner.dcp}: the LSE combine in K2 at widths "
                     f"{dsa + wide_dsa}; else vLLM's ops"
                 )
             else:
-                how = "its own launch" if k.standalone else "in K2"
-                how += ", the top-k fold" if k.fold else ""
+                how = "its own launch" if split_key.standalone else "in K2"
+                how += ", the top-k fold" if split_key.fold else ""
                 pre = (
                     "D1a, the indexer's scoring, " if getattr(dk, "pre", False) else ""
                 )
                 if getattr(dk, "front", None) is not None:
                     pre = "dsa_front (the prologue, indexer scoring and top-k), "
                 mla = (
-                    f"{pre}DSA split-K attention ({k.splits} splits, {how}), then "
-                    f"K2, at widths {dsa + wide_dsa}; else vLLM's ops"
+                    f"{pre}DSA split-K attention ({split_key.splits} splits, {how}), "
+                    f"then K2, at widths {dsa + wide_dsa}; else vLLM's ops"
                 )
         elif not m1:
             mla = "vLLM's ops"
@@ -428,17 +428,17 @@ class SpecializedDecode:
             return []
         served = [w for w in widths if width_served(runner, w)]
         if not served:
-            why = (
+            reason = (
                 f"VLLM_KIMI_SD_DSA={mode} serves whole requests of "
                 f"{runner.num_spec + 1} rows whose slices fit the grid, none of "
                 f"the widths {list(widths)}"
             )
             if mode != AUTO:
-                raise ValueError(f"Kimi-K3 specialized decode: {why}")
+                raise ValueError(f"Kimi-K3 specialized decode: {reason}")
             logger.info(
                 "Kimi-K3 specialized decode: the DSA layers run vLLM's attention "
                 "ops (%s)",
-                why,
+                reason,
             )
         return served
 
@@ -522,6 +522,8 @@ class SpecializedDecode:
         """Before every forward, from the model state's ``prepare_attn`` (eager,
         outside any capture; also before a graph replay): writes the descriptor
         tables of the run launches captured since (``runs.RunTables``)."""
+        if getattr(self, "failstop", None) is not None:
+            self.failstop.before_step()
         if self.runs is not None:
             self.runs.tables.flush()
 

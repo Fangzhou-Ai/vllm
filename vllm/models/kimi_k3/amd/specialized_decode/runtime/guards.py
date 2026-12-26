@@ -278,17 +278,43 @@ class FailStop:
         self.copied: torch.cuda.Event | None = None
         self.seen = False
         self.steps = 0
+        self._sample_staged = False
 
-    def after_step(self) -> None:
-        """Once per step on every TP rank (compute_logits, itself collective)."""
-        if torch.cuda.is_current_stream_capturing():
-            return
+    def before_step(self) -> None:
+        # Do not carry a skipped or interrupted forward to a later batch.
+        # A previous copy still owns host storage until its event is ready.
+        self._sample_staged = False
+
+    def stage_health_sample(self) -> torch.cuda.Event | None:
+        """Stage at most one fresh sample. Voting stays in after_step."""
+        if self._sample_staged or torch.cuda.is_current_stream_capturing():
+            return None
+        event = self._enqueue_health_sample()
+        self._sample_staged = event is not None
+        return event
+
+    def _enqueue_health_sample(self) -> torch.cuda.Event | None:
+        """Return a new copy fence only when this call enqueued the copy.
+
+        An existing fence may precede this step's target replay. Never hand
+        that fence to a side stream waiting for this step's outputs.
+        """
         if self.copied is None or self.copied.query():
             if self.copied is not None:
                 self.seen |= bool(self.host[0])
             self.host.copy_(self.failed, non_blocking=True)
             self.copied = torch.cuda.Event()
             self.copied.record()
+            return self.copied
+        return None
+
+    def after_step(self) -> None:
+        """Once per step on every TP rank (compute_logits, itself collective)."""
+        if torch.cuda.is_current_stream_capturing():
+            return
+        if not self._sample_staged:
+            self._enqueue_health_sample()
+        self._sample_staged = False
         self.steps += 1
         if self.steps % self.CHECK_EVERY:
             return
