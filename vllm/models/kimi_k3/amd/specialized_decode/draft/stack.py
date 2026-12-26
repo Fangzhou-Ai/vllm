@@ -354,7 +354,7 @@ def swa_front(c, key, attn, a):
 
 
 def scratch_layout(key: DraftPostBuild, *, tagged_qkv: bool = False) -> dict:
-    """The mailboxes (tagged pairs), then the plain rows other CTAs read."""
+    """ACT and QKV partials use the same choice of tagged or plain storage."""
     s = key.tokens
     lay = pair_layout(
         (
@@ -370,7 +370,8 @@ def scratch_layout(key: DraftPostBuild, *, tagged_qkv: bool = False) -> dict:
     end = max(o + n for o, n in lay.values())
     for name, nbytes in (
         ("res", s * HIDDEN * 2),
-        ("act", s * key.inter * 2),
+        # Each BF16 pair is written once per slot, including after epoch wrap.
+        ("act", s * key.inter * (4 if tagged_qkv else 2)),
         # [task][row][token] FP32 or [task][token][row] FP32 + epoch.
         ("qkvp", BLOCKS * ROWS * s * (8 if tagged_qkv else 4)),
         ("po", KV_HEADS * SW_NP * SW_NS * HEAD_DIM * 4),
@@ -463,6 +464,25 @@ def ar_load(mb, a, starts, live):
 
     rid = mb.region_ids.get(a.region, -1)
     return _spin(load_all, pending, mb.health, mb.alarm, rid, fx.Int32(starts[0]), SENT)
+
+
+def _act_specs(c, k):
+    """Two aligned two-pair reads per row_loads vector, including tail lanes."""
+    assert k == 1792 and c["S"] == 7 and THREADS == 512
+    words = c["S"] * k // 8
+    return [
+        (c["act"], 4 * fx.min(c["tid"] + THREADS * i, words - 1) + 2 * j, 2)
+        for i in range(4)
+        for j in range(2)
+    ]
+
+
+def _act_loads(c, k):
+    batch = c["poll"](_act_specs(c, k))
+    return [
+        fx.Vector.from_elements(batch[2 * i] + batch[2 * i + 1], fx.Int32)
+        for i in range(4)
+    ]
 
 
 @traced
@@ -828,7 +848,9 @@ def build_stack(
             "sq": env["sq"],
             "rstd": env["rstd"],
             "xl": env["xl"],
-            "act": scratch + fx.Int64(lay["act"][0]),
+            "act": sreg(scratch, lay["act"][0], "gurdy")
+            if tagged_qkv
+            else scratch + fx.Int64(lay["act"][0]),
             "tagged_qkv": tagged_qkv,
             "qkvp": sreg(scratch, lay["qkvp"][0], "qkvrdy")
             if tagged_qkv
@@ -971,8 +993,8 @@ def build_stack(
                 rocdl.sched_barrier(0)
                 # Start down reads after normalization. Limiting live
                 # values leaves room for concurrent side-stream copies.
-                # The other half issues after the ACT store. The vmcnt
-                # allowance below counts only these later reads.
+                # The other half issues after the ACT store. Only the plain
+                # ACT path needs a vmcnt allowance for these later reads.
                 down_first, down_second = (
                     native(
                         lane,
@@ -1033,9 +1055,14 @@ def build_stack(
                 stamp(on, tls, tid, 5)
 
                 # ---- down: every task's ACT, then both down tasks
-                wait_flags(c, c["gurdy"], gu_tasks(inter))
+                if const_expr(tagged_qkv):
+                    # Each poll checks the tag on the value it consumes.
+                    # rows_store still synchronizes the LDS tile before use.
+                    actl = _act_loads(c, inter)
+                else:
+                    wait_flags(c, c["gurdy"], gu_tasks(inter))
+                    actl = row_loads(c, c["act"], inter, CM_DEV)
                 stamp(on, tls, tid, 6)
-                actl = row_loads(c, c["act"], inter, CM_DEV)
                 rows_store(c, actl, inter)
                 stamp(on, tls, tid, 7)
                 acc_d = gemv.mfmas(lane, wave, c["xl"], inter + LDS_PAD, inter, s, dops)

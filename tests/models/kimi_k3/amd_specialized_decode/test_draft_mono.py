@@ -754,7 +754,11 @@ def test_draft_stack_qkv_layout() -> None:
     tagged = stack.scratch_layout(key, tagged_qkv=True)
     offset, size = tagged["qkvp"]
     assert offset % 256 == 0 and size == stack.BLOCKS * key.tokens * stack.ROWS * 8
-    assert plain["qkvp"] == (offset, size // 2)
+    act_offset, act_size = plain["act"]
+    assert act_offset % 256 == 0 and act_size == key.tokens * key.inter * 2
+    assert tagged["act"] == (act_offset, 2 * act_size)
+    assert offset == act_offset + 2 * act_size
+    assert plain["qkvp"] == (act_offset + act_size, size // 2)
     end = 0
     for start, length in sorted(tagged.values()):
         assert start >= end
@@ -769,6 +773,26 @@ def test_draft_stack_qkv_layout() -> None:
         if task * stack.ROWS // stack.KSPLIT >= stack.Q_HEADS * stack.HEAD_DIM:
             assert bid < stack.NW
     assert 0 <= stack.QKV_FINISH <= stack.NW - stack.NHEAD
+
+
+def test_draft_stack_activation_pairs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The down projection consumes every published pair in plain row order."""
+    from vllm.models.kimi_k3.amd.specialized_decode.draft import stack
+
+    monkeypatch.setattr(stack.fx, "min", min)
+    pairs = 7 * INTER // 2
+    reads: list[int] = []
+    for tid in range(stack.THREADS):
+        c = {"act": "act", "S": 7, "tid": tid}
+        specs = stack._act_specs(c, INTER)
+        assert len(specs) == 8
+        for i, (address, start, count) in enumerate(specs):
+            vector = tid + (i // 2) * stack.THREADS
+            assert address == "act" and count == 2 and start % 2 == 0
+            assert start == 4 * min(vector, pairs // 4 - 1) + 2 * (i % 2)
+            if vector < pairs // 4:
+                reads.extend((start, start + 1))
+    assert sorted(reads) == list(range(pairs))
 
 
 def test_draft_stack_o_tiles() -> None:

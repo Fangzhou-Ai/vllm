@@ -312,9 +312,10 @@ def store_act(c, acc, task, inter, prefetch, nloads):
     """gate_up task ``task``'s rows (0 .. 7 gate 8 task .., 8 .. 15 their up
     rows) x S tokens -> bf16 gate / up (the GEMM's output) -> bf16(bf16(silu(
     gate)) x up) (vLLM's SiluAndMul) -> ACT [S, I] (device scope), then
-    ``prefetch()`` (``nloads`` loads a thread, returned), then the flag once
-    the ACT stores drained: ``vmcnt`` counts in order, so waiting down to the
-    prefetch's loads leaves them in flight (``publish`` would wait for them)."""
+    ``prefetch()`` (``nloads`` loads per thread, returned). The private stack
+    epoch permits a tag on each pair. Plain ACT rows need a separate flag
+    after draining the stores while leaving the newer prefetch in flight."""
+    tagged = c.get("tagged_qkv", False)
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
@@ -327,19 +328,23 @@ def store_act(c, acc, task, inter, prefetch, nloads):
             u = bf16_round(row_sum(red, 8 + j0 + j, tt))
             e2 = hw_exp2(g * fx.Float32(-LOG2E))
             act.append(bf16_round(g / (fx.Float32(1.0) + e2)) * u)
-        bo.buffer_store(
-            bf16_pair(act[0], act[1]),
-            rsrc(c["act"]),
-            (tt * inter + 8 * task + j0) // 2,
-            cache_modifier=CM_DEV,
-        )
+        if const_expr(tagged):
+            c["mb"].put_bf(c["act"], tt * inter + 8 * task + j0, act)
+        else:
+            bo.buffer_store(
+                bf16_pair(act[0], act[1]),
+                rsrc(c["act"]),
+                (tt * inter + 8 * task + j0) // 2,
+                cache_modifier=CM_DEV,
+            )
     rocdl.sched_barrier(0)
     ops = prefetch()
     rocdl.sched_barrier(0)
-    rocdl.s_waitcnt(vmcnt=nloads)
-    gpu.barrier()
-    if tid == 0:
-        c["put"](c["gurdy"], task, fx.Int32(1))
+    if const_expr(not tagged):
+        rocdl.s_waitcnt(vmcnt=nloads)
+        gpu.barrier()
+        if tid == 0:
+            c["put"](c["gurdy"], task, fx.Int32(1))
     return ops
 
 
