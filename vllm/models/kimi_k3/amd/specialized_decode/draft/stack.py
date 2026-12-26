@@ -245,11 +245,51 @@ def sw_tile(c, a, q0, nq, sl, t0, kvh, sp):
         bo.buffer_store(acc[h], rsrc(a["po"]), idx, cache_modifier=CM_DEV)
     lsum = lsum + lsum.shuffle_xor(16, 64)
     lsum = lsum + lsum.shuffle_xor(32, 64)
-    if g == 0:
-        ml = fx.Vector.from_elements([mx, lsum], fx.Float32)
-        bo.buffer_store(
-            ml, rsrc(a["pml"]), (pair * SW_NS + sp) * 2, cache_modifier=CM_DEV
-        )
+    if const_expr(c["tagged_qkv"]):
+        # Wave w exclusively owns n = 16*w .. 16*w + 15, across four
+        # groups g. The wave's plain 64-coordinate PO stores must be visible
+        # before g=0 publishes either of the two FP32 header words.
+        rocdl.sched_barrier(0)
+        rocdl.s_waitcnt(vmcnt=0)
+        rocdl.sched_barrier(0)
+        if g == 0:
+            c["mb"].put_words(
+                a["pml"],
+                (pair * SW_NS + sp) * 2,
+                [mx.bitcast(fx.Int32), lsum.bitcast(fx.Int32)],
+            )
+    else:
+        if g == 0:
+            ml = fx.Vector.from_elements([mx, lsum], fx.Float32)
+            bo.buffer_store(
+                ml, rsrc(a["pml"]), (pair * SW_NS + sp) * 2, cache_modifier=CM_DEV
+            )
+
+
+def _tag_y(c, a, off, y):
+    # One lane sends four original dwords. Every even pair address is
+    # 16-byte aligned. No consumer reads attn itself on this path.
+    c["mb"].put_words(a["y"], off, [y[0], y[1]])
+    c["mb"].put_words(a["y"], off + 2, [y[2], y[3]])
+
+
+def _attention_specs(c, sa):
+    # Same two vectors per lane and the same tail clamp as row_loads.
+    # Batch reads preserve the aligned per-payload epoch contract.
+    words = c["S"] * OK // 8
+    return [
+        (sa["y"], 4 * fx.min(c["tid"] + THREADS * i, words - 1) + 2 * j, 2)
+        for i in range(2)
+        for j in range(2)
+    ]
+
+
+def _attention_loads(c, sa):
+    pairs = c["poll"](_attention_specs(c, sa))
+    return [
+        fx.Vector.from_elements(pairs[2 * i] + pairs[2 * i + 1], fx.Int32)
+        for i in range(2)
+    ]
 
 
 def sw_fma(a, b, c):
@@ -262,20 +302,35 @@ def sw_combine(c, a, attn, q0, nq, nact, task):
     # eight split residues. One CTA performs all six heads of a KV group.
     tid, lane, wave = c["tid"], c["lane"], c["wave"]
     row, kvh = task // 2, task % 2
-    if tid < nact:
-        c["poll"]([(a["srdy"], kvh * SW_NS + tid, 1)])
+    if const_expr(c["tagged_qkv"]):
+        # Six active waves and two safe duplicate readers. Each receives
+        # max AND normalizer for its own 33-or-fewer live splits. The header
+        # release covers only that wave's PO stripe. Preserve the CTA barrier
+        # before any plain PO reads. Inactive splits refresh their header too.
+        header_idx = (kvh * SW_NP + row * 6 + fx.min(wave, 5)) * SW_NS
+        header_scale = ld_i32(a["vs"], 0).bitcast(fx.Float32)
+        elem = header_idx + fx.min(lane, fx.max(nact - 1, 0))
+        header_ml = fx.Vector.from_elements(
+            c["poll"]([(a["pml"], elem * 2, 2)])[0], fx.Int32
+        ).bitcast(fx.Float32)
+    else:
+        if tid < nact:
+            c["poll"]([(a["srdy"], kvh * SW_NS + tid, 1)])
     gpu.barrier()
     if (row < nq) & (nact > 0) & (wave < 6):
-        idx = (kvh * SW_NP + row * 6 + wave) * SW_NS
-        ml = fx.Vector(
-            bo.buffer_load(
-                rsrc(a["pml"]),
-                (idx + fx.min(lane, nact - 1)) * 2,
-                vec_width=2,
-                dtype=T.f32,
-                cache_modifier=CM_DEV,
+        if const_expr(c["tagged_qkv"]):
+            idx, ml = header_idx, header_ml
+        else:
+            idx = (kvh * SW_NP + row * 6 + wave) * SW_NS
+            ml = fx.Vector(
+                bo.buffer_load(
+                    rsrc(a["pml"]),
+                    (idx + fx.min(lane, nact - 1)) * 2,
+                    vec_width=2,
+                    dtype=T.f32,
+                    cache_modifier=CM_DEV,
+                )
             )
-        )
         residue = lane // 8
         coord = (lane % 8) * 8
         po = []
@@ -295,7 +350,10 @@ def sw_combine(c, a, attn, q0, nq, nact, task):
                     )
                 )
             po.append(rowops)
-        vsc = ld_i32(a["vs"], 0).bitcast(fx.Float32)
+        if const_expr(c["tagged_qkv"]):
+            vsc = header_scale
+        else:
+            vsc = ld_i32(a["vs"], 0).bitcast(fx.Float32)
         neg = fx.Float32(float("-inf"))
         m = (lane < nact).select(ml[0], neg)
         denom = (lane < nact).select(ml[1], fx.Float32(0.0))
@@ -324,13 +382,30 @@ def sw_combine(c, a, attn, q0, nq, nact, task):
             )
             off = ((q0 + row) * OK + (kvh * 6 + wave) * 64 + coord) // 2
             bo.buffer_store(y, rsrc(attn), off, cache_modifier=CM_DEV)
-    publish(c["put"], a["ardy"], task, fx.Int32(1), tid == 0)
+            if const_expr(c["tagged_qkv"]):
+                _tag_y(c, a, off, y)
+    if const_expr(c["tagged_qkv"]):
+        # A padded row of the normal attention buffer retains its old value.
+        # Copy it unchanged as a tagged word. Rotate the seven row numbers so
+        # every physical row has exactly one writer, even when q0 is nonzero.
+        if ((row >= nq) | (nact == 0)) & (wave < 6) & (lane < 8):
+            pad = (q0 + row) % 7
+            old = (pad * OK + (kvh * 6 + wave) * 64 + lane * 8) // 2
+            _tag_y(c, a, old, sw_vec(attn, old))
+    else:
+        publish(c["put"], a["ardy"], task, fx.Int32(1), tid == 0)
 
 
 @traced
 def swa_front(c, key, attn, a):
     """Launch-local split and combine producers. Workers wait before o_proj."""
     bid = c["bid"]
+    if const_expr(c["tagged_qkv"]):
+        # Use the first 14 reduction CTAs during the SWA merge. This keeps
+        # the O workers free to issue their gate weights while Y arrives.
+        bid = (bid < SW_K).select(
+            bid, (bid >= NW).select(bid - (NW - SW_K), fx.Int32(BLOCKS))
+        )
     if bid < SW_K + key.tokens * KV_HEADS:
         q0 = uniform(ld_i32(a["qsl"], 0))
         nq = uniform(ld_i32(a["qsl"], 1)) - q0
@@ -344,7 +419,18 @@ def swa_front(c, key, attn, a):
                 sw_gather(c, a, sl, nq, lo + sp * 4, kvh)
                 if c["wave"] < 3:
                     sw_tile(c, a, q0, nq, sl, lo + sp * 4, kvh, sp)
-                publish(c["put"], a["srdy"], bid, fx.Int32(1), c["tid"] == 0)
+                if const_expr(c["tagged_qkv"]):
+                    # Later rows_store aliases the split waves' KV tile in xl.
+                    # No wave may reuse xl until all three have retired.
+                    gpu.barrier()
+                else:
+                    publish(c["put"], a["srdy"], bid, fx.Int32(1), c["tid"] == 0)
+            elif const_expr(c["tagged_qkv"]):
+                if c["tid"] < SW_NP:
+                    # Every possible header is rewritten in every slot. A short
+                    # window between two long replays must invalidate old tags.
+                    empty = (kvh * SW_NP + c["tid"]) * SW_NS + sp
+                    c["mb"].put_words(a["pml"], empty * 2, [fx.Int32(0), fx.Int32(0)])
             elif c["tid"] == 0:
                 # Refresh idle splits too. Otherwise a tag from a previous
                 # long window could match again after 2**22 short steps.
@@ -354,7 +440,7 @@ def swa_front(c, key, attn, a):
 
 
 def scratch_layout(key: DraftPostBuild, *, tagged_qkv: bool = False) -> dict:
-    """ACT and QKV partials use the same choice of tagged or plain storage."""
+    """The private epoch covers ACT, QKV, SWA headers and attention pairs."""
     s = key.tokens
     lay = pair_layout(
         (
@@ -375,11 +461,13 @@ def scratch_layout(key: DraftPostBuild, *, tagged_qkv: bool = False) -> dict:
         # [task][row][token] FP32 or [task][token][row] FP32 + epoch.
         ("qkvp", BLOCKS * ROWS * s * (8 if tagged_qkv else 4)),
         ("po", KV_HEADS * SW_NP * SW_NS * HEAD_DIM * 4),
-        ("pml", KV_HEADS * SW_NP * SW_NS * 8),
+        ("pml", KV_HEADS * SW_NP * SW_NS * (16 if tagged_qkv else 8)),
     ):
         end = -(-end // 256) * 256
         lay[name] = (end, nbytes)
         end += nbytes
+    if tagged_qkv:
+        lay["y"] = (-(-end // 256) * 256, s * OK * 4)
     return lay
 
 
@@ -762,6 +850,8 @@ def build_stack(
     size = scratch_bytes(key, tagged_qkv=tagged_qkv)
     assert size <= STACK_STRIDE - 2048
     if tagged_qkv:
+        assert (SW_K, SW_NS, SW_NP, KV_HEADS, NR, OK) == (66, 33, 48, 2, 32, 768)
+        assert NW + key.tokens * KV_HEADS <= BLOCKS
         assert (BLOCKS, KSPLIT, NHEAD, HEAD_DIM, NW) == (256, 4, 16, 64, 224)
         assert QKV_FINISH + NHEAD <= NW and QKV_XOR == BLOCKS // 2
     if advance:
@@ -924,7 +1014,10 @@ def build_stack(
                 "srdy": sreg(scratch, lay["srdy"][0], "srdy"),
                 "ardy": sreg(scratch, lay["ardy"][0], "ardy"),
                 "po": scratch + fx.Int64(lay["po"][0]),
-                "pml": scratch + fx.Int64(lay["pml"][0]),
+                "pml": sreg(scratch, lay["pml"][0], "srdy")
+                if tagged_qkv
+                else scratch + fx.Int64(lay["pml"][0]),
+                "y": sreg(scratch, lay["y"][0], "ardy") if tagged_qkv else None,
             }
             swa_front(c, key, stack_word(table, idx + COLUMN["attn"]), sa)
             # Most workers do no local SWA. Use their wait for the
@@ -943,12 +1036,17 @@ def build_stack(
             )
             rocdl.sched_barrier(0)
             if is_w:
-                wait_flags(c, sa["ardy"], s * KV_HEADS)
-                rows_store(
-                    c,
-                    row_loads(c, stack_word(table, idx + COLUMN["attn"]), OK, CM_DEV),
-                    OK,
-                )
+                if const_expr(tagged_qkv):
+                    rows_store(c, _attention_loads(c, sa), OK)
+                else:
+                    wait_flags(c, sa["ardy"], s * KV_HEADS)
+                    rows_store(
+                        c,
+                        row_loads(
+                            c, stack_word(table, idx + COLUMN["attn"]), OK, CM_DEV
+                        ),
+                        OK,
+                    )
                 acc_o = gemv.mfmas(lane, wave, c["xl"], OK + LDS_PAD, OK, s, oops)
                 acc_o1 = gemv.mfmas(lane, wave, c["xl"], OK + LDS_PAD, OK, s, oops1)
                 push_o_tiles(c, acc_o, acc_o1, bid, peer["ar1"])

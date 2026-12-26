@@ -795,6 +795,39 @@ def test_draft_stack_activation_pairs(monkeypatch: pytest.MonkeyPatch) -> None:
     assert sorted(reads) == list(range(pairs))
 
 
+def test_draft_stack_attention_pairs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both words of every merged BF16 packet cover exactly one O input."""
+    from vllm.models.kimi_k3.amd.specialized_decode.draft import stack
+
+    key = replace(_key(7, pre=True), kv_fp8=True)
+    plain = stack.scratch_layout(key)
+    tagged = stack.scratch_layout(key, tagged_qkv=True)
+    assert "y" not in plain
+    assert (
+        tagged["po"][1]
+        == stack.KV_HEADS * stack.SW_NP * stack.SW_NS * stack.HEAD_DIM * 4
+    )
+    headers = stack.KV_HEADS * stack.SW_NP * stack.SW_NS
+    assert tagged["pml"][1] == 16 * headers
+    assert plain["pml"][1] == 8 * headers
+    pairs = key.tokens * stack.OK // 2
+    assert tagged["y"][1] == pairs * 8
+    assert tagged["y"][0] % 256 == 0
+    monkeypatch.setattr(stack.fx, "min", min)
+    reads: list[int] = []
+    for tid in range(stack.THREADS):
+        c = {"S": key.tokens, "tid": tid}
+        specs = stack._attention_specs(c, {"y": "y"})
+        assert len(specs) == 4
+        for i, (address, start, count) in enumerate(specs):
+            vec = tid + (i // 2) * stack.THREADS
+            assert address == "y" and count == 2 and start % 2 == 0
+            assert start == min(vec, pairs // 4 - 1) * 4 + 2 * (i % 2)
+            if vec < pairs // 4:
+                reads.extend((start, start + 1))
+    assert sorted(reads) == list(range(pairs))
+
+
 def test_draft_stack_o_tiles() -> None:
     """Each O tile must retain row_sum coordinates and mailbox pitch."""
     from vllm.models.kimi_k3.amd.specialized_decode.draft import stack
