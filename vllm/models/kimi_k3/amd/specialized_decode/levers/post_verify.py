@@ -196,6 +196,42 @@ def _post_verify_query_c1_acquire(
         wait_row(words, state - n_query, generation)
 
 
+@triton.jit(do_not_specialize=["generation"])
+def _post_verify_query_c1_acquire_mapped(
+    host_ids, host_count, words, generation,
+    idx, computed, last, bins, bin_stride, sampled, sample_stride, count,
+    rejected, starts, all_ids, all_stride, total, seq_lens, accepted, snapshot,
+    state_idx, tables, table_stride: tl.int64, bases, block_strides, elem_sizes,
+    inner_sizes, widths, groups, dim_rows, dim_strides,
+    inputs, positions, padding, q_starts, q_lens, slots, ctx_pos, ctx_slots,
+    sample_idx, sample_pos, idx_map, temp, seeds, target_pos, prefill,
+    input_temp, input_seeds, table, stride, mask_token, block_size,
+    max_tokens, max_len, n_states, n_query,
+    INTERLEAVE: tl.constexpr, PAD: tl.constexpr,
+    BLOCK: tl.constexpr, COPY: tl.constexpr, DIM_FIRST: tl.constexpr,
+    TILES: tl.constexpr,
+):  # fmt: skip
+    _post_verify_query_c1_acquire(
+        words, generation,
+        idx, computed, last, bins, bin_stride, sampled, sample_stride, count,
+        rejected, starts, all_ids, all_stride, total, seq_lens, accepted, snapshot,
+        state_idx, tables, table_stride, bases, block_strides, elem_sizes,
+        inner_sizes, widths, groups, dim_rows, dim_strides, inputs, positions,
+        padding, q_starts, q_lens, slots, ctx_pos, ctx_slots, sample_idx, sample_pos,
+        idx_map, temp, seeds, target_pos, prefill, input_temp, input_seeds, table,
+        stride, mask_token, block_size, max_tokens, max_len, n_states, n_query,
+        INTERLEAVE, PAD, BLOCK, COPY, DIM_FIRST, TILES,
+    )  # fmt: skip
+    # Plane zero uses rows [0, n_query) and eight ticket waiters.
+    # The next row publishes the same sample and count to a host-only row.
+    if (tl.program_id(2) == 0) & (tl.program_id(1) == n_query + 8):
+        ids = tl.arange(0, 8)
+        n = tl.load(count)
+        token = tl.load(sampled + ids, mask=ids < n, other=0)
+        tl.store(host_ids + ids, token)
+        tl.store(host_count, n)
+
+
 def _query(runner, batch, idx, sampled, count, starts, lens):
     """Only the eager, single-group DSpark proposal after a verified C1 step."""
     from vllm.models.kimi_k3.amd.specialized_decode.levers import is_active
@@ -408,11 +444,36 @@ def _launch(runner, idx, sampled, count, rejected, starts, lens, plan, *, warmup
             words = idx.new_empty((8, 64), dtype=torch.int32)
             _post_verify_query_c1_acquire.warmup(words, 17, *args, **options, grid=grid)
             ctxkv.warmup_release(runner.speculator, words)
+            if os.getenv("K31_MAPPED_OUTPUT") == "1" and grid[2] == 17:
+                from . import mapped_output
+
+                mapped_output.warmup(
+                    runner,
+                    (ctx.num_states, n_query),
+                    _post_verify_query_c1_acquire_mapped,
+                    (words, 17, *args),
+                    options,
+                )
         return
     if ticket is None:
         kernel[grid](*args, **options)
     else:
-        kernel[grid](*ticket.args, *args, **options)
+        destination = None
+        if grid[2] == 17 and hasattr(runner, "_sd_host_output"):
+            from . import mapped_output
+
+            destination = mapped_output.reserve(
+                runner, (ctx.num_states, n_query), sampled, count, rejected
+            )
+        if destination is None:
+            kernel[grid](*ticket.args, *args, **options)
+        else:
+            output, row = destination
+            _post_verify_query_c1_acquire_mapped[grid](
+                *row[0].device, *ticket.args, *args, **options
+            )
+            # Never expose a slot on an interrupted launch or retry a state update.
+            output._sd_host_row = row
         rejected._sd_ctx_acquired = ticket
     if plan is not None:
         # DSpark.prepare_propose updates draft-logit ownership only on this

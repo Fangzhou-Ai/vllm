@@ -46,6 +46,10 @@ def install() -> None:
     wrap(GPUModelRunner, "prepare_inputs", _wrap_prepare_inputs)
     wrap(GPUModelRunner, "sample", _wrap_sample)
     wrap(GPUModelRunner, "postprocess_sampled", _wrap_postprocess_sampled)
+    if os.getenv("K31_MAPPED_OUTPUT") == "1":
+        from . import mapped_output
+
+        mapped_output.install(GPUModelRunner)
 
 
 def _wrap_capture_model(stock):
