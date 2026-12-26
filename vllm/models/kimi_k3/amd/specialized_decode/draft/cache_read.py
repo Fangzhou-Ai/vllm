@@ -33,6 +33,9 @@ _FINAL_WORDS = tl.constexpr(FINAL_WORDS)
 WORDS = 2048 + 7 * 10240
 # Direct first-six votes append one tagged maximum per producer per rank.
 FAN_WORDS = WORDS + 6 * 1280
+# The optional precomputed bias path uses 40 producers per rank. Supply
+# a distinct view of the untouched FAN inbox before any graph captures.
+TABLE_WORDS = WORDS + 6 * 8 * 40
 _FAN_BASE = tl.constexpr(WORDS)
 
 

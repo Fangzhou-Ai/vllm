@@ -615,13 +615,38 @@ def _run_tp(
 
         # TP agreement fixes a single protocol for this runner's lifetime.
         inbox, peers, _, epoch = exchange
-        fan = inbox.numel() == cache_read.FAN_WORDS
+        use_table = inbox.numel() == cache_read.TABLE_WORDS
+        fan = use_table or inbox.numel() == cache_read.FAN_WORDS
         assert (fan or inbox.numel() == cache_read.WORDS) and packed
         assert w1.shape[1] == 512 and w2.shape[1] == 512
         assert cache_read.supports_cache(cache, row_mapping)
         logger.info_once(
             "DSpark TP8 Markov chain with concurrent cache reads, direct votes %s", fan
         )
+        table = getattr(getattr(spec, "_draft_mono", None), "markov_table", None)
+        if use_table or table is not None:
+            from vllm.models.kimi_k3.amd.specialized_decode.draft.markov_table import (
+                _k31_markov_cache_read_table512,
+            )
+
+            # Once admitted, a graph must never fall back locally and reuse
+            # the same peer region with a different producer count.
+            if (
+                not use_table
+                or table is None
+                or not packed
+                or not torch.cuda.is_current_stream_capturing()
+            ):
+                raise RuntimeError("Invalid Markov table graph or protocol")
+            values = table.checked(w1, w2, exchange, tp_rank)
+            _k31_markov_cache_read_table512[(120,)](
+                inbox, peers, epoch, spec.input_buffers.input_ids, spec._anchor_idx,
+                tokens, values, base_logits, base_logits.stride(1), idx_map,
+                sample_pos, spec.temperature, spec.seeds, tp_rank, cache,
+                cache.stride(0), cache.stride(1), row_mapping,
+                B=512, num_warps=CHAIN_WARPS,
+            )  # fmt: skip
+            return
         cache_read._k31_markov_cache_read[(240,)](
             inbox, peers, epoch, spec.input_buffers.input_ids, spec._anchor_idx,
             tokens, w1, w2, base_logits, base_logits.stride(1), idx_map, sample_pos,

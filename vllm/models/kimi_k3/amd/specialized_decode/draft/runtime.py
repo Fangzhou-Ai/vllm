@@ -25,6 +25,7 @@ from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.models.kimi_k3.amd.specialized_decode.draft.markov import MarkovState
+    from vllm.models.kimi_k3.amd.specialized_decode.draft.markov_table import Table
 
 logger = init_logger(__name__)
 
@@ -501,6 +502,7 @@ class DraftMono:
         # Markov launch's tags are this forward's
         self.mono_fwd = False
         self.markov: MarkovState | None = None
+        self.markov_table: Table | None = None
         self.key_exchange: tuple[torch.Tensor, ...] | None = None
 
     def setup_markov(self, spec) -> str | None:
@@ -882,7 +884,9 @@ def _markov_exchange_level(spec, device: torch.device) -> int:
         weight = getattr(getattr(head, name, None), "weight", None)
         if not cache_read.supports_weight(weight, device):
             return 1
-    return 3 if os_flag("K31_MARKOV_FAN", "0") == "1" else 2
+    if os_flag("K31_MARKOV_FAN", "0") != "1":
+        return 2
+    return 4 if os_flag("K31_MARKOV_TABLE", "0") == "1" else 3
 
 
 def setup(spec) -> None:
@@ -940,12 +944,13 @@ def setup(spec) -> None:
         and os_flag("K31_LOCAL_MARKOV", "0") == "1"
         and os_flag("K31_LOCAL_MARKOV_EXCHANGE", "0") == "1"
     )
+    level = 0
     if tp_agree(direct, group):
         from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_min
 
         level = tp_min(_markov_exchange_level(spec, mono.runner.epoch.device), group)
         mono.key_exchange = mono.runner.make_key_exchange(
-            chain=level >= 1, cache_read=level >= 2, fan=level == 3
+            chain=level >= 1, cache_read=level >= 2, fan=level >= 3
         )
         logger.info("DSpark compact TP8 Markov graph exchange initialized")
     if tagged_qkv:
@@ -954,6 +959,11 @@ def setup(spec) -> None:
         from vllm.models.kimi_k3.amd.specialized_decode.draft import lookup
 
         lookup.install(spec, mono, group, tp_agree, logger)
+    if level == 4:
+        # The original FAN exchange remains ready if any table build declines.
+        from vllm.models.kimi_k3.amd.specialized_decode.draft import markov_table
+
+        markov_table.install(spec, mono, group, tp_agree, logger)
     spec._draft_mono = mono
     model.model.forward = mono.forward
     logger.info(

@@ -304,6 +304,17 @@ and TP8 on gfx950, the following switches are opt-in.
   of the existing per-rank workspace. The last draw waits for all cache
   readers before reusing any peer data. The same serial replay and timeout
   rules apply. All ranks must support the new setting to use direct votes.
+- Add `K31_MARKOV_TABLE=1` to the preceding FAN configuration for the
+  seven-token C1 DSpark graph on eight 288 GiB MI355X GPUs. Each rank
+  precomputes the first BF16 rounding for every previous token and its
+  own 20,480 vocabulary columns. This requires 6.25 GiB per rank in
+  addition to the original weights. The loader audits every row against
+  the original bias arithmetic. A resource or validation decline on any
+  rank keeps FAN on every rank. Check all eight admission logs and the
+  resulting KV capacity before measurement. Base logits, noise, token
+  selection and all draft logits are computed on each replay. Eager
+  sampling keeps the original path. Use static weights without adapters,
+  sleep or hot reload. The same serial replay and timeout rules apply.
 - `K31_FUSED_TOPP=1` enables the AMD top-p mask on up to eight rows for
   vocabulary size 163,840, independently of the other AKR switches.
 - Add `K31_TOPP_WAVE=1` to `K31_FUSED_TOPP=1` for four-wave reduction
