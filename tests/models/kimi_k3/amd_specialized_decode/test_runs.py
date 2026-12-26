@@ -4083,6 +4083,36 @@ def test_mx_up_writing_reservation(first, nb, shift_rank, shift, monkeypatch):
     assert choose(key) is None
 
 
+def test_dense_grid_served_build(monkeypatch):
+    from dataclasses import fields, replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    monkeypatch.setenv(
+        "VLLM_KIMI_SD_RUN_BUILD",
+        "kfast=3,ugp=6,handoff=1,dma_in=1,reorder=1,group_heads=1,route_wave=1,"
+        "gate_norm=1,sd_pair=1,exit_regs=1,lat_pair=2,route_vote=1,ug_issue=2,"
+        "w2_fold=1,ar_coalesce=1,ug_first_row=1,k1_stream=1,tag_tree=1,"
+        "early_union=1,k1_perm=1,ug_epi=1,w2_five=1,route_radix=1",
+    )
+    base = run._dense_entry()
+    over = runs_mod.build_overrides({f.name for f in fields(run.RunBuild)})
+    served = replace(base, **over)
+    grid = run.dense_grid_key(served)
+    assert grid is not None and grid == run.dense_grid_key(base)
+    assert run.use_dense_grid(grid) and grid.lat_pair == 1
+    assert run.k1s_layout(served) == run.k1s_layout(grid)
+    assert run.k1_key(served) == run.k1_key(grid)
+    assert run.k2_key(served) == run.k2_key(grid)
+    assert run.exit_build(served) == run.exit_build(grid)
+    for name in over:
+        if getattr(base, name) != getattr(served, name):
+            partial = replace(served, **{name: getattr(base, name)})
+            assert run.dense_grid_key(partial) is None
+    assert run.dense_grid_key(replace(served, exit_pre=0)) is None
+    assert run.dense_grid_key(replace(served, dense_first=False)) is None
+
+
 def test_dense_grid_schedule():
     from dataclasses import replace
 

@@ -742,9 +742,17 @@ def _dense_experts() -> RunBuild:
 
 def dense_grid_key(key: RunBuild) -> RunBuild | None:
     """Only the checked dense layer and two KDA layers feeding DSA 3."""
-    if not key.dense_first or key != _dense_entry():
+    if not key.dense_first:
         return None
-    return replace(_dense_experts(), route_grid=1)
+    experts = _dense_experts()
+    # The first exit can inherit the regular joins' build requests.
+    # Admit only that exact set or the standalone dense entry. Both
+    # compile the same checked schedule with unrotated LATR.
+    if key != _dense_entry() and key != replace(
+        experts, lat_pair=2, exit_regs=1, ar_coalesce=1, k1_stream=1, k1_perm=1
+    ):
+        return None
+    return replace(experts, route_grid=1)
 
 
 def use_dense_grid(key: RunBuild) -> bool:
