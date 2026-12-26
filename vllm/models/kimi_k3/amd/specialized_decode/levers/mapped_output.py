@@ -232,13 +232,19 @@ def _deliver(stock):
             # A different stream or changed operands cannot certify completion.
             # Keep the reserved bytes quarantined until shutdown.
             return stock(output)
+        # The CPU reader can already be inside hipEventSynchronize when
+        # the prep stream enqueues its wait. On ROCm, sharing the event
+        # can then block the submitting thread until the read finishes.
+        # Keep both markers on main, immediately after the mapped write.
+        prep_ready = torch.cuda.Event()
+        prep_ready.record(main)
         event.record(main)
         slot.event = event
         output.sampled_token_ids, output.num_sampled_tokens_np = slot.host
         output.logprobs_tensors = output.num_nans = output.sampling_mask_tensors = None
         output.prompt_logprobs_dict = {}
         output.prompt_token_id_logprobs_dict = {}
-        rejected._draft_output_recorded = event
+        rejected._draft_output_recorded = prep_ready
         output._deferred_streams = None
         logger.info_once("K31_MAPPED_OUTPUT published on the main stream")
 

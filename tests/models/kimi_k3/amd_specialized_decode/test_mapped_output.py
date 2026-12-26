@@ -18,7 +18,11 @@ class _Output(NS):
 @pytest.fixture
 def case(monkeypatch):
     stream = NS(device="gpu")
-    cuda = NS(current_stream=lambda: stream, is_current_stream_capturing=lambda: False)
+    cuda = NS(
+        Event=Mock(side_effect=Mock),
+        current_stream=lambda: stream,
+        is_current_stream_capturing=lambda: False,
+    )
     monkeypatch.setattr(mo, "torch", NS(cuda=cuda, int32="i32", int64="i64"))
     monkeypatch.setattr(mo, "_banks", {})
     monkeypatch.setattr(mo, "_installed", True)
@@ -95,7 +99,7 @@ def test_unavailable(case, monkeypatch):
 
 
 def test_ownership(case):
-    runner, bank, _ = case
+    runner, bank, cuda = case
     mo.warmup(runner, (138, 65), Mock(), (), {})
     stock = Mock()
     client = _submit(runner)
@@ -103,7 +107,10 @@ def test_ownership(case):
     deliver(client)
     event = client.copy_event
     event.record.assert_called_once_with(runner.main_stream)
-    assert client.sampler_output.num_rejected._draft_output_recorded is event
+    prep = client.sampler_output.num_rejected._draft_output_recorded
+    assert prep is not event
+    prep.record.assert_called_once_with(runner.main_stream)
+    cuda.Event.assert_called_once_with()
     assert (client.sampled_token_ids, client.num_sampled_tokens_np) == bank.slots[
         0
     ].host
@@ -123,7 +130,41 @@ def test_ownership(case):
     again = _submit(runner)
     deliver(again)
     assert bank.slots[0].event is again.copy_event is not event
+    second = again.sampler_output.num_rejected._draft_output_recorded
+    assert second is not prep and second is not again.copy_event
+    assert cuda.Event.call_count == 2
     assert other._deferred_streams is not None and current._deferred_streams is not None
+
+
+def test_prep_before_output(case):
+    runner, bank, cuda = case
+    mo.warmup(runner, (138, 65), Mock(), (), {})
+    client = _submit(runner)
+    prep = Mock()
+    calls = []
+    cuda.Event.side_effect = lambda: prep
+    prep.record.side_effect = lambda stream: calls.append(("prep", stream))
+    client.copy_event.record.side_effect = lambda stream: calls.append(("out", stream))
+    mo._deliver(Mock())(client)
+    assert calls == [("prep", runner.main_stream), ("out", runner.main_stream)]
+    assert bank.slots[0].event is client.copy_event
+    assert client.sampler_output.num_rejected._draft_output_recorded is prep
+
+
+def test_failed_prep_event_keeps_lease(case):
+    runner, bank, cuda = case
+    mo.warmup(runner, (138, 65), Mock(), (), {})
+    client = _submit(runner)
+    prep = Mock()
+    prep.record.side_effect = RuntimeError
+    cuda.Event.side_effect = lambda: prep
+    with pytest.raises(RuntimeError):
+        mo._deliver(Mock())(client)
+    client.copy_event.record.assert_not_called()
+    assert not hasattr(client.sampler_output.num_rejected, "_draft_output_recorded")
+    del client
+    gc.collect()
+    assert not bank.slots[0].available()
 
 
 @pytest.mark.parametrize("kind", ["lost", "decline", "interrupt", "record"])
