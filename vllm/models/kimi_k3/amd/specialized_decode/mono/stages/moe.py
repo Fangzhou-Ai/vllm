@@ -3100,6 +3100,12 @@ def run_sdown_plain(c, bid, w_sd):
 
 
 # ---------------------------------------------------------------- lnorm / up / reduce
+# Dword offsets. Band tags use uf_ready indices 8..14 after the eight
+# shared expert flags. The seven UP products occupy red[0:1792].
+BAND_SUMS = 33024 // 4
+BAND_RED = 7 * 64 * 4
+
+
 @traced
 def uf_store(c, vals, t, wave, lane, chunk):
     # The 16 lanes of one 128-column chunk form four contiguous groups.
@@ -3301,6 +3307,7 @@ def fold_owner_final(c, terms, word):
 
 @traced
 def uf_up(c, j):
+    band_mode = c.get("band_lnorm", False)
     # Seven 512-column fragments. Wave 0 receives the FP32 row
     # multiplier and shared output, then performs the original FINAL.
     lane, wave, red = c["lane"], c["wave"], c["red"]
@@ -3312,8 +3319,9 @@ def uf_up(c, j):
         tl = lane // 8
         if const_expr(c["up_front"] >= 2):
             w = us_owner(c, c["rank"] * 56 + j)
-            meta = c["poll"]([(c["lnrdy"], tl, 1)])
-            r = fx.Int32(meta[0][0]).bitcast(fx.Float32)
+            if const_expr(not band_mode):
+                meta = c["poll"]([(c["lnrdy"], tl, 1)])
+                r = fx.Int32(meta[0][0]).bitcast(fx.Float32)
         else:
             meta = c["poll"]([(c["lnrdy"], tl, 1), (c["shrdy"], j, 1)])
             r = fx.Int32(meta[0][0]).bitcast(fx.Float32)
@@ -3359,9 +3367,17 @@ def uf_up(c, j):
             index = remote_sd_index(c["rank"], row0, wi, lane)
             remote = poll_sent(c["mb"], c["finals_own"], [index], rearm=False)
             fx.ptr_store(remote[0], c["xl"] + remote_sd_slot(wi, lane))
-        c["poll"]([(c["lnrdy"], lane % 8, 1)])
+        if const_expr(band_mode):
+            c["poll"]([(c["uf_ready"], 8 + wi, 1)])
+        else:
+            c["poll"]([(c["lnrdy"], lane % 8, 1)])
         llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
         payload = rsrc(c["uf_panel"])
+        if const_expr(band_mode):
+            # Issue the eight subtotal vectors ahead of X. Repeated lanes
+            # keep EXEC full until the LDS write after the MFMAs.
+            extra = uf_vector(payload, BAND_SUMS + wi * 32 + (lane % 8) * 4, CM_DEV)
+            llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
         xs = []
         for i in range_constexpr(4):
             group = (wi * 4 + i) * 32 + (lane // 16) * 8 + lane % 8
@@ -3394,10 +3410,23 @@ def uf_up(c, j):
             )
             acc = mfma_scaled(wv, xv, acc, codes, sc, FP8, FP8, i, 0)
         fx.ptr_store(acc, red + (wi * 64 + lane) * 4)
+        if const_expr(band_mode):
+            llvm.inline_asm(
+                None, [fx.Int32(extra[0]).ir_value()], "", "v", has_side_effects=True
+            )
+            if lane < 8:
+                fx.ptr_store(
+                    extra.bitcast(fx.Float32), red + BAND_RED + wi * 32 + lane * 4
+                )
     gpu.barrier()
     if wave == 0:
         rp = lane % 8
         tt = lane // 8
+        if const_expr(band_mode):
+            r = band_rms(c, red, tt)
+            # Only one UP tile publishes the diagnostic RMS for each token.
+            if (j == 0) & (rp == 0):
+                c["put"](c["lnrdy"], tt, r)
         v0 = bf16_round(bf_lo(w) + row_sum(red, 2 * rp, tt, waves=range(7)) * r)
         v1 = bf16_round(bf_hi(w) + row_sum(red, 2 * rp + 1, tt, waves=range(7)) * r)
         si = sent_ix(c["rank"], row0 + 2 * rp, tt, 8, HIDDEN)
@@ -3573,6 +3602,54 @@ def stage_lnorm(c, t):
 
 
 @traced
+def stage_band_lnorm(c, band):
+    """Publish all eight tokens of one 512-column band to its UP wave.
+
+    Two waves cover a pair of tokens. Within a half wave, lane bit 4
+    selects the token so both halves of a paired latent line are read
+    together. Each 16-lane row keeps the original scale and sum trees.
+    """
+    lane, wave = c["lane"], c["wave"]
+    assert c["latr4"] and c["lat_pair"]
+    chunk = 4 * band + 2 * (wave & 1) + (lane >> 5)
+    logical = lane & 15
+    token = (wave & 6) + ((lane >> 4) & 1)
+    col = chunk * 128 + logical * 8
+    first = latr_index(c, 0, col, token, 8)
+    starts = [first + src * (LAT * 4) for src in range(TP)]
+    vals, total = _latr4_values(c, starts)
+    uf_store(c, vals, token, band, logical, chunk)
+    if logical == 0:
+        bo.buffer_store(
+            total.bitcast(fx.Int32),
+            rsrc(c["uf_panel"]),
+            BAND_SUMS + 32 * band + token * 4 + (chunk & 3),
+            cache_modifier=CM_DEV,
+        )
+    llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
+    publish(c["put"], c["uf_ready"], 8 + band, fx.Int32(1), c["tid"] == 0)
+    rearm_sent4(c["latrs_own"], starts)
+    gpu.barrier()
+
+
+def band_rms(c, red, tt):
+    """Match the original left-to-right 28-chunk RMS fold."""
+    partials = [
+        fx.Vector(
+            fx.ptr_load(
+                red + BAND_RED + i * 32 + tt * 4,
+                result_type=fx.Vector.make_type(4, fx.Float32),
+            )
+        )
+        for i in range(7)
+    ]
+    tot = partials[0][0]
+    for q in range_constexpr(1, LN_TASKS):
+        tot = tot + partials[q // 4][q % 4]
+    return hw_rsq(tot * fx.Float32(1.0 / LAT) + fx.Float32(c["ln_eps"]))
+
+
+@traced
 def run_lnorm(c, bid):
     """The S latent rows on lnorm CTA bid (LN0 .. LN0 + LN_TASKS), a row a
     round."""
@@ -3580,7 +3657,11 @@ def run_lnorm(c, bid):
     latr4 = c.get("latr4", False)
     for rr in range_constexpr((s + LN_TASKS - 1) // LN_TASKS):
         t = bid - LN0 + LN_TASKS * rr
-        if t < s:
+        if const_expr(c.get("band_lnorm", False)):
+            assert latr4 and s == 8 and c["up_front"] == 2
+            if t < 7:
+                stage_band_lnorm(c, t)
+        elif t < s:
             if const_expr(latr4):
                 stage_lnorm4(c, t)
             else:

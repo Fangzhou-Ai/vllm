@@ -3004,6 +3004,13 @@ def test_k2_mx_early_guards(monkeypatch):
             assert run.use_w2_pacing(up) == (compact and nb == 4)
             assert not run.use_w2_pacing(replace(up, final_sync=0))
             assert not run.use_w2_pacing(replace(up, w2_group=0))
+            band = replace(up, owner_final=1) if compact and nb == 8 else up
+            enabled = compact and nb in (4, 8)
+            assert run.use_band_lnorm(band) == enabled
+            assert not run.use_band_lnorm(replace(band, lat_pair=1))
+            assert not run.use_band_lnorm(replace(band, bw=1))
+            assert not run.use_band_lnorm(replace(band, final_sync=0))
+            assert not run.use_band_lnorm(replace(band, mx_gate=0))
             for change in (
                 {"omap": 0},
                 {"group_heads": 0},

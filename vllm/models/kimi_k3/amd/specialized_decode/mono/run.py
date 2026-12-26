@@ -1248,6 +1248,16 @@ def use_w2_pacing(key: RunBuild) -> bool:
     )
 
 
+def use_band_lnorm(key: RunBuild) -> bool:
+    """Have each of the seven UP waves wait only for its own K band."""
+    return bool(
+        key.nblocks in (4, 8)
+        and key.lat_pair == 2
+        and can_tile_o(key)
+        and (use_w2_pacing(key) or can_owner_final(key))
+    )
+
+
 def use_inter_prefetch(key: RunBuild) -> bool:
     """Overlap the first INTER check with the last three W2 slots."""
     return bool(
@@ -3826,6 +3836,11 @@ def build(key: RunBuild):
         assert (s, L, THREADS, WAVES, NA, MAX_LAYERS) == (8, 8, 512, 8, 56, 8)
         assert (k2b.LAT, k2b.UP_TASKS, k2b.up_splits(s)) == (3584, 56, 1)
         assert premix.STRIDE == 4 * 65536
+        if use_band_lnorm(key):
+            assert (k2b.LN0, k2b.LN_TASKS, k2b.ROWS) == (56, 28, 16)
+            assert lds_bytes(RedF) >= (k2b.BAND_RED + 7 * 32) * 4
+            assert k2b.BAND_SUMS * 4 >= 32768 + 15 * 8
+            assert (k2b.BAND_SUMS + 7 * 32) * 4 <= 40960
     prestate = use_prestate(key)
     if prestate:
         assert (s, L, NA, NH, NVCH, VCH, kda.HD) == (8, 8, 56, 12, 8, 16, 128)
@@ -4016,6 +4031,8 @@ def build(key: RunBuild):
         + (
             "_tile"
             if key.tiled
+            else "_lb"
+            if use_band_lnorm(key)
             else ("_lr" if key.lat_pair == 2 else "_lp")
             if use_lat_pair(key)
             else "_ln"
@@ -4299,7 +4316,9 @@ def build(key: RunBuild):
                 c["up_front"] = key.up_front
                 # Four 64 KiB panels in premix slot 7, one per layer.
                 # Bytes 0..32255 hold latent FP8 data and scales, followed
-                # by generation words at 32768 and H at 40960..47871.
+                # by tags at 32768, optional FP32 subtotals at 33024
+                # and shared activations at 40960..47871.
+                c["band_lnorm"] = use_band_lnorm(key)
                 c["uf_panel"] = k1s + fx.Int64(up_panel + li * 65536)
                 c["uf_ready"] = sreg(c["uf_panel"], 32768, "lnrdy")
             c["route_wave"] = key.route_wave
