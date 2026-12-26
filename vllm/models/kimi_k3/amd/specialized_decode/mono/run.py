@@ -1425,13 +1425,25 @@ def use_batched_mx_x(key: RunBuild) -> bool:
     return mx_schedule(key) == 4 and use_late_w13_tail(key)
 
 
-def use_w2_pacing(key: RunBuild) -> bool:
+def _pace_batched_w2(key: RunBuild) -> bool:
     """Only grouped W2 following the four-block batched activation loads."""
     return bool(
         use_batched_mx_x(key)
         and key.w2_group
         and key.opt & k2.OPT_DOWN_STREAM
         and key.opt & k2.OPT_H_LATE
+    )
+
+
+def use_w2_pacing(key: RunBuild) -> bool:
+    """Delay short W13 workers at W2 entry on NB4 and the NB6 early-LSE join."""
+    return _pace_batched_w2(key) or bool(
+        key.early_lse
+        and key.nblocks == 6
+        and not key.bw
+        and key.opt & k2.OPT_DOWN_STREAM
+        and use_w2_five(key)
+        and can_early_lse(key)
     )
 
 
@@ -1462,7 +1474,8 @@ def use_band_lnorm(key: RunBuild) -> bool:
         key.lat_pair == 2
         and can_tile_o(key)
         and (
-            use_w2_pacing(key)
+            # NB6 pacing depends on early LSE, which itself requires this band.
+            _pace_batched_w2(key)
             or can_owner_final(key)
             or (key.o_tile and key.nblocks in (3, 5) and use_compact_inter(key))
             or (key.o_tile and use_inter_prefetch(key))

@@ -4458,6 +4458,18 @@ def test_early_lse_vote(monkeypatch, nb, first):
     )
     active = replace(key, early_lse=1)
     assert run.can_early_lse(key)
+    assert run.use_w2_pacing(key) == (first == 39)
+    assert run.use_w2_pacing(active) == (first in (39, 63, 67))
+    if first in (63, 67):
+        assert run.use_inter_prefetch(active) and run.use_w2_five(active)
+        assert not run.use_batched_mx_x(active) and not run.use_next_k1_pacing(active)
+        for change in (
+            dict(pack_column=117),
+            dict(o_tile=0),
+            dict(w2_five=0),
+            dict(opt=key.opt & ~run.k2.OPT_DOWN_STREAM),
+        ):
+            assert not run.use_w2_pacing(replace(active, **change)), change
     if nb == 2 and not write:
         assert not key.o_tile and run.use_paired_pv(active)
         assert run.use_band_lnorm(active) and run.use_compact_inter(active)
