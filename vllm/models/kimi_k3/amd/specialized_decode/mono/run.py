@@ -1248,9 +1248,21 @@ def mx_schedule(key: RunBuild) -> int:
 
 
 def premix_schedule(key: RunBuild) -> int:
-    # W4 polls cross terms, W5 handles the prefix logit, and W6 computes
-    # the shared scale. Only reuse the polling part of the NB4 schedule.
-    return 4 if key.write_premix else mx_schedule(key)
+    # This only splits the dynamic moment polls. Leave mx_schedule and the
+    # projection layouts unchanged. The O tile is rank-local, so the shifted
+    # DSA 55 rank and any fallback to ordinary O keep the original polls.
+    if key.write_premix:
+        return 4
+    if (
+        key.o_tile
+        and key.nblocks in (5, 6)
+        and key.premix_at == 848640
+        and use_band_lnorm(key)
+        and use_ug_stream(key)
+    ):
+        # NB5 shares a reciprocal from wave 6. NB6 computes it per wave.
+        return 4 if key.nblocks == 5 else 8
+    return mx_schedule(key)
 
 
 def can_mx_up(key: RunBuild) -> bool:

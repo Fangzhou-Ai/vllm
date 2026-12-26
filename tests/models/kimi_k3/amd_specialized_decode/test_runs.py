@@ -3283,6 +3283,45 @@ def test_k2_tile_layout():
             _k2_weight("w_gate", bad, 0, device)
 
 
+@pytest.mark.parametrize(("nb", "split"), [(5, 4), (6, 8)])
+def test_tiled_premix_polls(nb, split):
+    from dataclasses import replace
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run
+
+    ordinary = replace(
+        _raw_moment_base(),
+        nblocks=nb,
+        snapshot=0,
+        group_heads=1,
+        final_sync=0,
+        up_front=2,
+    )
+    tiled = replace(ordinary, o_tile=1)
+    assert run.premix_schedule(ordinary) == run.mx_schedule(tiled) == 0
+    assert run.premix_schedule(tiled) == split
+    assert run.use_late_w13_tail(tiled) == (nb == 5)
+    assert run.use_inter_prefetch(tiled) == (nb == 6)
+    assert not run.use_w2_pacing(tiled)
+    assert not run.use_raw_moments(tiled)
+    assert run.k1s_layout(ordinary) == run.k1s_layout(tiled)
+    for change in (
+        dict(nblocks=3),
+        dict(pack_column=117),
+        dict(premix_at=848896),
+        dict(up_front=1),
+        dict(snapshot=1),
+        dict(group_heads=0),
+        dict(final_sync=1),
+        dict(lat_pair=1),
+        dict(ug_issue=1),
+        dict(route_grid=0),
+        dict(mx_gate=0),
+        dict(bw=1),
+    ):
+        assert not run.premix_schedule(replace(tiled, **change)), change
+
+
 def test_o_tile_options(monkeypatch):
     from dataclasses import fields, replace
 
